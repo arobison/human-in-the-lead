@@ -18,11 +18,11 @@ import { compileTerms } from '../lib/guard/private-terms.mjs';
 import { CLAIM_KEYS, delegatedTrackerScope } from '../lib/merge/answers.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import {
-  PULL_STATE_KEY,
   approveAhead,
   emptyPullState,
   readPullState,
   runPullRequestQueue,
+  updatePullState,
 } from '../lib/merge/pull-request.mjs';
 import { mergeTrackerOnly, queueBranch } from '../lib/merge/tracker-only.mjs';
 import { answeredFields, askedDraft, checkCode } from '../lib/rights/flow.mjs';
@@ -967,20 +967,25 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
     assert.equal(pass.exit, 0, JSON.stringify(pass.result));
     assert.ok(readPullState(store).approved_ahead?.['tracker/other']);
 
-    // Another session writes the queue's state while the merge runs: its write stays.
+    // Another session writes the queue's state while the merge runs: through the short lock,
+    // which the merge does not hold across GitHub's merge, so it does not wait; its write stays.
     meanwhile = () => {
-      const s = readPullState(store);
-      s.approved_ahead = {
-        ...s.approved_ahead,
-        'tracker/later': {
-          number: 99,
-          head: 'f'.repeat(40),
-          signed_off_by: OWNER,
-          at: AT,
-          by: 'chief-of-staff',
+      updatePullState(
+        store,
+        (s) => {
+          s.approved_ahead = {
+            ...s.approved_ahead,
+            'tracker/later': {
+              number: 99,
+              head: 'f'.repeat(40),
+              signed_off_by: OWNER,
+              at: AT,
+              by: 'chief-of-staff',
+            },
+          };
         },
-      };
-      store.write(PULL_STATE_KEY, JSON.stringify(s));
+        { timeoutMs: 1000 },
+      );
     };
     const yes = await hitld(['merge', '--tracker-only', String(other)]);
     meanwhile = () => {};

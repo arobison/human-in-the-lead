@@ -7,7 +7,7 @@ import { checkContract } from '../lib/contract/check.mjs';
 import { parseReport } from '../lib/contract/report.mjs';
 import { VERSION } from '../lib/version.mjs';
 import { main } from '../lib/cli/main.mjs';
-import { renderBrief } from '../lib/dispatch/brief.mjs';
+import { TEST_CADENCE, renderBrief } from '../lib/dispatch/brief.mjs';
 import { tempDir } from './helpers/tmp.mjs';
 
 const tmp = realpathSync(tempDir('hitld-contract-'));
@@ -378,4 +378,39 @@ test('the contract and the brief say each list line starts with "- ", and a repo
   assert.equal(bare.report, null);
   assert.ok(bare.errors.includes('unexpected line: <command>: <result>'), bare.errors.join('\n'));
   assert.ok(bare.errors.includes('unexpected line: <call> (reversible)'), bare.errors.join('\n'));
+});
+
+// HITLD-1086: no test cadence sent executors to the full suite after each change, and CI and the
+// merge then ran it again. The brief, the contract and the execute skill say the same cadence.
+test('the brief, the contract and the execute skill give the test cadence', () => {
+  const brief = renderBrief({
+    item: { id: 'W-1', title: 'x', path: 'work/items/W-1-x.md' },
+    sizing: /** @type {any} */ ({ areas: [], estimate_tokens: 100_000, owner_review: null }),
+    dispatch: 'D-1',
+    branch: 'feature/W-1-x',
+    policy: { project: { id: 'p' } },
+    isolation: 'none',
+  });
+  assert.ok(brief.includes(`Test cadence. ${TEST_CADENCE}`), brief);
+  // The same words in each place an executor or a contributor reads them.
+  const read = (/** @type {string} */ path) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  const flat = (/** @type {string} */ text) => text.replace(/\s+/g, ' ');
+  for (const [name, text] of [
+    ['brief', brief],
+    ['contract', renderBlock()],
+    ['execute skill', read('skills/execute/SKILL.md')],
+    ['CONTRIBUTING.md', read('CONTRIBUTING.md')],
+  ]) {
+    assert.ok(flat(text).includes(TEST_CADENCE), name);
+  }
+  for (const words of [
+    'at most once per dispatch round, after your last code change',
+    'says all or unknown',
+    'Item writers never name the full check in a Done when; a Done-when line that names it is met by your one full run at the end, and it is not a reason to run it more often.',
+    'you do not run the full check on top',
+    'wall clock',
+  ]) {
+    assert.ok(TEST_CADENCE.includes(words), words);
+  }
 });
