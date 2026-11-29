@@ -76,7 +76,7 @@ import { advanceTo, runMergeQueue } from './queue.mjs';
  *
  * @typedef {{ area: string, clean_run: number, approvals: number, change: Record<string, unknown>, question: string }} Proposal
  * @typedef {{ approvals: number, as_presented: number, reverted: number, median_latency_ms: number | null, clean_run: number,
- *   delegated: number, delegated_reverted: number, delegated_approvals: number }} AreaApprovals
+ *   delegated: number, delegated_reverted: number, delegated_approvals?: number }} AreaApprovals
  *   delegated: merges made without asking under the owner's delegation
  *   (merge.pull_request.delegated_by); delegated_approvals: approvals the chief of staff gave under
  *   it (HITLD-872), which count in neither approvals, the latency nor the clean run (HITLD-1096); a
@@ -712,7 +712,8 @@ export function approvalSummary(trust) {
     if (e.kind !== 'merge-approval') continue;
     // An approval someone other than the owner gave is not the owner's evidence (HITLD-1096).
     if (e.decider !== undefined && e.decider !== 'owner') {
-      of(e.area).delegated_approvals++;
+      const d = of(e.area);
+      d.delegated_approvals = (d.delegated_approvals ?? 0) + 1;
       delegated.add(`${e.area}\0${e.subject}`);
       continue;
     }
