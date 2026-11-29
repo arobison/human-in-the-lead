@@ -2,10 +2,11 @@
 id: HITLD-1001
 title: The execute skill says every code commit an executor makes carries the Dispatch and Agent-Role trailers, or the dco check fails the pull request
 kind: work
-state: in-progress
+state: done
 created: 2026-11-24
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+release_note: "`hitld work close` under the executor role refuses while a commit of the branch carries no `Dispatch` or `Agent-Role` trailer, naming each such commit, so the executor finds it before the dco check refuses the pull request; the execute skill and the brief say every executor commit carries the trailers."
 claimed_by: D-01M8M3KPV8KJGRF4
 ---
 
