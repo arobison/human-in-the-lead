@@ -414,3 +414,57 @@ test('the brief, the contract and the execute skill give the test cadence', () =
     assert.ok(TEST_CADENCE.includes(words), words);
   }
 });
+
+// HITLD-1041: the brief passes the report-at cap to the claim (HITLD-841); an executor that follows
+// the skill or the contract instead of the brief's line gave the claim without it, and got no cap.
+test('the brief, the contract and the execute skill give the same claim command', () => {
+  const brief = renderBrief({
+    item: { id: 'W-1', title: 'x', path: 'work/items/W-1-x.md' },
+    sizing: /** @type {any} */ ({ areas: [], estimate_tokens: 100_000, owner_review: null }),
+    dispatch: 'D-1',
+    branch: 'feature/W-1-x',
+    policy: { project: { id: 'p' } },
+    isolation: 'none',
+  });
+  const read = (/** @type {string} */ path) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  // The command's flags in order, each with a value: a placeholder in the skill and the contract,
+  // the figures in the brief. The command ends at the closing backtick (skill, contract) or the
+  // full stop (brief). Read without a regex, so nothing can backtrack (CodeQL).
+  const claim = (/** @type {string} */ text) => {
+    const marker = 'hitld work claim ';
+    const start = text.indexOf(marker);
+    assert.ok(start >= 0, text);
+    const rest = text.slice(start + marker.length);
+    const ends = ['`', '.'].map((c) => rest.indexOf(c)).filter((i) => i >= 0);
+    const tokens = rest
+      .slice(0, Math.min(rest.length, ...ends))
+      .split(/\s+/)
+      .filter(Boolean);
+    const flags = [];
+    for (const [i, token] of tokens.entries()) {
+      if (!token.startsWith('--')) continue;
+      const value = tokens[i + 1];
+      assert.ok(value !== undefined && !value.startsWith('--'), `${token} has a value`);
+      flags.push(token);
+    }
+    return flags;
+  };
+  const shape = ['--dispatch', '--branch', '--budget-tokens'];
+  assert.deepEqual(claim(brief), shape, 'brief');
+  assert.match(brief, /--budget-tokens 150000\./);
+  // staleFiles() in the orchestrator test already holds the plugin copies to the build (the
+  // template byte for byte); this reads them too, so a drifted copy fails with its own name.
+  for (const [name, text] of [
+    ['contract', renderBlock()],
+    ['plugin contract template', read('plugins/human-in-the-lead/templates/AGENTS.contract.md')],
+    ['execute skill', read('skills/execute/SKILL.md')],
+    ['plugin execute skill', read('plugins/human-in-the-lead/skills/execute/SKILL.md')],
+  ]) {
+    assert.deepEqual(claim(text), shape, name);
+    assert.ok(
+      text.replace(/\s+/g, ' ').includes('report-at'),
+      `${name} names the report-at figure`,
+    );
+  }
+});

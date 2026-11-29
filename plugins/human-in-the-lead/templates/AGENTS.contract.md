@@ -4,7 +4,7 @@
 
 Managed by human-in-the-lead. Edit outside these markers only; `hitld install` rewrites what is between them.
 
-1. **Claim.** Your branch's first commit changes only the item file: `state: in-progress` and `claimed_by: <your dispatch ID>` (`hitld work claim <ID> --dispatch <your dispatch ID>` writes it). A claim shows in every worktree of this repository at once, and on another machine only after its bundle is fetched.
+1. **Claim.** Your branch's first commit changes only the item file: `state: in-progress` and `claimed_by: <your dispatch ID>` (`hitld work claim <ID> --dispatch <your dispatch ID> --branch <your branch> --budget-tokens <the brief's report-at figure>` writes it, and the cap rides in that commit). A claim shows in every worktree of this repository at once, and on another machine only after its bundle is fetched.
 2. **Close in the same change.** Set `state: done` in the branch that does the work (`hitld work close <ID>`). Merging closes the item. When the change touches the public interface (`merge.public_globs` in `policy.json`), add a one-line `release_note` to the item in the same change.
 3. **Scope.** Change what the item's `touches` lists. If you must go outside it, say why under `deviations`.
 4. **Measure** with the project's benchmark tool and cite run IDs under `bench_runs`. No ad-hoc timing. No tool: `bench_runs: none`.
