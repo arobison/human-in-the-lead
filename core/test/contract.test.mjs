@@ -429,14 +429,26 @@ test('the brief, the contract and the execute skill give the same claim command'
   const read = (/** @type {string} */ path) =>
     readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
   // The command's flags in order, each with a value: a placeholder in the skill and the contract,
-  // the figures in the brief.
+  // the figures in the brief. The command ends at the closing backtick (skill, contract) or the
+  // full stop (brief). Read without a regex, so nothing can backtrack (CodeQL).
   const claim = (/** @type {string} */ text) => {
-    const found =
-      /hitld work claim (?:[^`.\s]+)((?: --[a-z-]+ (?:<[^>]+>|[^\s`]+?))+)(?=[`.\s])/.exec(
-        text.replace(/\s+/g, ' '),
-      );
-    assert.ok(found, text);
-    return [...found[1].matchAll(/--[a-z-]+/g)].map((m) => m[0]);
+    const marker = 'hitld work claim ';
+    const start = text.indexOf(marker);
+    assert.ok(start >= 0, text);
+    const rest = text.slice(start + marker.length);
+    const ends = ['`', '.'].map((c) => rest.indexOf(c)).filter((i) => i >= 0);
+    const tokens = rest
+      .slice(0, Math.min(rest.length, ...ends))
+      .split(/\s+/)
+      .filter(Boolean);
+    const flags = [];
+    for (const [i, token] of tokens.entries()) {
+      if (!token.startsWith('--')) continue;
+      const value = tokens[i + 1];
+      assert.ok(value !== undefined && !value.startsWith('--'), `${token} has a value`);
+      flags.push(token);
+    }
+    return flags;
   };
   const shape = ['--dispatch', '--branch', '--budget-tokens'];
   assert.deepEqual(claim(brief), shape, 'brief');
