@@ -414,3 +414,42 @@ test('the brief, the contract and the execute skill give the test cadence', () =
     assert.ok(TEST_CADENCE.includes(words), words);
   }
 });
+
+// HITLD-1041: the brief passes the report-at cap to the claim (HITLD-841); an executor that follows
+// the skill or the contract instead of the brief's line gave the claim without it, and got no cap.
+test('the brief, the contract and the execute skill give the same claim command', () => {
+  const brief = renderBrief({
+    item: { id: 'W-1', title: 'x', path: 'work/items/W-1-x.md' },
+    sizing: /** @type {any} */ ({ areas: [], estimate_tokens: 100_000, owner_review: null }),
+    dispatch: 'D-1',
+    branch: 'feature/W-1-x',
+    policy: { project: { id: 'p' } },
+    isolation: 'none',
+  });
+  const read = (/** @type {string} */ path) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  // The command's flags in order, each with a value: a placeholder in the skill and the contract,
+  // the figures in the brief.
+  const claim = (/** @type {string} */ text) => {
+    const found =
+      /hitld work claim (?:[^`.\s]+)((?: --[a-z-]+ (?:<[^>]+>|[^\s`]+?))+)(?=[`.\s])/.exec(
+        text.replace(/\s+/g, ' '),
+      );
+    assert.ok(found, text);
+    return [...found[1].matchAll(/--[a-z-]+/g)].map((m) => m[0]);
+  };
+  const shape = ['--dispatch', '--branch', '--budget-tokens'];
+  assert.deepEqual(claim(brief), shape, 'brief');
+  assert.match(brief, /--budget-tokens 150000\./);
+  for (const [name, text] of [
+    ['contract', renderBlock()],
+    ['execute skill', read('skills/execute/SKILL.md')],
+    ['plugin execute skill', read('plugins/human-in-the-lead/skills/execute/SKILL.md')],
+  ]) {
+    assert.deepEqual(claim(text), shape, name);
+    assert.ok(
+      text.replace(/\s+/g, ' ').includes('report-at'),
+      `${name} names the report-at figure`,
+    );
+  }
+});

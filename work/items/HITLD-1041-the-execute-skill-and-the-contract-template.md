@@ -7,6 +7,7 @@ created: 2026-11-25
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M8M6K7CE3GY8VW
+release_note: "The executor contract and the execute skill give the claim as `hitld work claim <ID> --dispatch <your dispatch ID> --branch <your branch> --budget-tokens <the brief's report-at figure>`, the form the brief prints, so an executor that follows them gets the token cap in its claim commit."
 ---
 
 ## Done when
