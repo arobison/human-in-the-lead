@@ -139,6 +139,18 @@
         "name": "policy",
         "paths": [".human-in-the-lead/**"]
       }
+    ],
+    "preauthorized": [
+      {
+        "kind": "merge",
+        "decision": "HITLD-1104",
+        "allow": ["hitld merge"]
+      },
+      {
+        "kind": "store-sync",
+        "decision": "HITLD-1104",
+        "allow": ["hitld store pull", "hitld store push", "hitld store status"]
+      }
     ]
   },
   "orchestrator": {

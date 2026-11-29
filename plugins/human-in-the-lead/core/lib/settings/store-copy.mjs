@@ -110,7 +110,7 @@ export function projectStore(projectId, options = {}) {
  * @param {() => Date} now
  * @returns {{ problem: string | null, pulled_at?: string }}
  */
-function freshness(root, projectId, env, now) {
+export function freshness(root, projectId, env, now) {
   /** @type {ReturnType<typeof chooseRemote>} */
   let address = null;
   try {
