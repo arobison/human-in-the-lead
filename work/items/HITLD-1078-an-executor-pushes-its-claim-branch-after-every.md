@@ -19,3 +19,9 @@ On 2026-11-29 the HITLD-871 round-3 executor committed its work locally (8cd5b06
 ## Notes
 
 Related: HITLD-793 (done, the claim-branch push), HITLD-856 (guard reads command text), HITLD-1076 (budget stop). Owner-held: guard change. Find the cause first, then decide the fix; a one-line contract rule that executors push after each logical commit may be enough.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+The wrap hook's own-branch push meets the same refused-push cause, so this item's fix and its refusal text are a dependency of the hook push working in a follow-up session.
+
+Checked: searched work/items for the same change before amending; no duplicate.

@@ -25,3 +25,9 @@ Executors are judged by wall-clock limits (`dispatch.stall_after` 1800 seconds, 
 ## Notes
 
 Related: HITLD-493. Design is settled in the cited decisions; code, skill, schema and policy changes need the owner's own yes to merge. Placement is the chief of staff's, a proposal for the owner to move.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+rc.3: tripwires only shorten a budget. Three identical (tool, input-hash) calls in a row, or 25% of the cap spent with no HEAD or file change, wraps early; only a new dispatch raises a cap.
+
+Checked: searched work/items for the same change before amending; no duplicate.
