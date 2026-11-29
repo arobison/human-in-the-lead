@@ -2,10 +2,11 @@
 id: HITLD-1053
 title: A merge.owner_paths entry that names a folder covers everything under it, and the policy check flags one that matches nothing
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-25
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8JSWKYE7FB0GD
 ---
 
 ## Done when
