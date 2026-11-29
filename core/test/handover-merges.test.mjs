@@ -11,10 +11,15 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { main } from '../lib/cli/main.mjs';
-import { handoverSelection, keepOthers, windowText } from '../lib/cli/commands/orchestrator.mjs';
+import { handoverSelection, windowText } from '../lib/cli/commands/orchestrator.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import { pendingMerges } from '../lib/merge/pending.mjs';
-import { PULL_STATE_KEY, emptyPullState, readPullState } from '../lib/merge/pull-request.mjs';
+import {
+  PULL_STATE_KEY,
+  applyPassResult,
+  emptyPullState,
+  readPullState,
+} from '../lib/merge/pull-request.mjs';
 import { PRESENTED_KEY } from '../lib/merge/owner.mjs';
 import { appendEvent, readLedger } from '../lib/ledger/ledger.mjs';
 import { openStore } from '../lib/store/store.mjs';
@@ -222,7 +227,7 @@ test('handoverSelection: after a hand-over, --all approves only the named branch
   });
 });
 
-test('keepOthers: a merge-only pass keeps what the queue remembers about every branch it did not see', () => {
+test('applyPassResult: a merge-only pass keeps what the queue remembers about every branch it did not see', () => {
   const prior = {
     ...emptyPullState(),
     branches: {
@@ -239,11 +244,16 @@ test('keepOthers: a merge-only pass keeps what the queue remembers about every b
   };
   // The pass saw only W-1, merged it, and so forgot every other branch.
   const next = { ...emptyPullState(), branches: {}, presented: null, approved_ahead: {} };
-  const kept = keepOthers(prior, next, new Set(['hitld/W-1']));
+  const only = new Set(['hitld/W-1']);
+  const kept = applyPassResult(structuredClone(prior), prior, next, {
+    worked: only,
+    done: only,
+    only,
+  });
   assert.deepEqual(Object.keys(kept.branches), ['hitld/W-3']);
   assert.deepEqual(Object.keys(kept.approved_ahead ?? {}), ['hitld/W-3']);
   assert.deepEqual(
-    kept.presented?.branches.map((b) => b.branch),
+    kept.presented?.branches.map((/** @type {{ branch: string }} */ b) => b.branch),
     ['hitld/W-3'],
   );
   assert.equal(kept.presented?.at, 'then');

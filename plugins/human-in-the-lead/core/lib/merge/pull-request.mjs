@@ -56,6 +56,7 @@ import { findTerms, matchMessage } from '../guard/private-terms.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
 import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
+import { withShortLock } from '../env/locks.mjs';
 import { dependencyChanges, dependencySetupMessage, worktreeSetup } from '../env/setup-gap.mjs';
 import { areasOf, dependencyFileNames, waitsForOwner } from './owner.mjs';
 import { QUARANTINE_PATH } from './quarantine.mjs';
@@ -183,6 +184,108 @@ export function readPullState(store) {
   } catch {
     return emptyPullState();
   }
+}
+
+/**
+ * The short lock every writer of the state takes (HITLD-1077), a store path that stays on this
+ * machine (env/ is machine-local), never the state file's own folder, which is synced.
+ */
+export const PULL_STATE_LOCK = 'env/pull-requests.lock';
+
+/**
+ * Change the stored state: the one way it is written (HITLD-1077). It takes the state's short lock
+ * (withShortLock, never the long-held merge-queue lock), reads the state again, applies `change`
+ * to that fresh copy and writes it back, so no writer puts a stale copy over another's change.
+ * `change` edits the state it is given in place; returning false writes nothing. It runs inside
+ * the lock, so it must not wait: do any GitHub lookup before.
+ * @template T
+ * @param {import('../store/store.mjs').PrivateStore} store
+ * @param {(state: PullQueueState) => T} change
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {T}
+ */
+export function updatePullState(store, change, options = {}) {
+  return withShortLock(
+    join(store.root, PULL_STATE_LOCK),
+    () => {
+      const state = readPullState(store);
+      const out = change(state);
+      if (out !== false) store.write(PULL_STATE_KEY, JSON.stringify(state));
+      return out;
+    },
+    options,
+  );
+}
+
+/** @param {unknown} a @param {unknown} b */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Apply one queue pass's result to the state as it is now (HITLD-1077), as a change per branch
+ * rather than the whole copy the pass started from: the pass runs for minutes, and other writers
+ * record approvals meanwhile. `prior` is the state the pass read, `next` the one it produced and
+ * `fresh` the one read again under the lock, which this edits. Where the pass changed nothing,
+ * the fresh copy stands. An approval another writer recorded while the pass ran (a presented
+ * branch's, or one ahead) stays unless the pass used or expired it: it merged the branch, or sent
+ * it back (which drops a branch's approvals, as the pass's own rule has it). The pass's own change to an approval ahead applies only to a branch it worked on or owns
+ * (`owns`, as the pass has it), never to an item-less publish branch's. With `only` (a merge-only
+ * pass after a hand-over) every other branch, and its place in the presentation, is left as it is
+ * now. The presentation is the pass's own; the owner's sign-off is changed only by approvals.
+ * @param {PullQueueState} fresh @param {PullQueueState} prior @param {PullQueueState} next
+ * @param {{ worked: Set<string>, done: Set<string>, owns?: (branch: string) => boolean,
+ *   only?: Set<string> | null }} o worked: the branches of the pass's entries; done: those it merged
+ *   or sent back
+ * @returns {PullQueueState} fresh
+ */
+export function applyPassResult(fresh, prior, next, o) {
+  const scoped = (/** @type {string} */ b) => !o.only || o.only.has(b);
+  const owns = o.owns ?? (() => true);
+  const branches = { ...fresh.branches };
+  for (const b of new Set([...Object.keys(prior.branches), ...Object.keys(next.branches)])) {
+    const was = prior.branches[b];
+    const now = next.branches[b];
+    if (!scoped(b) || same(was, now)) continue;
+    const cur = fresh.branches[b];
+    const recorded = cur && !same(was?.approval, cur.approval);
+    if (!recorded || o.done.has(b)) {
+      if (now) branches[b] = now;
+      else delete branches[b];
+    } else if (now) {
+      // Recorded while the pass ran, for a head it has not judged yet: the next pass judges it.
+      const { approval: _, ...rest } = now;
+      branches[b] = { ...rest, ...(cur.approval ? { approval: cur.approval } : {}) };
+    }
+    // No longer waiting, with an approval recorded meanwhile: the fresh copy stands for the next
+    // pass to drop, once that approval is in the state it reads.
+  }
+  const ahead = { ...fresh.approved_ahead };
+  const priorAhead = prior.approved_ahead ?? {};
+  const nextAhead = next.approved_ahead ?? {};
+  for (const b of new Set([...Object.keys(priorAhead), ...Object.keys(nextAhead)])) {
+    if (!scoped(b) || same(priorAhead[b], nextAhead[b])) continue;
+    if (!o.worked.has(b) && !owns(b)) continue;
+    // Recorded (or used by --tracker-only) while the pass ran: that stands.
+    if (!same(priorAhead[b], fresh.approved_ahead?.[b])) continue;
+    if (nextAhead[b]) ahead[b] = nextAhead[b];
+    else delete ahead[b];
+  }
+  // A branch the pass merged or sent back ends its approvals, as the pass itself drops them: one
+  // recorded meanwhile goes too, and the owner answers again for what the executor sends next.
+  for (const b of o.done) delete ahead[b];
+  const shown = [
+    ...(o.only ? (fresh.presented?.branches ?? []).filter((x) => !scoped(x.branch)) : []),
+    ...(next.presented?.branches ?? []),
+  ];
+  fresh.branches = branches;
+  fresh.approved_ahead = ahead;
+  fresh.presented = shown.length
+    ? {
+        at: next.presented?.at ?? /** @type {{ at: string }} */ (fresh.presented).at,
+        branches: shown,
+      }
+    : null;
+  if (!same(prior.owner_signoff, next.owner_signoff)) fresh.owner_signoff = next.owner_signoff;
+  return fresh;
 }
 
 /**

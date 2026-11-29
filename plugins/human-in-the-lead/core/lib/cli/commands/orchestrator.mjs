@@ -128,13 +128,14 @@ import { mainRefOf, missingReleaseNote } from '../../dispatch/release-note.mjs';
 import { runMergeQueue } from '../../merge/queue.mjs';
 import { ghGitHub, remoteUrl, repoFromRemote } from '../../merge/github.mjs';
 import {
-  PULL_STATE_KEY,
+  applyPassResult,
   approveAhead,
   approvePulls,
   pullTrustEvents,
   readPullState,
   revertCommand,
   runPullRequestQueue,
+  updatePullState,
   validSignoff,
 } from '../../merge/pull-request.mjs';
 import { duplicateIds } from '../../tracker/files/check.mjs';
@@ -1331,17 +1332,17 @@ function trackerOnlyMerge(p, ctx, input, notes) {
     throw new Refusal(code, message, { ...more, list_found: said.list_found === true });
   }
   const m = r.merged;
-  // The owner's yes it merged with is used: removed from the state as it is now, read again just
-  // before the write, and only while it is still the approval used.
+  // The owner's yes it merged with is used: removed from the state as it is now, under the
+  // state's short lock (HITLD-1077), and only while it is still the approval used.
   const used = m.approval;
   if (used) {
-    const now = readPullState(p.store);
-    const a = now.approved_ahead?.[m.branch];
-    if (a && a.number === used.number && a.head === used.head && a.at === used.at) {
+    updatePullState(p.store, (now) => {
+      const a = now.approved_ahead?.[m.branch];
+      if (!a || a.number !== used.number || a.head !== used.head || a.at !== used.at) return false;
       const { [m.branch]: _, ...rest } = now.approved_ahead ?? {};
       now.approved_ahead = rest;
-      p.store.write(PULL_STATE_KEY, JSON.stringify(now));
-    }
+      return true;
+    });
     appendEvent(p.store, {
       event: 'merge-approved',
       branches: [m.branch],
@@ -1441,20 +1442,63 @@ function approvePullRequests(o) {
       'no pull request is waiting for the owner: the session holding the lease runs hitld merge first; nothing was approved; to approve a pull request the queue has not presented yet, give --only <branch> --head <its head commit>',
     );
   }
-  const shown = state.presented.branches.map((b) => ({
+  const at = new Date().toISOString();
+  // GitHub is asked for the heads first, on the state as read; the approval is then made again on
+  // the state as it is under the short lock (HITLD-1077), against those heads, so no lookup waits
+  // inside it. A branch presented only since then has no head looked up and reads as moved.
+  /** @type {Map<string, string | null>} */
+  const heads = new Map();
+  /** @param {import('../../merge/pull-request.mjs').PullQueueState} st @param {boolean} ask */
+  const approve = (st, ask) =>
+    approvePulls({
+      state: st,
+      all: o.all,
+      names: o.names ?? [],
+      signedOffBy: o.signedOffBy,
+      by: o.by,
+      at,
+      heads: (branch) => {
+        if (ask && !heads.has(branch))
+          heads.set(branch, o.github.findPull(branch, o.p.policy.merge.main_branch)?.head ?? null);
+        return heads.get(branch) ?? null;
+      },
+    });
+  refuseApproval(state, approve(structuredClone(state), true));
+  /** @type {import('../../merge/pull-request.mjs').PullQueueState} */
+  let written = state;
+  // A refusal under the lock throws, and nothing is written.
+  const r = updatePullState(o.p.store, (now) => {
+    written = now;
+    const again = approve(now, false);
+    refuseApproval(now, again);
+    return again;
+  });
+  // One event per pull request, naming the head the owner approved.
+  for (const b of r.approved) {
+    appendEvent(o.p.store, {
+      event: 'merge-approved',
+      ...(o.run ? { run: o.run } : {}),
+      branches: [b.branch],
+      presented_at: written.presented?.at,
+      commit: b.head,
+      by: o.by,
+      notes: `from the owner's own message; pull request #${b.number}, with the owner's sign-off`,
+    });
+  }
+  return r.approved;
+}
+
+/**
+ * The refusal of an approval approvePulls refused, if it did.
+ * @param {import('../../merge/pull-request.mjs').PullQueueState} state
+ * @param {ReturnType<typeof approvePulls>} r
+ */
+function refuseApproval(state, r) {
+  const shown = (state.presented?.branches ?? []).map((b) => ({
     item: b.item,
     branch: b.branch,
     pull_request: b.url,
   }));
-  const r = approvePulls({
-    state,
-    all: o.all,
-    names: o.names ?? [],
-    signedOffBy: o.signedOffBy,
-    by: o.by,
-    at: new Date().toISOString(),
-    heads: (branch) => o.github.findPull(branch, o.p.policy.merge.main_branch)?.head ?? null,
-  });
   if (r.refused?.moved.length) {
     throw new Refusal(
       'stale',
@@ -1469,20 +1513,6 @@ function approvePullRequests(o) {
       { presented: shown },
     );
   }
-  o.p.store.write(PULL_STATE_KEY, JSON.stringify(state));
-  // One event per pull request, naming the head the owner approved.
-  for (const b of r.approved) {
-    appendEvent(o.p.store, {
-      event: 'merge-approved',
-      ...(o.run ? { run: o.run } : {}),
-      branches: [b.branch],
-      presented_at: state.presented.at,
-      commit: b.head,
-      by: o.by,
-      notes: `from the owner's own message; pull request #${b.number}, with the owner's sign-off`,
-    });
-  }
-  return r.approved;
 }
 
 /** A full commit hash: SHA-1, or SHA-256. */
@@ -1508,16 +1538,22 @@ function approveHead(o) {
     const approved = approvePullRequests({ ...o, all: false, names: [branch] });
     return { approved, presented: true };
   }
+  // GitHub first; then the state as it is under the short lock (HITLD-1077), changed for this
+  // branch alone. Whether it is refused turns on the pull request alone, so it is known before.
   const pull = o.github.findPull(branch, o.p.policy.merge.main_branch);
-  const r = approveAhead({
-    state,
-    branch,
-    head: o.head,
-    pull,
-    signedOffBy: o.signedOffBy,
-    by: o.by,
-    at: new Date().toISOString(),
-  });
+  const at = new Date().toISOString();
+  /** @param {import('../../merge/pull-request.mjs').PullQueueState} st */
+  const record = (st) =>
+    approveAhead({
+      state: st,
+      branch,
+      head: o.head,
+      pull,
+      signedOffBy: o.signedOffBy,
+      by: o.by,
+      at,
+    });
+  const r = record(structuredClone(state));
   if (r.refused === 'no_pull_request') {
     throw new Refusal(
       'no-pull-request',
@@ -1531,7 +1567,9 @@ function approveHead(o) {
       { pull_request: pull?.url ?? null, head: pull?.head ?? null },
     );
   }
-  o.p.store.write(PULL_STATE_KEY, JSON.stringify(state));
+  updatePullState(o.p.store, (now) => {
+    record(now);
+  });
   return { approved: [{ branch, url: /** @type {any} */ (pull).url }], presented: false };
 }
 
@@ -1614,34 +1652,6 @@ export function handoverSelection(named, presented, pick) {
     );
   }
   return { all: false, names };
-}
-
-/**
- * The pull-request queue's state after a pass that saw only `only` (a merge-only pass after a
- * hand-over, HITLD-823): the pass's own word on those branches, and every other branch, approval
- * and presented pull request kept as it was, for the successor.
- * @param {import('../../merge/pull-request.mjs').PullQueueState} prior
- * @param {import('../../merge/pull-request.mjs').PullQueueState} next @param {Set<string>} only
- * @returns {import('../../merge/pull-request.mjs').PullQueueState}
- */
-export function keepOthers(prior, next, only) {
-  /** @template T @param {Record<string, T>} from @returns {Record<string, T>} */
-  const others = (from) => Object.fromEntries(Object.entries(from).filter(([b]) => !only.has(b)));
-  const shown = [
-    ...(prior.presented?.branches ?? []).filter((b) => !only.has(b.branch)),
-    ...(next.presented?.branches ?? []),
-  ];
-  return {
-    ...next,
-    branches: { ...others(prior.branches), ...next.branches },
-    approved_ahead: { ...others(prior.approved_ahead ?? {}), ...(next.approved_ahead ?? {}) },
-    presented: shown.length
-      ? {
-          at: next.presented?.at ?? /** @type {{ at: string }} */ (prior.presented).at,
-          branches: shown,
-        }
-      : null,
-  };
 }
 
 /**
@@ -1760,10 +1770,19 @@ async function pullRequestMerge(o) {
       ...(note ? { handover_file: join(p.store.root, note) } : {}),
     };
   }
-  p.store.write(
-    PULL_STATE_KEY,
-    JSON.stringify(o.only ? keepOthers(prior, result.state, o.only) : result.state),
-  );
+  // The pass's result as a change per branch, on the state as it is now (HITLD-1077): an approval
+  // recorded while it ran stays unless the pass used or expired it.
+  const worked = new Set(o.entries.map((e) => e.branch));
+  const done = new Set([...result.merged, ...result.rejected].map((x) => x.branch));
+  const events = readLedger(p.store).events;
+  updatePullState(p.store, (now) => {
+    applyPassResult(now, prior, result.state, {
+      worked,
+      done,
+      owns: (branch) => queueBranch(events, branch) !== null,
+      only: o.only ?? null,
+    });
+  });
   // An approval given before the presentation (HITLD-821), applied now: one record of it, naming
   // this pass as the presentation it answers and the head it was applied to.
   for (const a of result.ahead.applied) {
