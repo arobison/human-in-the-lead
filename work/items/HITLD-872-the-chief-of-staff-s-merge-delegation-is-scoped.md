@@ -7,7 +7,7 @@ created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
 claimed_by: D-01M8JW875PP2NQHQ
-release_note: "The chief of staff can approve a presented pull request under a scoped delegation the owner sets in merge.pull_request.delegated_approvals (areas and an end date, never guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs), only with an independent reviewer's verdict; its squash keeps the owner's Signed-off-by and adds Approved-by, Delegated-by and Reviewed-by, and it no longer counts toward the owner's clean run."
+release_note: "The chief of staff can approve a presented pull request under a scoped delegation the owner sets in merge.pull_request.delegated_approvals (areas and an end date, never guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, the test runner and its expected skips, the typecheck, format and eval-gate settings, the installer, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs), only with an independent reviewer's verdict; its squash keeps the owner's Signed-off-by and adds Approved-by, Delegated-by and Reviewed-by, and it no longer counts toward the owner's clean run."
 ---
 
 ## Why
@@ -28,6 +28,8 @@ Decision HITLD-855 let the chief of staff approve merge-queue pull requests on i
 Operating-model review O1; decision HITLD-865. Until this lands, the chief of staff applies the scoped rule by hand: it asks the owner for guard, policy, rights and skill changes and stops for an independent read of any delegated code merge.
 
 Known gap until HITLD-930 is built: the reviewer is a free-text name (`--reviewed-by`) that the command compares only with the branch's dispatch ID and the approving session. Nothing binds it to an agent that exists or to the head it read, so the independence check rests on the chief of staff giving a true name.
+
+Files under merge.owner_paths are delegable when their area is in the entry; that is intended, since the delegation is the owner's own yes for those areas. A bare-folder merge.public_globs entry (such as `src/api` without `/**`) matches nothing here, as in publicSurface; that is a known gap, HITLD-1144.
 
 ## Built on the review skill (2026-11-22)
 

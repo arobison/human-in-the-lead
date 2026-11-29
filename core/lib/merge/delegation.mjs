@@ -18,7 +18,7 @@ import { areasOf } from './owner.mjs';
  * What no delegated approval covers, in the words the refusal, the skill and the release note use.
  */
 export const NEVER_DELEGATED_TEXT =
-  "guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs";
+  "guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, the test runner and its expected skips, the typecheck, format and eval-gate settings, the installer, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs";
 
 /**
  * The files no delegated approval covers, in any project, whatever the delegation's areas
@@ -59,6 +59,17 @@ export const NEVER_DELEGATED = Object.freeze([
   'scripts/**',
   '**/package.json',
   '**/package-lock.json',
+  // What decides whether npm test, npm run check and the CI checks pass: the test runner and the
+  // skips CI expects, the typecheck and format settings, and the eval gate and its baselines.
+  '**/core/test/run.mjs',
+  '**/core/test/expected-skips.json',
+  '**/tsconfig*.json',
+  '**/.prettierrc*',
+  '**/.prettierignore',
+  '**/evals/baselines/**',
+  '**/core/lib/eval/gate.mjs',
+  // The installer, which writes git hooks and .claude/settings.json into consuming projects.
+  '**/core/lib/install/**',
   // The release path: the plugin build, its manifests and launcher, and the release code.
   '**/core/lib/release/**',
   '**/core/lib/packaging/**',

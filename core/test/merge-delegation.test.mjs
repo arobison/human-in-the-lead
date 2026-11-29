@@ -151,6 +151,56 @@ test('no delegation covers guard, policy, rights, skill or design-rule files, wh
   assert.deepEqual(copy?.files, ['plugins/human-in-the-lead/src/api/index.js']);
 });
 
+test('no delegation covers what decides whether the checks pass, or the installer', () => {
+  const everywhere = {
+    ...POLICY,
+    rights: { areas: [...POLICY.rights.areas, { name: 'all', paths: ['**'] }] },
+    merge: {
+      pull_request: {
+        delegated_approvals: [
+          { decision: 'HITLD-855', areas: ['src', 'tracker', 'all'], until: '2026-12-31' },
+        ],
+      },
+    },
+  };
+  /** @type {Record<string, string[]>} */
+  const categories = {
+    'the test runner and the skips CI expects': [
+      'core/test/run.mjs',
+      'core/test/expected-skips.json',
+      'plugins/human-in-the-lead/core/test/run.mjs',
+    ],
+    'the typecheck and format settings': [
+      'tsconfig.json',
+      'plugins/human-in-the-lead/tsconfig.build.json',
+      '.prettierrc.json',
+      '.prettierignore',
+    ],
+    'the eval gate and its baselines': [
+      'evals/baselines/offline-0123abcd.json',
+      'plugins/human-in-the-lead/evals/baselines/offline-0123abcd.json',
+      'core/lib/eval/gate.mjs',
+      'plugins/human-in-the-lead/core/lib/eval/gate.mjs',
+    ],
+    'the installer, which writes git hooks and .claude/settings.json': [
+      'core/lib/install/install.mjs',
+      'core/lib/install/drift.mjs',
+      'plugins/human-in-the-lead/core/lib/install/upgrade.mjs',
+    ],
+  };
+  for (const [category, files] of Object.entries(categories)) {
+    for (const f of files) {
+      const r = refusal({ policy: everywhere, changed: ['src/calc.js', f] });
+      assert.equal(r?.code, 'waits-for-owner', `${category}: ${f}`);
+      assert.deepEqual(r?.files, [f], `${category}: ${f}`);
+    }
+  }
+  // The rest of the eval code and the tests themselves stay delegable inside the areas.
+  for (const f of ['core/lib/eval/offline.mjs', 'core/test/merge-delegation.test.mjs']) {
+    assert.equal(refusal({ policy: everywhere, changed: ['src/calc.js', f] }), null, f);
+  }
+});
+
 test("the owner's approval figures count only the owner's own approvals (HITLD-1096)", () => {
   const policy = { rights: POLICY.rights };
   /** @param {string} item @param {Record<string, any>} [d] */

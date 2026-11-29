@@ -24,6 +24,7 @@ test('the chief-of-staff skill states the scoped delegation of code approvals', 
     '(`approved_by: chief-of-staff`)',
     "counts in none of the owner's approval figures",
     'took the recommended option within a minute',
+    'if its entry is removed, narrowed so a changed file falls outside it, or its last day passes, or a changed file becomes public (merge.public_globs), before the queue merges it, the pull request waits for the owner',
   ]) {
     assert.ok(text.includes(said), said);
   }
