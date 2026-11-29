@@ -6,6 +6,7 @@ state: planned
 created: 2026-11-24
 project: HITLD-15
 constraint_of: [HITLD-403 c?]
+source_issue: 585
 ---
 
 ## Done when
@@ -22,3 +23,5 @@ A board built on `work claims` shows items as in progress that nobody is working
 ## Notes
 
 GitHub issue 585. rc.3. A consumer's board listed four items in progress while two were worked, from helper and replay branches and one partial merge. Related: GitHub issue 342 (run status is slow with many worktrees).
+
+GitHub issue 737 (2026-11-29) adds evidence: replay and merge-check branches made by an orchestrator carry the item's claim commit, so `work claims` lists them as orphans, and `unclaim` commits only to main so it cannot release a claim that exists only on a branch. The replay-claim handling and the unclaim part are filed as HITLD-1161.
