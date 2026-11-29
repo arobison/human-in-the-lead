@@ -2,7 +2,7 @@
 id: HITLD-1041
 title: The execute skill and the contract template name --budget-tokens in the claim command, with the brief's report-at figure
 kind: work
-state: in-progress
+state: done
 created: 2026-11-25
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
