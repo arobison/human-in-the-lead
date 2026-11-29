@@ -2,10 +2,9 @@
 id: HITLD-1143
 title: Delegated approvals name the subareas they may clear, and a changed path that is under none of them is refused, so the never-delegated list stops growing by hand
 kind: work
-state: proposed
+state: planned
 created: 2026-11-29
 project: HITLD-15
-needs: [HITLD-872]
 constraint_of: [HITLD-67 c?]
 ---
 
@@ -23,7 +22,9 @@ Three independent reads of PR 719 each found more paths the never-delegated list
 
 ## Notes
 
-Owner-held: merge path and policy. Not blocking HITLD-872, which ships the denylist with the known gap named. Do the first entry (HITLD-1141) with narrow subareas if this lands first.
+Owner-held: merge path and policy. Decision HITLD-1145 (the owner's own call, against the recommendation to ship the denylist first): PR 719 (HITLD-872) does not merge until this lands, as a further round on PR 719's own branch by the same executor, then a fresh independent read and the owner's yes at the new head. The first entry (HITLD-1141) names narrow subareas.
+
+From the fourth independent read of PR 719 (non-blocking there, in scope here): `signoffFor` reads `owner_signoff` before the lock, so a delegated approval can carry a previous sign-off or wrongly refuse a new one as `signoff-mismatch`; re-check it inside the `updatePullState` callback. Also `.gitattributes` and `evals/scenarios/**` can change gate results; the allowlist leaves both out of any delegable subarea unless the entry names them.
 
 Checked: searched work/items for allowlist and delegat; HITLD-871 allowlists tracker paths for its own merges, HITLD-872 builds the denylist, none bounds delegation by named subareas.
 
