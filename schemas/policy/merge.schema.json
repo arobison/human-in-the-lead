@@ -91,7 +91,7 @@
       "additionalProperties": false
     },
     "owner_paths": {
-      "description": "In owner mode, limits what waits for the owner: a branch that changes a file under these globs waits; a branch that changes nothing here or in owner_areas goes through the queue as in queue mode (with merge.via pull-request, it is merged once its named checks pass). The globs are read in order and the last one a file matches decides; one that starts with \"!\" takes the files it matches back out, so [\"**\", \"!work/**\"] holds everything but the tracker. A file no glob matches does not wait. With this and owner_areas both empty, every branch waits.",
+      "description": "In owner mode, limits what waits for the owner: a branch that changes a file under these globs waits; a branch that changes nothing here or in owner_areas goes through the queue as in queue mode (with merge.via pull-request, it is merged once its named checks pass). The globs are read in order and the last one a file matches decides; one that starts with \"!\" takes the files it matches back out, so [\"**\", \"!work/**\"] holds everything but the tracker. An entry that names a folder holds everything under it: \"core/\" and \"core\" are read as \"core/**\" (a bare name also holds a file of that name), and \"work/*\" holds only the files directly in work/. A file no entry matches does not wait, and hitld check policy warns about an entry that matches no file in the repository. With this and owner_areas both empty, every branch waits.",
       "$ref": "common#/$defs/globs",
       "default": []
     },

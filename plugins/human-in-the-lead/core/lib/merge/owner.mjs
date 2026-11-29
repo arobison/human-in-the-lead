@@ -5,7 +5,8 @@
 //                through the queue as in queue mode; the rest wait for the owner (all of them
 //                when both settings are empty). owner_paths is read in order, the last glob a
 //                file matches deciding, and a glob that starts with "!" takes the files it
-//                matches back out: ["**", "!work/**"] holds everything but the tracker
+//                matches back out: ["**", "!work/**"] holds everything but the tracker. An
+//                entry that names a folder ("core/" or "core") holds everything under it
 //   2. check     the queue rebases the owner's branches, runs the commit guard, the fast checks,
 //                the scanners and the full suite, and holds the tested commit (queue.mjs, hold);
 //                a branch that fails is sent back and never shown
@@ -157,8 +158,24 @@ const ownerAreas = (policy) => policy.merge?.owner_areas ?? [];
 const everywhere = (policy) => !ownerPaths(policy).length && !ownerAreas(policy).length;
 
 /**
- * Whether a file is under merge.owner_paths: read in order, the last glob that matches it decides,
- * and a glob that starts with "!" takes the files it matches back out. A file no glob matches is
+ * The globs one merge.owner_paths entry (without its "!") stands for (HITLD-1053). An entry that
+ * ends in "/" names folders and covers everything under them: "core/" is "core/**". An entry with
+ * no glob character names a file or a folder and covers it and everything under it: "core" is
+ * "core" and "core/**". Any other entry is a glob, read as written: "work/*" holds the files
+ * directly in work/ and nothing deeper.
+ * @param {string} entry @returns {string[]}
+ */
+export function ownerPathGlobs(entry) {
+  const base = entry.replace(/\/+$/, '');
+  if (!base) return [entry];
+  if (base !== entry) return [`${base}/**`];
+  return /[*?]/.test(entry) ? [entry] : [entry, `${entry}/**`];
+}
+
+/**
+ * Whether a file is under merge.owner_paths: read in order, the last entry that matches it
+ * decides, and an entry that starts with "!" takes the files it matches back out. An entry names a
+ * glob, or a folder that covers everything under it (ownerPathGlobs). A file no entry matches is
  * not under them.
  * @param {string} file @param {string[]} globs
  */
@@ -166,9 +183,58 @@ export function underOwnerPaths(file, globs) {
   let under = false;
   for (const g of globs) {
     const out = g.startsWith('!');
-    if (matchesAny([out ? g.slice(1) : g], file)) under = !out;
+    if (matchesAny(ownerPathGlobs(out ? g.slice(1) : g), file)) under = !out;
   }
   return under;
+}
+
+/**
+ * The merge.owner_paths entries that match no file of the repository (HITLD-1053): a mistyped
+ * entry holds nothing for the owner and says nothing, so `hitld check policy` names each, with
+ * what to write instead. An entry that takes files out ("!") is named too, since it takes out
+ * nothing. Each file is tested as underOwnerPaths reads the entry.
+ * @param {string[]} entries @param {readonly string[]} files the repository's files
+ * @returns {{ entry: string, message: string }[]}
+ */
+export function unmatchedOwnerPaths(entries, files) {
+  /** @type {{ entry: string, message: string }[]} */
+  const out = [];
+  for (const entry of entries) {
+    const bare = entry.startsWith('!') ? entry.slice(1) : entry;
+    const globs = ownerPathGlobs(bare);
+    if (files.some((f) => matchesAny(globs, f))) continue;
+    out.push({
+      entry,
+      message: `merge.owner_paths entry ${JSON.stringify(entry)} matches no file in the repository, so it ${entry.startsWith('!') ? 'takes nothing out' : 'holds nothing for the owner'}; ${insteadOf(bare, files)}`,
+    });
+  }
+  return out;
+}
+
+/**
+ * What to write in place of an owner_paths entry that matches nothing: the folder form of a glob
+ * whose folder holds files only deeper down, the spelling of a path that differs only in case, or
+ * else the forms an entry takes.
+ * @param {string} bare the entry without its "!" @param {readonly string[]} files
+ */
+function insteadOf(bare, files) {
+  const forms =
+    'write a path that exists: a folder as "dir/" (everything under it), a file as "dir/file", or a glob such as "dir/**"';
+  const folder = /^(.*?)\/\*$/.exec(bare.replace(/\/+$/, ''));
+  if (folder && !/[*?]/.test(folder[1]) && files.some((f) => f.startsWith(`${folder[1]}/`))) {
+    return `"*" holds only the files directly in ${folder[1]}/; write "${folder[1]}/" to hold everything under it`;
+  }
+  const lower = bare.replace(/\/+$/, '').toLowerCase();
+  if (lower && !/[*?]/.test(lower)) {
+    for (const f of files) {
+      const l = f.toLowerCase();
+      if (l === lower || l.startsWith(`${lower}/`)) {
+        const spelled = f.slice(0, lower.length);
+        return `paths are case-sensitive: the repository spells it ${JSON.stringify(spelled)}`;
+      }
+    }
+  }
+  return forms;
 }
 
 /**
@@ -688,15 +754,18 @@ function ownerPathsIn(area, policy) {
   let next;
   /** @type {string[]} */
   let reaching;
+  // An entry is compared by the globs it stands for, so "core/" reaches the area core/** does.
+  /** @param {string} g @param {string} x */
+  const overlaps = (g, x) => ownerPathGlobs(g).some((o) => globsOverlap(o, x));
   if (area === UNASSIGNED) {
     reaching = including.filter(
-      (g) => !areas.some((a) => (a.paths ?? []).some((x) => globsOverlap(g, x))),
+      (g) => !areas.some((a) => (a.paths ?? []).some((x) => overlaps(g, x))),
     );
     next = paths.filter((g) => !reaching.includes(g));
   } else {
     const own = areas.find((a) => a.name === area)?.paths ?? [];
-    reaching = including.filter((g) => own.some((x) => globsOverlap(g, x)));
-    const inside = reaching.filter((g) => allWithin([g], own));
+    reaching = including.filter((g) => own.some((x) => overlaps(g, x)));
+    const inside = reaching.filter((g) => allWithin(ownerPathGlobs(g), own));
     next = paths.filter((g) => !inside.includes(g));
     if (reaching.length > inside.length) {
       for (const x of own) if (!next.includes(`!${x}`)) next.push(`!${x}`);
