@@ -2,10 +2,12 @@
 id: HITLD-1013
 title: The quiet-machine test ignores background-priority load and reads the GPU separately
 kind: work
-state: planned
+state: done
 created: 2026-11-24
 project: HITLD-15
-constraint_of: [HITLD-405 c?]
+constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8G4D7CYTCVZFC
+release_note: "On macOS the idle test can leave out background-priority processes (`load.ignore_background` in the machine file, off by default) and reads the GPU's busy share against its own bar (`load.idle_gpu_busy`, 0.25 when unset). `hitld machine noise` checks whether background work leaves timings alone, and `hitld env status` shows the setting with the last noise test."
 ---
 
 ## Done when
@@ -20,4 +22,4 @@ GitHub issue 606 (v0.1.0-rc.1): a measurement waited more than an hour for a qui
 
 ## Notes
 
-rc.3. Platform-specific (macOS), confidence on the numbers: Guessing, taken from the report. Related: HITLD-42 (load-aware admission), HITLD-882 (env status names the top processes, indexer folders), HITLD-983 (a job can request a quiet machine).
+rc.2 (the owner moved it in on 2026-11-25). Platform-specific (macOS), confidence on the numbers: Guessing, taken from the report. Related: HITLD-42 (load-aware admission), HITLD-882 (env status names the top processes, indexer folders), HITLD-983 (a job can request a quiet machine).

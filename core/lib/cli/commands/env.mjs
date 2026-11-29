@@ -12,6 +12,9 @@ import { POLICY_PATH, findRepoRoot, loadPolicy } from '../../policy/policy.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { readPrimaryCheckout } from '../../env/primary.mjs';
 import { machineRootFor, openEnv } from '../../env/manager.mjs';
+import { outdatedCopies } from '../../env/locks.mjs';
+import { quietTestStatus } from '../../machine/noise.mjs';
+import { machineDir } from '../../settings/files.mjs';
 import {
   credentialLine,
   setupSteps,
@@ -30,7 +33,8 @@ import {
 /**
  * Open the manager for the project at the working directory.
  * @param {import('../table.mjs').CommandContext} ctx
- * @returns {{ env: ReturnType<typeof openEnv>, cwd: string, storeRoot: string } | { error: import('../table.mjs').CommandResult }}
+ * @returns {{ env: ReturnType<typeof openEnv>, cwd: string, storeRoot: string,
+ *   machine: Record<string, any> | null } | { error: import('../table.mjs').CommandResult }}
  */
 function open(ctx) {
   // Policy, tasks and scripts come from the primary checkout, which the owner controls, never from
@@ -71,6 +75,7 @@ function open(ctx) {
     }),
     cwd: repoRoot,
     storeRoot: store.root,
+    machine: loaded.layers?.machine ?? null,
   };
 }
 
@@ -196,6 +201,29 @@ const withEnv = (body) => (input, ctx) => {
   if ('error' in opened) return opened.error;
   return body(input, opened.env, ctx, opened.cwd);
 };
+
+/**
+ * What `env status` says about the locks: each resource's holders and waiters (identity, age,
+ * last renewal, wait), and, when any record or ticket was written by an older copy (no format
+ * marker), a warning naming the copies on PATH that write that format: they keep its failures
+ * (a live holder taken over at its expiry), so every copy should be upgraded (HITLD-1052).
+ * @param {ReturnType<ReturnType<typeof openEnv>['lockStatus']>} locks @param {NodeJS.ProcessEnv} env
+ */
+function lockReport(locks, env) {
+  const legacy = locks.filter((l) => l.legacy);
+  if (!legacy.length) return { locks };
+  const copies = outdatedCopies(env.PATH ?? '');
+  const where = legacy.map((l) => l.resource).join(', ');
+  return {
+    locks,
+    outdated_copies: copies,
+    warnings: [
+      copies.length
+        ? `${where}: records or tickets written by an older copy; upgrade ${copies.map((c) => `${c.path}${c.version ? ` (${c.version})` : ''}`).join(', ')}`
+        : `${where}: records or tickets written by an older copy, not on this PATH; upgrade every copy that shares this machine`,
+    ],
+  };
+}
 
 /**
  * What `env status` says about the credential detached executors run on (HITLD-880): which one,
@@ -509,13 +537,13 @@ export const commands = [
         name: 'ttl-seconds',
         type: 'integer',
         description:
-          'Expiry if not renewed; default env.lock_expiry_seconds. Asking again as the holder renews',
+          'The limit for a holder whose liveness cannot be checked (another host, or no start time); default env.lock_expiry_seconds. A holder whose process is alive and is the very one keeps the lock past it. Asking again as the holder, with the same --pid while it holds, renews at once (renewed: true), even with others queued; another process under the same dispatch is refused',
       },
       {
         name: 'pid',
         type: 'integer',
         description:
-          "The process whose life the lock follows; default the caller's parent. The lock is stale once it is gone",
+          "The process whose life the lock follows; default the caller's parent. The lock is stale once it is gone (or its ID is reused, or the machine restarts). While waiting, an interrupt removes this caller's place in the line",
       },
     ],
     run: withEnv(async (input, env) => {
@@ -539,12 +567,17 @@ export const commands = [
             holder: r.record.holder,
             ...(r.record.weight === undefined ? {} : { weight: r.record.weight }),
             expires_at: r.record.expires_at,
+            renewed: r.renewed,
+            pid: r.record.pid,
             waited_ms: r.waited_ms,
           }
         : {
             ok: false,
             error: r.timed_out ? 'lock-timeout' : 'lock-held',
-            message: `${input.resource} is held by ${r.held_by?.holder ?? 'someone else'}`,
+            message:
+              r.held_by?.holder === String(input.dispatch)
+                ? `${input.resource} is held by ${r.held_by.holder} for another process (pid ${r.held_by.pid}); a holder name is one process's, and its lock follows the --pid it was taken with`
+                : `${input.resource} is held by ${r.held_by?.holder ?? 'someone else'}`,
             held_by: r.held_by?.holder ?? null,
             waited_ms: r.waited_ms,
           };
@@ -552,7 +585,8 @@ export const commands = [
   },
   {
     name: 'env unlock',
-    summary: 'Release a lock the holder has',
+    summary:
+      "Release a lock the holder has: the one taken for --pid (default the caller's parent, as env lock takes it), or, with --force, whoever's it is (logged)",
     built_by: 'c',
     args: [
       { name: 'resource', type: 'string', required: true, description: 'The resource' },
@@ -562,13 +596,47 @@ export const commands = [
         required: true,
         description: 'The dispatch ID that holds it',
       },
+      {
+        name: 'pid',
+        type: 'integer',
+        description:
+          "The process the lock was taken for (env lock's --pid); default the caller's parent. A hold under the dispatch that another live process has is left alone without --force. Not with --force",
+      },
+      {
+        name: 'force',
+        type: 'boolean',
+        description:
+          "Remove the dispatch's hold whatever process has it, even a live one that hangs. Logged as lock_forced, with the holder's identity",
+      },
     ],
     run: withEnv((input, env) => {
+      const resource = String(input.resource);
+      const holder = String(input.dispatch);
+      const pid = typeof input.pid === 'number' ? input.pid : null;
+      if (input.force === true && pid !== null) {
+        return {
+          ok: false,
+          error: 'usage',
+          message:
+            "--force takes no --pid: it removes the dispatch's hold whatever process has it (logged as lock_forced)",
+        };
+      }
+      const asked = pid ?? process.ppid;
       const r = env.releaseLock({
-        resource: String(input.resource),
-        holder: String(input.dispatch),
+        resource,
+        holder,
+        ...(input.force === true ? { force: true } : { pid: asked }),
       });
-      return { ok: r.released, ...r };
+      // Nothing under the name is held: releasing again, or for nothing, is not a failure.
+      if (r.released || r.pid === undefined) return { ok: true, ...r };
+      // Never suggest the pid the caller already asked for, or this command's own: the hold
+      // names that pid but was not matched to it here (another identity, host or boot), so
+      // --pid cannot release it.
+      const message =
+        r.pid === asked || r.pid === process.pid
+          ? `${resource} is held by ${holder} under pid ${r.pid}, but that hold is not matched to the process with that pid here, so --pid cannot release it; it goes once stale, or end it now with --force (logged)`
+          : `${resource} is held by ${holder} for another live process (pid ${r.pid}); if that process is yours, pass --pid ${r.pid}; to end someone else's hold use --force (logged)`;
+      return { ok: false, ...r, error: 'lock-held-elsewhere', message };
     }),
   },
   {
@@ -581,13 +649,28 @@ export const commands = [
       if ('error' in opened) return opened.error;
       const { env } = opened;
       const registry = env.registry();
+      const locks = lockReport(env.lockStatus(), ctx.env);
+      const credential = credentialStatus(
+        opened.storeRoot,
+        ctx.env,
+        (ctx.now ?? (() => new Date()))().getTime(),
+      );
+      const quiet = quietTestStatus(opened.machine, machineDir({ env: ctx.env }));
+      const warnings = [
+        ...(credential.warnings ?? []),
+        ...(locks.warnings ?? []),
+        ...quiet.warnings,
+      ];
       return {
         ok: true,
         worktrees: Object.values(registry.worktrees),
         ports: Object.values(registry.ports),
-        locks: env.lockStatus(),
+        locks: locks.locks,
+        ...(locks.outdated_copies ? { outdated_copies: locks.outdated_copies } : {}),
         lock_waits: env.lockWaits(),
-        ...credentialStatus(opened.storeRoot, ctx.env, (ctx.now ?? (() => new Date()))().getTime()),
+        quiet_test: quiet.quiet_test,
+        ...credential,
+        ...(warnings.length ? { warnings } : {}),
       };
     },
   },

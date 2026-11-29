@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, connect } from 'node:net';
@@ -1194,10 +1195,8 @@ test('a lock that is held fails at once without wait, and a wait can time out', 
   });
   assert.equal(t.acquired, false);
   assert.equal(!t.acquired && t.timed_out, true);
-  assert.deepEqual(env.releaseLock({ resource: 'gpu', holder: 'D-2' }), {
-    released: false,
-    held_by: 'D-1',
-  });
+  // D-2 holds nothing: nothing goes, and D-1's hold is not this release's to name.
+  assert.deepEqual(env.releaseLock({ resource: 'gpu', holder: 'D-2' }), { released: false });
   assert.ok(a.handle.release());
   assert.ok((await env.acquireLock({ resource: 'gpu', holder: 'D-2' })).acquired);
   env.releaseLock({ resource: 'gpu', holder: 'D-2' });
@@ -1250,9 +1249,29 @@ test('a lock whose holder process is gone is taken over; a live holder is not', 
   env.releaseLock({ resource: 'gpu', holder: 'D-NEW' });
 });
 
-test('a lock past its expiry without renewal is stale; renewing keeps it', async (t) => {
+/**
+ * Make the lock records under a machine directory ones whose holder's liveness cannot be checked:
+ * no start time, as a copy that could not read it writes them. Their expiry is then the limit.
+ * @param {string} machineRoot
+ */
+function withoutStartTimes(machineRoot) {
+  const locks = join(machineRoot, 'locks');
+  const files = readdirSync(locks).flatMap((n) =>
+    n.endsWith('.lock')
+      ? [join(locks, n)]
+      : n.endsWith('.holders')
+        ? readdirSync(join(locks, n)).map((h) => join(locks, n, h))
+        : [],
+  );
+  for (const f of files) {
+    const r = JSON.parse(readFileSync(f, 'utf8'));
+    writeFileSync(f, JSON.stringify({ ...r, pid_start: null, start: null }) + '\n');
+  }
+}
+
+test('a live holder past its expiry keeps its lock; one whose liveness cannot be checked is stale past it', async (t) => {
   const repoRoot = makeRepo();
-  const { env } = await makeEnv({ repoRoot });
+  const { env, machineRoot } = await makeEnv({ repoRoot });
   // Only Date is mocked: the lock reads the clock, and its expiry passes without a real wait.
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const a = await env.acquireLock({
@@ -1263,6 +1282,15 @@ test('a lock past its expiry without renewal is stale; renewing keeps it', async
   });
   assert.ok(a.acquired);
   t.mock.timers.tick(1200);
+  // Its process is this one, alive, and its start time says it is the very one: the clock never
+  // revokes it (HITLD-1052), and another caller is refused, past the pid-reuse window too.
+  assert.equal(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale, null);
+  t.mock.timers.tick(20_000);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale, null);
+  const other = await env.acquireLock({ resource: 'benchmark', holder: 'D-2', autoRenew: false });
+  assert.equal(other.acquired, false);
+  // Without a start time to compare, the expiry is the limit.
+  withoutStartTimes(machineRoot);
   assert.match(String(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale), /expired/);
   // the same holder asking again renews, so it is no longer stale
   const again = await env.acquireLock({ resource: 'benchmark', holder: 'D-1', ttlSeconds: 60 });
@@ -1401,6 +1429,8 @@ test('a weighted holder whose process is gone, or that expired, is taken over', 
   });
   assert.ok(a.acquired);
   t.mock.timers.tick(1200);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.stale, null, 'a live holder');
+  withoutStartTimes(machineRoot);
   assert.match(String(env.lockStatus().find((l) => l.resource === 'gpu')?.stale), /expired/);
   const again = await env.acquireLock({ resource: 'gpu', holder: 'D-1', ttlSeconds: 60 });
   assert.ok(again.acquired, 'asking again as the holder renews');
@@ -1446,6 +1476,225 @@ test('a holder asking again with another weight renews and keeps the weight it h
   env.releaseLock({ resource: 'gpu', holder: 'D-1' });
 });
 
+// ---------------------------------------------------------------------------------------------
+// Asking again as the holder (HITLD-1050): a renewal never queues, and a holder name is one
+// process's
+
+/**
+ * Holder A holds, holder B waits behind it, and A asks again with wait and a short timeout: A's
+ * request is renewed at once, ahead of the queue, and B stays queued until A releases.
+ * @param {{ capacity?: Record<string, number>, weightA: number, weightB: number }} o
+ */
+async function askAgainWhileOthersWait(o) {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: o.capacity });
+  const gpu = () => env.lockStatus().find((l) => l.resource === 'gpu');
+  const a = await env.acquireLock({ resource: 'gpu', holder: 'D-A', weight: o.weightA });
+  assert.ok(a.acquired);
+  const b = env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-B',
+    weight: o.weightB,
+    wait: true,
+    timeoutMs: 10_000,
+    pollMs: 10,
+  });
+  for (let i = 0; i < 200 && !gpu()?.waiting.includes('D-B'); i++) await sleep(5);
+  assert.deepEqual(gpu()?.waiting, ['D-B'], 'B waits for A');
+  const again = await env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-A',
+    weight: o.weightA,
+    wait: true,
+    timeoutMs: 1000,
+    pollMs: 10,
+  });
+  assert.equal(again.acquired, true, "A's second request is not queued behind B");
+  assert.equal(again.acquired && again.renewed, true);
+  assert.equal(again.acquired && again.record.acquired_at, a.record.acquired_at);
+  assert.ok(again.waited_ms < 500, `renewed at once, not after ${again.waited_ms} ms`);
+  assert.deepEqual(gpu()?.waiting, ['D-B'], 'B stays queued');
+  assert.equal(gpu()?.used, o.capacity ? o.weightA : 1, 'renewing adds no weight');
+  const renewedEvent = env
+    .events()
+    .findLast((e) => e.kind === 'lock_acquired' && e.holder === 'D-A');
+  assert.equal(renewedEvent?.renewed, true);
+  // The two requests share one grant (HITLD-1052): one handle's release leaves the other's hold.
+  assert.equal(again.acquired && again.handle.token, a.handle.token, 'the same grant');
+  assert.ok(a.handle.release());
+  assert.equal(a.handle.release(), false, 'a second release of one handle gives up nothing');
+  assert.equal(gpu()?.held_by, 'D-A', "the other handle's hold stays");
+  assert.deepEqual(gpu()?.waiting, ['D-B']);
+  assert.ok(again.acquired && again.handle.release());
+  const got = await b;
+  assert.ok(got.acquired, 'B takes it once A releases');
+  assert.equal(got.acquired && got.renewed, false);
+  got.acquired && got.handle.release();
+}
+
+test('a holder asking again while another waits is renewed at once, and the waiter stays queued', async () => {
+  await askAgainWhileOthersWait({ weightA: 1, weightB: 1 });
+});
+
+test('a weighted holder asking again while a heavier one waits is renewed at once', async () => {
+  await askAgainWhileOthersWait({ capacity: { gpu: 4 }, weightA: 3, weightB: 2 });
+});
+
+/**
+ * A separate process that takes a lock and keeps it until it is killed.
+ * @param {Record<string, unknown>} ctxValue @param {Record<string, unknown>} request
+ */
+async function holdInChild(ctxValue, request) {
+  const code = `
+    import { acquireLock } from ${JSON.stringify(pathToFileURL(LOCKS_MJS).href)};
+    const r = await acquireLock(${JSON.stringify(ctxValue)}, ${JSON.stringify(request)});
+    console.log(r.acquired ? 'held' : 'failed');
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  children.add(child);
+  await new Promise((resolve, reject) => {
+    child.stdout.once('data', (d) =>
+      String(d).includes('held') ? resolve(undefined) : reject(new Error(String(d))),
+    );
+    child.once('error', reject);
+  });
+  return child;
+}
+
+/** @param {import('node:child_process').ChildProcess} child */
+const killChild = async (child) => {
+  child.kill('SIGKILL');
+  await new Promise((r) => child.once('exit', r));
+};
+
+test('another process asking under a live holder name is refused with the holder named, at once', async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const { env } = await makeEnv({ repoRoot, machineRoot });
+  const child = await holdInChild(
+    { machineRoot },
+    { resource: 'gpu', holder: 'D-1', autoRenew: false },
+  );
+  const now = await env.acquireLock({ resource: 'gpu', holder: 'D-1' });
+  assert.equal(now.acquired, false, 'not let in as a renewal');
+  assert.equal(!now.acquired && now.held_by?.holder, 'D-1');
+  assert.equal(!now.acquired && now.held_by?.pid, child.pid);
+  const waited = await env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-1',
+    wait: true,
+    timeoutMs: 3000,
+    pollMs: 10,
+  });
+  assert.equal(waited.acquired, false);
+  assert.equal(!waited.acquired && waited.timed_out, false, 'refused, not queued');
+  assert.ok(waited.waited_ms < 1500, `refused at once, not after ${waited.waited_ms} ms`);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.held_by, 'D-1');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.record?.pid, child.pid);
+
+  // Once that process is gone, its lock is stale and the name is taken over like any other.
+  await killChild(child);
+  const taken = await env.acquireLock({ resource: 'gpu', holder: 'D-1' });
+  assert.ok(taken.acquired);
+  assert.equal(taken.acquired && taken.renewed, false);
+  assert.equal(taken.acquired && taken.record.pid, process.pid);
+  assert.equal(env.events().findLast((e) => e.kind === 'lock_takeover')?.previous_holder, 'D-1');
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+});
+
+test('another process asking under a live weighted holder name is refused; the room stays for others', async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const capacity = { gpu: 4 };
+  const { env } = await makeEnv({ repoRoot, machineRoot, capacity });
+  const child = await holdInChild(
+    { machineRoot, capacity },
+    { resource: 'gpu', holder: 'D-1', weight: 1, autoRenew: false },
+  );
+  for (const wait of [false, true]) {
+    const r = await env.acquireLock({
+      resource: 'gpu',
+      holder: 'D-1',
+      weight: 2,
+      wait,
+      timeoutMs: 3000,
+    });
+    assert.equal(r.acquired, false, `wait ${wait}: not let in as a renewal`);
+    assert.equal(!r.acquired && r.held_by?.holder, 'D-1');
+    assert.equal(!r.acquired && r.timed_out, false);
+  }
+  const other = await env.acquireLock({ resource: 'gpu', holder: 'D-2', weight: 3 });
+  assert.ok(other.acquired, 'the rest of the capacity is still free');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.used, 4);
+  other.acquired && other.handle.release();
+  await killChild(child);
+  const taken = await env.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 2 });
+  assert.ok(taken.acquired);
+  assert.equal(taken.acquired && taken.record.weight, 2, 'a new hold, not the dead one renewed');
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+});
+
+test("a second merge under the merge queue's holder name is refused while the first holds it", async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const { env } = await makeEnv({ repoRoot, machineRoot });
+  const child = await holdInChild(
+    { machineRoot, repoRoot: real(repoRoot) },
+    { resource: 'merge-queue', holder: 'merge-queue' },
+  );
+  // As the orchestrator's merge asks for it.
+  const second = await env.acquireLock({
+    resource: 'merge-queue',
+    holder: 'merge-queue',
+    wait: false,
+  });
+  assert.equal(second.acquired, false, 'two merges never run at once');
+  assert.equal(!second.acquired && second.held_by?.holder, 'merge-queue');
+  assert.equal(!second.acquired && second.held_by?.pid, child.pid);
+  await killChild(child);
+  const next = await env.acquireLock({
+    resource: 'merge-queue',
+    holder: 'merge-queue',
+    wait: false,
+  });
+  assert.ok(next.acquired);
+  next.acquired && next.handle.release();
+});
+
+test('the process a lock follows is its identity: the same pid renews, another is refused', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  // As the command line takes it: following the caller's parent, a process that outlives this ask.
+  const first = await env.acquireLock({
+    resource: 'benchmark',
+    holder: 'D-1',
+    pid: process.ppid,
+    autoRenew: false,
+  });
+  assert.ok(first.acquired);
+  const same = await env.acquireLock({
+    resource: 'benchmark',
+    holder: 'D-1',
+    pid: process.ppid,
+    autoRenew: false,
+  });
+  assert.equal(same.acquired && same.renewed, true);
+  const other = await env.acquireLock({ resource: 'benchmark', holder: 'D-1', autoRenew: false });
+  assert.equal(other.acquired, false);
+  assert.equal(!other.acquired && other.held_by?.pid, process.ppid);
+  // Released by name for another process: left alone, and that process named; for its own, gone.
+  assert.deepEqual(env.releaseLock({ resource: 'benchmark', holder: 'D-1' }), {
+    released: false,
+    held_by: 'D-1',
+    pid: process.ppid,
+  });
+  assert.deepEqual(env.releaseLock({ resource: 'benchmark', holder: 'D-1', pid: process.ppid }), {
+    released: true,
+  });
+});
+
 test('holders whose names differ only by case keep separate records', async () => {
   const repoRoot = makeRepo();
   const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
@@ -1461,10 +1710,12 @@ test('holders whose names differ only by case keep separate records', async () =
 
 test('status names a live holder when the oldest weighted one is stale, so the planner waits', async (t) => {
   const repoRoot = makeRepo();
-  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  const { env, machineRoot } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const old = { resource: 'gpu', holder: 'D-1', ttlSeconds: 1, autoRenew: false };
   assert.ok((await env.acquireLock(old)).acquired);
+  // D-1's liveness cannot be checked, so its expiry is its limit.
+  withoutStartTimes(machineRoot);
   t.mock.timers.tick(10);
   const live = { resource: 'gpu', holder: 'D-2', ttlSeconds: 60, autoRenew: false };
   assert.ok((await env.acquireLock(live)).acquired);
@@ -1478,13 +1729,22 @@ test('status names a live holder when the oldest weighted one is stale, so the p
   env.releaseLock({ resource: 'gpu', holder: 'D-2' });
 });
 
-test('an unreadable lock record shows as stale, with or without a capacity', async () => {
+test('an unreadable lock record shows as stale once it has stayed so, with or without a capacity', async () => {
   for (const capacity of [undefined, { benchmark: 4 }]) {
     const repoRoot = makeRepo();
     const machineRoot = dir('machine');
     const { env } = await makeEnv({ repoRoot, machineRoot, capacity });
     mkdirSync(join(machineRoot, 'locks'), { recursive: true });
-    writeFileSync(join(machineRoot, 'locks', 'benchmark.lock'), '{not json');
+    const path = join(machineRoot, 'locks', 'benchmark.lock');
+    writeFileSync(path, '{not json');
+    // Just written: a copy that creates the file and then writes it is seen half-written between
+    // the two (HITLD-1051), so it is held for a moment, not taken over.
+    const fresh = env.lockStatus().find((l) => l.resource === 'benchmark');
+    assert.equal(fresh?.stale, null, `capacity ${JSON.stringify(capacity)}`);
+    assert.equal(fresh?.record, null);
+    assert.equal(fresh?.used, capacity ? 4 : 1);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
     const status = env.lockStatus().find((l) => l.resource === 'benchmark');
     assert.equal(status?.stale, 'its record is unreadable', `capacity ${JSON.stringify(capacity)}`);
     assert.equal(status?.record, null);
@@ -2276,6 +2536,26 @@ test('hitld env: setup, port, lock, exec and cleanup through the command line', 
   const busy = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-8']);
   assert.equal(busy.code, 1);
   assert.equal(busy.json.held_by, 'D-7');
+  // Asking again as the holder, for the same process, renews; for another process it is refused.
+  const renewal = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7', '--wait']);
+  assert.equal(renewal.code, 0, renewal.out);
+  assert.equal(renewal.json.holder, 'D-7');
+  assert.equal(renewal.json.renewed, true);
+  assert.equal(lock.json.renewed, false);
+  const pid = String(process.pid);
+  const elsewhere = await hitld([
+    'env',
+    'lock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    pid,
+  ]);
+  assert.equal(elsewhere.code, 1);
+  assert.equal(elsewhere.json.held_by, 'D-7');
+  assert.match(elsewhere.json.message, /held by D-7 for another process \(pid \d+\)/);
 
   const status = await hitld(['env', 'status']);
   assert.equal(status.json.worktrees.length, 1);
@@ -2284,6 +2564,137 @@ test('hitld env: setup, port, lock, exec and cleanup through the command line', 
     status.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').held_by,
     'D-7',
   );
+
+  // Unlock (HITLD-1052): for another process the hold stays, named, and the message says how to
+  // go on without inviting a borrowed --pid; --force takes no --pid; --force ends it, logged; and
+  // unlocking a name that holds nothing is not a failure.
+  const holderPid = status.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').record
+    .pid;
+  const notMine = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    pid,
+  ]);
+  assert.equal(notMine.code, 1, notMine.out);
+  assert.equal(notMine.json.error, 'lock-held-elsewhere');
+  assert.equal(notMine.json.pid, holderPid);
+  assert.match(
+    notMine.json.message,
+    /if that process is yours, pass --pid \d+; to end someone else's hold use --force \(logged\)/,
+  );
+  const both = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--force',
+    '--pid',
+    String(holderPid),
+  ]);
+  assert.notEqual(both.code, 0);
+  assert.equal(both.json.error, 'usage');
+  assert.match(both.json.message, /--force takes no --pid/);
+  const stillHeld = await hitld(['env', 'status']);
+  assert.equal(
+    stillHeld.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').held_by,
+    'D-7',
+  );
+  const forced = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--force',
+  ]);
+  assert.equal(forced.code, 0, forced.out);
+  assert.deepEqual([forced.json.ok, forced.json.released], [true, true]);
+  const noop = await hitld(['env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(noop.code, 0, noop.out);
+  assert.deepEqual([noop.json.ok, noop.json.released, noop.json.held_by], [true, false, undefined]);
+  // Taken for the caller's parent (the default), and released with no --pid from a caller with
+  // that same parent; the same command run by a process with another parent is refused.
+  const retake = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(retake.code, 0, retake.out);
+  const bin = fileURLToPath(new URL('../bin/hitld.mjs', import.meta.url));
+  const otherParent = spawnSync(
+    process.execPath,
+    [bin, 'env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7'],
+    { cwd: repoRoot, env, encoding: 'utf8' },
+  );
+  assert.equal(otherParent.status, 1, otherParent.stdout + otherParent.stderr);
+  assert.equal(JSON.parse(otherParent.stdout).error, 'lock-held-elsewhere');
+  assert.equal(JSON.parse(otherParent.stdout).pid, holderPid);
+  const mine = await hitld(['env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.deepEqual([mine.code, mine.json.released], [0, true]);
+  // A caller whose identity cannot be read (as /proc hides another user's process): the CLI,
+  // run with its parent's /proc entry hidden, takes the lock with no identity, takes it again as
+  // a renewal rather than a conflict, and releases it by name. Linux only (the start tick).
+  if (existsSync(`/proc/${process.pid}/stat`)) {
+    const preload = fileURLToPath(new URL('./helpers/hide-identity.mjs', import.meta.url));
+    /** @param {string[]} argv */
+    const hiddenCli = (argv) => {
+      const r = spawnSync(process.execPath, ['--import', preload, bin, ...argv], {
+        cwd: repoRoot,
+        env: { ...env, HIDE_IDENTITY_PIDS: String(process.pid) },
+        encoding: 'utf8',
+      });
+      return { code: r.status, out: r.stdout + r.stderr, json: JSON.parse(r.stdout) };
+    };
+    const gpuLock = ['--resource', 'gpu', '--dispatch', 'D-7'];
+    const hiddenLock = hiddenCli(['env', 'lock', ...gpuLock]);
+    assert.equal(hiddenLock.code, 0, hiddenLock.out);
+    assert.equal(hiddenLock.json.renewed, false);
+    const unread = (await hitld(['env', 'status'])).json.locks.find(
+      (/** @type {any} */ l) => l.resource === 'gpu',
+    ).record;
+    assert.deepEqual([unread.pid, unread.start], [process.pid, null], 'held with no identity');
+    const hiddenAgain = hiddenCli(['env', 'lock', ...gpuLock]);
+    assert.equal(hiddenAgain.code, 0, hiddenAgain.out);
+    assert.equal(hiddenAgain.json.renewed, true);
+    const hiddenUnlock = hiddenCli(['env', 'unlock', ...gpuLock]);
+    assert.deepEqual([hiddenUnlock.code, hiddenUnlock.json.released], [0, true], hiddenUnlock.out);
+    assert.equal(
+      (await hitld(['env', 'status'])).json.locks.find(
+        (/** @type {any} */ l) => l.resource === 'gpu',
+      ).held_by,
+      null,
+    );
+  }
+  const relock = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(relock.code, 0, relock.out);
+  // Held for the very pid the release asks for, under another kind of identity (not verified, so
+  // live until its expiry): kept, and the message never suggests the --pid already given.
+  const gpuFile = readdirSync(xdg, { recursive: true, encoding: 'utf8' })
+    .map((f) => join(xdg, f))
+    .find((f) => f.endsWith('.lock') && JSON.parse(readFileSync(f, 'utf8')).resource === 'gpu');
+  assert.ok(gpuFile);
+  const held = JSON.parse(readFileSync(gpuFile, 'utf8'));
+  writeFileSync(gpuFile, JSON.stringify({ ...held, start: 'utc:another kind' }) + '\n');
+  const sameAsked = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    String(held.pid),
+  ]);
+  assert.equal(sameAsked.code, 1, sameAsked.out);
+  assert.equal(sameAsked.json.error, 'lock-held-elsewhere');
+  assert.equal(sameAsked.json.pid, held.pid);
+  assert.doesNotMatch(sameAsked.json.message, /pass --pid/);
+  assert.match(sameAsked.json.message, /--pid cannot release it; .* --force \(logged\)/);
+  writeFileSync(gpuFile, JSON.stringify(held) + '\n');
 
   // the executor's dispatch may run the declared task
   const exec = await asExecutor(['env', 'exec', 'publish'], 'D-7');
