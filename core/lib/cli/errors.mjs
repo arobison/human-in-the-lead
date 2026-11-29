@@ -72,6 +72,8 @@ export const ERROR_CODES = Object.freeze({
   'forbidden-correction': 'The correction would change an entry this caller may not correct.',
   'already-corrected':
     'The ledger event was already corrected; correct the event that corrected it, which now stands.',
+  'tokens-disagree':
+    'The corrected token total disagrees with the parts given beside it; nothing was recorded. Leave the total out and it is computed from the parts.',
   'no-estimate':
     'The dispatch carries no start estimate of its own (a follow-up): correct the earlier dispatch it reads its estimate from.',
 

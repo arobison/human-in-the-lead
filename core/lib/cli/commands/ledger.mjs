@@ -254,6 +254,87 @@ const OWN_FIELDS = [
   'usage',
 ];
 /**
+ * The parts a completion's tokens are the sum of: the flag, the ledger's usage field, and what it
+ * is. Cache reads are kept apart and never counted (schemas/ledger-entry.schema.json, usage).
+ * @type {[string, 'input_tokens' | 'output_tokens' | 'cache_write_tokens', string][]}
+ */
+const TOKEN_PARTS = [
+  ['input-tokens', 'input_tokens', 'Uncached input, from the session record: a part of the total'],
+  ['output-tokens', 'output_tokens', 'Output, from the session record: a part of the total'],
+  [
+    'cache-write-tokens',
+    'cache_write_tokens',
+    'Input written to the cache, from the session record: a part of the total',
+  ],
+];
+
+/**
+ * The figure a correction records (HITLD-1125). Given the parts, the total is their sum, and a
+ * --tokens that disagrees with them is refused: a total typed by hand beside its parts was how
+ * HITLD-1054 came to read 330,997 for parts that sum to 210,997. Given no parts, --tokens alone.
+ * @param {Record<string, unknown>} input
+ * @returns {{ ok: true, tokens: number, usage: Record<string, number> | null } | { ok: false, error: string, message: string, [k: string]: unknown }}
+ */
+function correctedFigure(input) {
+  /** @param {unknown} v */
+  const whole = (v) => Number.isInteger(v) && /** @type {number} */ (v) >= 0;
+  const named = [...TOKEN_PARTS.map(([flag]) => flag), 'cache-read-tokens'];
+  const bad = ['tokens', ...named].filter((f) => input[f] !== undefined && !whole(input[f]));
+  if (bad.length) {
+    return {
+      ok: false,
+      error: 'usage',
+      message: `${bad.map((f) => `--${f}`).join(', ')} must be a whole number, 0 or more`,
+    };
+  }
+  const given = TOKEN_PARTS.filter(([flag]) => input[flag] !== undefined);
+  if (!given.length) {
+    if (input['cache-read-tokens'] !== undefined) {
+      return {
+        ok: false,
+        error: 'usage',
+        message: `--cache-read-tokens is kept beside the parts: give ${TOKEN_PARTS.map(([f]) => `--${f}`).join(', ')} with it`,
+      };
+    }
+    if (input.tokens === undefined) {
+      return {
+        ok: false,
+        error: 'usage',
+        message: `give the parts from the session record (${TOKEN_PARTS.map(([f]) => `--${f}`).join(', ')}), or --tokens when no record is available`,
+      };
+    }
+    return { ok: true, tokens: /** @type {number} */ (input.tokens), usage: null };
+  }
+  if (given.length < TOKEN_PARTS.length) {
+    const missing = TOKEN_PARTS.filter(([flag]) => input[flag] === undefined);
+    return {
+      ok: false,
+      error: 'usage',
+      message: `the total is the sum of every part: give ${missing.map(([f]) => `--${f}`).join(', ')} too (0 when the record has none)`,
+    };
+  }
+  /** @type {Record<string, number>} */
+  const usage = {};
+  let sum = 0;
+  for (const [flag, field] of TOKEN_PARTS) {
+    usage[field] = /** @type {number} */ (input[flag]);
+    sum += usage[field];
+  }
+  if (input['cache-read-tokens'] !== undefined) {
+    usage.cache_read_tokens = /** @type {number} */ (input['cache-read-tokens']);
+  }
+  if (input.tokens !== undefined && input.tokens !== sum) {
+    return {
+      ok: false,
+      error: 'tokens-disagree',
+      message: `--tokens ${input.tokens} disagrees with its parts, which sum to ${sum} (input ${usage.input_tokens} + output ${usage.output_tokens} + cache writes ${usage.cache_write_tokens}; cache reads are never counted); leave --tokens out and the total is computed`,
+      sum,
+    };
+  }
+  return { ok: true, tokens: sum, usage };
+}
+
+/**
  * What a correction of a dispatch's start estimate does not copy from it: its own, or set afresh.
  * A corrected estimate is typed by hand and rests on no completion (HITLD-450).
  */
@@ -397,9 +478,19 @@ const table = [
       {
         name: 'tokens',
         type: 'integer',
-        required: true,
         description:
-          'What the dispatch cost: output tokens plus fresh input (uncached input and cache writes), never cache reads',
+          'What the dispatch cost: output tokens plus fresh input (uncached input and cache writes), never cache reads. With the parts, computed from them, and refused when it disagrees with them',
+      },
+      ...TOKEN_PARTS.map(([name, , description]) => ({
+        name,
+        type: /** @type {const} */ ('integer'),
+        description,
+      })),
+      {
+        name: 'cache-read-tokens',
+        type: 'integer',
+        description:
+          'Input read from the cache, from the same record: kept beside the parts, never counted in the total',
       },
       {
         name: 'why',
@@ -414,15 +505,10 @@ const table = [
     ],
     run: (input, ctx) =>
       guarded(() => {
-        const tokens = /** @type {number} */ (input.tokens);
         const why = String(input.why ?? '').trim();
-        if (!Number.isInteger(tokens) || tokens < 0) {
-          return {
-            ok: false,
-            error: 'usage',
-            message: '--tokens must be a whole number, 0 or more',
-          };
-        }
+        const figure = correctedFigure(input);
+        if (!figure.ok) return figure;
+        const { tokens, usage } = figure;
         if (!why)
           return { ok: false, error: 'usage', message: '--why must say why, in a sentence' };
         const s = setup(input, ctx);
@@ -478,6 +564,7 @@ const table = [
           ...kept,
           tokens,
           tokens_source: 'typed',
+          ...(usage ? { usage } : {}),
           corrects: id,
           notes: `${target.notes ? `${target.notes}; ` : ''}tokens corrected from ${before ?? 'none'} to ${tokens} by ${by.session}: ${why}`,
         });
