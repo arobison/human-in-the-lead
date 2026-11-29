@@ -7,7 +7,7 @@ created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
 claimed_by: D-01M8JW875PP2NQHQ
-release_note: "The chief of staff can approve a presented pull request under a scoped delegation the owner sets in merge.pull_request.delegated_approvals (areas and an end date, never guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, the test runner and its expected skips, the typecheck, format and eval-gate settings, the installer, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs), only with an independent reviewer's verdict; its squash keeps the owner's Signed-off-by and adds Approved-by, Delegated-by and Reviewed-by, and it no longer counts toward the owner's clean run."
+release_note: "The chief of staff can approve a presented pull request under a scoped delegation the owner sets in merge.pull_request.delegated_approvals (areas and an end date, never guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, the test runner, its helpers and its expected skips, the typecheck, format and eval-gate settings, the installer, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs), only with an independent reviewer's verdict; its squash keeps the owner's Signed-off-by and adds Approved-by, Delegated-by and Reviewed-by, and it no longer counts toward the owner's clean run."
 ---
 
 ## Why

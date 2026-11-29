@@ -165,16 +165,25 @@ test('no delegation covers what decides whether the checks pass, or the installe
   };
   /** @type {Record<string, string[]>} */
   const categories = {
-    'the test runner and the skips CI expects': [
+    'the test runner, its helpers and the skips CI expects': [
       'core/test/run.mjs',
       'core/test/expected-skips.json',
       'plugins/human-in-the-lead/core/test/run.mjs',
+      'core/test/helpers/isolated-home.mjs',
+      'core/test/helpers/skips-reporter.mjs',
+      'plugins/human-in-the-lead/core/test/helpers/isolated-home.mjs',
     ],
     'the typecheck and format settings': [
       'tsconfig.json',
       'plugins/human-in-the-lead/tsconfig.build.json',
       '.prettierrc.json',
       '.prettierignore',
+      'prettier.config.mjs',
+      'src/nested/prettier.config.mjs',
+      'plugins/human-in-the-lead/prettier.config.cjs',
+      '.editorconfig',
+      'src/nested/.editorconfig',
+      'plugins/human-in-the-lead/.editorconfig',
     ],
     'the eval gate and its baselines': [
       'evals/baselines/offline-0123abcd.json',
@@ -196,7 +205,11 @@ test('no delegation covers what decides whether the checks pass, or the installe
     }
   }
   // The rest of the eval code and the tests themselves stay delegable inside the areas.
-  for (const f of ['core/lib/eval/offline.mjs', 'core/test/merge-delegation.test.mjs']) {
+  for (const f of [
+    'core/lib/eval/offline.mjs',
+    'core/test/merge-delegation.test.mjs',
+    'core/test/fixtures/sample.json',
+  ]) {
     assert.equal(refusal({ policy: everywhere, changed: ['src/calc.js', f] }), null, f);
   }
 });
