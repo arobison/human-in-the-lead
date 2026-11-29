@@ -1,5 +1,14 @@
 {
   "$comment": "Runs the human-in-the-lead plugin hooks in cloud sessions, which do not install plugins (HITLD-792; scripts/cloud-plugin-start.mjs). Outside the cloud every hook here exits at once. core/test/cloud-plugin.test.mjs keeps it matched to plugins/human-in-the-lead/hooks/hooks.json.",
+  "permissions": {
+    "allow": [
+      "Bash(touch /tmp/probe-b1-allowed)",
+      "mcp__claude-code-remote__list_repos"
+    ],
+    "deny": [
+      "Bash(touch /tmp/probe-b1-denied)"
+    ]
+  },
   "hooks": {
     "SessionStart": [
       {
