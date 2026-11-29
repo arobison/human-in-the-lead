@@ -1025,6 +1025,28 @@ export function releaseLock(ctx, request) {
   return { released: false, held_by: r.held_by, ...(r.by ? { pid: r.by.pid } : {}) };
 }
 
+/** How long a short lock waits for another holder before it gives up, and when one is stale. */
+export const SHORT_LOCK = Object.freeze({ timeoutMs: 15_000, staleMs: 30_000 });
+
+/**
+ * Run `fn` holding a short lock (HITLD-1077): for a read, one change and a write of a state file,
+ * never a wait on the network or a pass of the queue. It is not one of the resource locks above:
+ * no queue, no holder name, no record in `env status`, and the long-held `merge-queue` lock never
+ * stands in front of it, so a writer waits only for another writer's own read-change-write. It is
+ * a mutex directory (mutex.mjs) at `dir`: keep it on a machine-local path, never one that is
+ * synced or committed, since it names a process on this machine; a holder whose process is gone
+ * is taken over. It is synchronous, so callers in one process run it one at a time; it is not
+ * re-entrant: `fn` must not take the same lock again.
+ * @template T
+ * @param {string} dir the mutex directory
+ * @param {() => T} fn
+ * @param {{ timeoutMs?: number, staleMs?: number }} [options]
+ * @returns {T}
+ */
+export function withShortLock(dir, fn, options = {}) {
+  return withMutexSync(dir, fn, { ...SHORT_LOCK, ...options });
+}
+
 /** @param {LockRecord | null} r */
 const legacy = (r) => !!r && r.v === undefined;
 
