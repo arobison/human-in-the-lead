@@ -848,26 +848,41 @@ export function makeCommands({ openTracker }) {
           return { ok: false, error: 'policy', path: here.path, errors: here.errors };
         const o = await open(ctx, { tracker: true });
         if (o.failure) return o.failure;
+        // Fail closed: a reversal that cannot be read, or a decision the tracker cannot read for
+        // any reason but its absence, refuses the whole command, and nothing is written.
         /** @type {Set<string>} */
-        let reversed = new Set();
-        let reversals = 'read';
+        let reversed;
         try {
           reversed = new Set(
             readTrustEvents(o.deps.store)
               .filter((e) => e.kind === 'reversal' && typeof e.subject === 'string')
               .map((e) => String(e.subject)),
           );
-        } catch {
-          reversals = 'unread';
+        } catch (e) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the owner's trust record does not read (${/** @type {Error} */ (e).message}), so a reversed decision cannot be ruled out; nothing was rendered or written`,
+          };
         }
+        /** @type {unknown} */
+        let unread = null;
         const decisionOf = (/** @type {string} */ id) => {
           try {
             return /** @type {Record<string, unknown> | null} */ (o.deps.tracker.get(id) ?? null);
-          } catch {
+          } catch (e) {
+            if (/** @type {{ code?: unknown }} */ (e)?.code !== 'not-found') unread ??= e;
             return null;
           }
         };
         const { allow, authorized, refused } = renderAllow(here.policy, decisionOf, reversed);
+        if (unread) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the tracker did not read a decision behind the list (${unread instanceof Error ? unread.message : String(unread)}); nothing was rendered or written`,
+          };
+        }
         const path = resolve(root, '.claude', 'settings.json');
         /** @type {Record<string, any>} */
         let settings = {};
@@ -884,7 +899,7 @@ export function makeCommands({ openTracker }) {
         }
         const rendered = settingsWith(settings, allow);
         const current = canonicalJson(rendered) === canonicalJson(settings);
-        const found = { path, allow, authorized, refused, reversals };
+        const found = { path, allow, authorized, refused };
         if (current) return { ok: true, current: true, ...found };
         if (input.write === true) {
           mkdirSync(dirname(path), { recursive: true });

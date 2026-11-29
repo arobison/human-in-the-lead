@@ -17,6 +17,9 @@ import { loadPolicy, resolvePolicy } from '../lib/policy/policy.mjs';
 import { openTracker } from '../lib/tracker/files/tracker.mjs';
 import { makeCommands } from '../lib/cli/commands/rights.mjs';
 import { recordReversal } from '../lib/rights/flow.mjs';
+import { TRUST_KEY } from '../lib/rights/trust.mjs';
+import { CodedError } from '../lib/cli/errors.mjs';
+import { POLICY_PATH } from '../lib/policy/policy.mjs';
 import { makeProject } from './helpers/project.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -55,6 +58,10 @@ test('a default-answered decision does not authorize, nor does any answer that i
     [answered({ decider: 'C-3' }), /C-3's decision, not the owner's/],
     [answered({ state: 'planned', answer: undefined, answered_at: undefined }), /not answered/],
     [answered({ state: 'dropped' }), /dropped and not answered/],
+    [answered({ answer: '' }), /done and not answered/],
+    [answered({ answer: '   ' }), /done and not answered/],
+    [answered({ answered_at: undefined }), /done and not answered/],
+    [answered({ answered_at: '' }), /done and not answered/],
     [answered({ kind: 'work' }), /a work item, not a decision/],
     [null, /not in the tracker/],
   ];
@@ -132,12 +139,17 @@ test('the policy takes a list of exact hitld commands only', () => {
   }
 });
 
-/** @param {Record<string, Record<string, unknown>>} items */
-function setup(items) {
+/**
+ * A project whose tracker holds the items; a missing one is not found, as the files tracker says
+ * it. With `broken`, every read throws another error.
+ * @param {Record<string, Record<string, unknown>>} items @param {{ broken?: boolean }} [o]
+ */
+function setup(items, o = {}) {
   const project = makeProject({ rights: { preauthorized: LIST } });
   const tracker = /** @type {any} */ ({
     get: (/** @type {string} */ id) => {
-      if (!items[id]) throw new Error(`no item ${id}`);
+      if (o.broken) throw new Error('the tracker index is corrupt');
+      if (!items[id]) throw new CodedError('not-found', `${id} is not in the tracker`);
       return items[id];
     },
   });
@@ -187,6 +199,79 @@ test('hitld rights settings drops a command once the owner reverses its decision
   assert.equal(after.error, 'settings');
   assert.match(after.refused[0].why, /W-2 was reversed by the owner/);
   assert.deepEqual(after.allow, ['Bash(hitld merge)']);
+  // Rendered again, the reversed decision's commands are gone from the file.
+  assert.equal((await run({ write: true })).ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).permissions.allow, ['Bash(hitld merge)']);
+});
+
+/** The file before a refused run, read again after it: nothing may be written. @param {string} path */
+const untouched = (path) => {
+  mkdirSync(join(path, '..'), { recursive: true });
+  const before = JSON.stringify({ hooks: { Stop: [] } });
+  writeFileSync(path, before);
+  return () => assert.equal(readFileSync(path, 'utf8'), before);
+};
+
+test('an unreadable trust record refuses, so a reversal is never missed, and nothing is written', async () => {
+  const { project, run, path } = setup({ 'W-1': answered(), 'W-2': answered({ id: 'W-2' }) });
+  const same = untouched(path);
+  project.store.write(TRUST_KEY, '{"kind":"reversal","subject":"W-2"\nnot json\n');
+  for (const input of [{}, { write: true }]) {
+    const r = await run(input);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.error, 'settings');
+    assert.match(r.message, /trust record does not read.*nothing was rendered or written/);
+    assert.equal(r.allow, undefined);
+  }
+  same();
+});
+
+test('a tracker that fails to read a decision refuses, and nothing is written', async () => {
+  const { run, path } = setup({}, { broken: true });
+  const same = untouched(path);
+  const r = await run({ write: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'settings');
+  assert.match(r.message, /tracker did not read a decision.*index is corrupt/);
+  same();
+});
+
+test('a decision missing from the tracker renders nothing for its kind, and is not a failure', async () => {
+  const { run, path } = setup({ 'W-1': answered() });
+  untouched(path);
+  const r = await run({ write: true });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.allow, ['Bash(hitld merge)']);
+  assert.match(r.refused[0].why, /W-2 is not in the tracker/);
+});
+
+test('a settings file that is not JSON refuses, and is left as it was', async () => {
+  const { run, path } = setup({ 'W-1': answered(), 'W-2': answered({ id: 'W-2' }) });
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, '{ "hooks": ');
+  const r = await run({ write: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'settings');
+  assert.match(r.message, /does not read as JSON/);
+  assert.equal(readFileSync(path, 'utf8'), '{ "hooks": ');
+});
+
+test('an invalid policy refuses, and nothing is written', async () => {
+  const { project, run, path } = setup({ 'W-1': answered() });
+  const same = untouched(path);
+  writeFileSync(
+    join(project.root, POLICY_PATH),
+    JSON.stringify({
+      ...project.policyRaw,
+      rights: {
+        preauthorized: [{ kind: 'merge', decision: 'W-1', allow: ['hitld merge *'] }],
+      },
+    }),
+  );
+  const r = await run({ write: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'policy');
+  same();
 });
 
 test("this repository's committed settings are what its policy renders: the merge and store sync commands, never store attach", async () => {
