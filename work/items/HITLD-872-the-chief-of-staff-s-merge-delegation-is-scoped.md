@@ -7,6 +7,7 @@ created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
 claimed_by: D-01M8JW875PP2NQHQ
+release_note: "The chief of staff can approve a presented pull request under a scoped delegation the owner sets in merge.pull_request.delegated_approvals (areas and an end date, never guard, policy, rights, skill or design-rule files), only with an independent reviewer's verdict; its squash keeps the owner's Signed-off-by and adds Approved-by, Delegated-by and Reviewed-by, and it no longer counts toward the owner's clean run."
 ---
 
 ## Why

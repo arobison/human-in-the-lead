@@ -137,6 +137,7 @@ import {
   runPullRequestQueue,
   validSignoff,
 } from '../../merge/pull-request.mjs';
+import { delegationRefusal, delegationUnusable } from '../../merge/delegation.mjs';
 import { duplicateIds } from '../../tracker/files/check.mjs';
 import { mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
 import { closeByTrailer } from '../../tracker/files/closing.mjs';
@@ -1414,9 +1415,13 @@ function recordPullMerges(p, record, merged) {
       branch: m.branch,
       notes: m.delegated_by
         ? `squash-merged as pull request #${m.number} without asking, under ${m.delegated_by}, with the owner's delegated sign-off`
-        : `squash-merged as pull request #${m.number}${m.signed_off ? ", with the owner's sign-off" : ''}`,
+        : m.approval?.delegated_by
+          ? `squash-merged as pull request #${m.number}, approved by the chief of staff under ${m.approval.delegated_by} and reviewed by ${m.approval.reviewed_by}, with the owner's sign-off as their standing certification of origin`
+          : `squash-merged as pull request #${m.number}${m.signed_off ? ", with the owner's sign-off" : ''}`,
       // The decision a merge without asking was made under: the digest lists it with its reversal.
-      ...(m.delegated_by ? { decision: m.delegated_by } : {}),
+      ...(m.delegated_by || m.approval?.delegated_by
+        ? { decision: m.delegated_by ?? m.approval?.delegated_by }
+        : {}),
       ...(m.dispatch ? { dispatch: m.dispatch } : {}),
     });
   }
@@ -1430,8 +1435,12 @@ function recordPullMerges(p, record, merged) {
  * Record the owner's approval of presented pull requests (owner mode, merge.via pull-request):
  * in the queue's state, with the sign-off, and as a merge-approved ledger event. Refused unless each
  * named pull request is presented and its head has not moved since.
+ * With `delegated`, the approval is the chief of staff's under the owner's decision (HITLD-872):
+ * each pull request must fall inside the delegation's scope (delegationRefusal), or nothing is
+ * approved.
  * @param {{ p: any, all: boolean, names: string[] | null, signedOffBy: string, by: string,
- *   run?: string, github: import('../../merge/github.mjs').GitHub }} o
+ *   run?: string, github: import('../../merge/github.mjs').GitHub,
+ *   delegated?: import('../../merge/pull-request.mjs').DelegatedApproval | null }} o
  */
 function approvePullRequests(o) {
   const state = readPullState(o.p.store);
@@ -1454,12 +1463,42 @@ function approvePullRequests(o) {
     by: o.by,
     at: new Date().toISOString(),
     heads: (branch) => o.github.findPull(branch, o.p.policy.merge.main_branch)?.head ?? null,
+    ...(o.delegated
+      ? {
+          delegated: o.delegated,
+          refuse: (/** @type {import('../../merge/pull-request.mjs').Presented} */ b) =>
+            // What the queue found that makes a pull request wait is the owner's to clear.
+            b.links?.length || b.answer_unverified?.length || b.outside_claim?.length
+              ? {
+                  code: 'waits-for-owner',
+                  message: `it ${b.links?.length ? 'adds, changes or removes a symbolic link' : b.answer_unverified?.length ? 'changes a decision answer no recorded answer matches' : 'changes tracker files beyond its own item'}, which only the owner clears; put it to the owner. Nothing was approved`,
+                }
+              : delegationRefusal({
+                  policy: o.p.policy,
+                  decision: /** @type {string} */ (o.delegated?.delegated_by),
+                  changed: b.changed,
+                  builtBy: b.dispatch ?? null,
+                  approvedBy: o.by,
+                  reviewedBy: o.delegated?.reviewed_by ?? '',
+                  verdict: o.delegated?.review_verdict ?? '',
+                  now: new Date(),
+                }),
+        }
+      : {}),
   });
   if (r.refused?.moved.length) {
     throw new Refusal(
       'stale',
       `${r.refused.moved.join(', ')} changed since it was presented, so the owner approved other code; nothing was approved; run hitld merge to check it again`,
       { presented: shown },
+    );
+  }
+  const outside = r.refused?.delegation ?? [];
+  if (outside.length) {
+    throw new Refusal(
+      outside[0].refusal.code,
+      outside.map((x) => `${x.branch}: ${x.refusal.message}`).join('; '),
+      { presented: shown, refused: outside.map((x) => ({ branch: x.branch, ...x.refusal })) },
     );
   }
   if (r.refused) {
@@ -1479,7 +1518,15 @@ function approvePullRequests(o) {
       presented_at: state.presented.at,
       commit: b.head,
       by: o.by,
-      notes: `from the owner's own message; pull request #${b.number}, with the owner's sign-off`,
+      ...(o.delegated
+        ? {
+            role: o.delegated.approved_by,
+            decision: o.delegated.delegated_by,
+            notes: `approved by the chief of staff under ${o.delegated.delegated_by}, not by the owner; pull request #${b.number}, reviewed by ${o.delegated.reviewed_by} (verdict ${o.delegated.review_verdict}), with the owner's sign-off as their standing certification of origin`,
+          }
+        : {
+            notes: `from the owner's own message; pull request #${b.number}, with the owner's sign-off`,
+          }),
     });
   }
   return r.approved;
@@ -1489,14 +1536,73 @@ function approvePullRequests(o) {
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
+ * The approval command's --delegated-by <decision> (HITLD-872): the chief of staff's approval under
+ * the owner's decision, or null without the flag. Refused for any other role, outside
+ * merge.via pull-request, for a delegation policy does not hold or one past its end date, and
+ * without an independent reviewer's verdict; the scope of each pull request is checked when it is
+ * approved (delegationRefusal).
+ * @param {any} p @param {Record<string, unknown>} input @param {Ctx} ctx
+ * @returns {import('../../merge/pull-request.mjs').DelegatedApproval | null}
+ */
+function delegationInput(p, input, ctx) {
+  const reviewOnly = input['reviewed-by'] !== undefined || input['review-verdict'] !== undefined;
+  if (input['delegated-by'] === undefined) {
+    if (reviewOnly) {
+      throw new Refusal('usage', '--reviewed-by and --review-verdict go with --delegated-by');
+    }
+    return null;
+  }
+  const decision = String(input['delegated-by']).trim();
+  const envRole = typeof ctx.env.HITLD_ROLE === 'string' ? ctx.env.HITLD_ROLE : '';
+  const role = String(input.role ?? envRole);
+  if (envRole && input.role !== undefined && input.role !== envRole) {
+    throw new Refusal(
+      'not-permitted',
+      `--role ${String(input.role)} is not this session's role (HITLD_ROLE ${envRole}); nothing was approved`,
+    );
+  }
+  if (role !== 'chief-of-staff') {
+    throw new Refusal(
+      'not-permitted',
+      `an approval under the owner's delegation is the chief of staff's (HITLD-872); this session's role is ${role || 'not given'} (--role or HITLD_ROLE); nothing was approved`,
+    );
+  }
+  if (p.policy.merge.via !== 'pull-request') {
+    throw new Refusal(
+      'usage',
+      '--delegated-by approves presented pull requests: it needs merge.via pull-request; nothing was approved',
+    );
+  }
+  const unusable = delegationUnusable(p.policy, decision, ctx.now ? ctx.now() : new Date());
+  if (unusable) throw new Refusal(unusable.code, unusable.message);
+  const reviewedBy = typeof input['reviewed-by'] === 'string' ? input['reviewed-by'].trim() : '';
+  const verdict = typeof input['review-verdict'] === 'string' ? input['review-verdict'].trim() : '';
+  if (!reviewedBy || !verdict) {
+    throw new Refusal(
+      'needs-review',
+      "a delegated approval needs an independent read-only reviewer's verdict recorded with it (--reviewed-by <agent> --review-verdict approve): without one, stop and ask the owner; nothing was approved",
+    );
+  }
+  return {
+    approved_by: 'chief-of-staff',
+    delegated_by: decision,
+    reviewed_by: reviewedBy,
+    review_verdict: verdict,
+  };
+}
+
+/**
  * Record the owner's approval of one pull request's head before the queue presents it
  * (HITLD-821, merge.via pull-request): in the queue's state, with the sign-off, for the queue to
  * apply when it presents that head. A branch already presented with that head is approved as
  * presented. Refused for a branch with no open pull request, or one whose head is not the one
  * approved. The merge-approved ledger event is written when the queue applies it, naming the
  * presentation it answers.
+ * A delegated approval (HITLD-872) answers only a pull request the queue presented with that head,
+ * whose changed files it checked; one not presented yet is refused.
  * @param {{ p: any, name: string, head: string, signedOffBy: string, by: string, run?: string,
- *   github: import('../../merge/github.mjs').GitHub }} o
+ *   github: import('../../merge/github.mjs').GitHub,
+ *   delegated?: import('../../merge/pull-request.mjs').DelegatedApproval | null }} o
  */
 function approveHead(o) {
   const state = readPullState(o.p.store);
@@ -1507,6 +1613,12 @@ function approveHead(o) {
   if (shown && shown.head === o.head) {
     const approved = approvePullRequests({ ...o, all: false, names: [branch] });
     return { approved, presented: true };
+  }
+  if (o.delegated) {
+    throw new Refusal(
+      'not-presented',
+      `${branch} is not presented with head ${o.head}: a delegated approval answers a pull request the queue presented and checked; wait for the queue to present it. Nothing was approved`,
+    );
   }
   const pull = o.github.findPull(branch, o.p.policy.merge.main_branch);
   const r = approveAhead({
@@ -3641,6 +3753,30 @@ const table = [
         description:
           'With merge.via pull-request and --only naming one branch: the full commit hash of the pull request head the owner approved. Recorded before the queue presents it; the queue applies it when it presents that head, or that head with only merges of main after it, and drops it otherwise',
       },
+      {
+        name: 'delegated-by',
+        type: 'string',
+        description:
+          "The chief of staff's, with merge.via pull-request: approve presented pull requests under this owner's decision instead of the owner's own yes (HITLD-872), within the scope merge.pull_request.delegated_approvals gives it (its areas, until its end date, never a guard, policy, rights, skill or design-rule file), with an independent reviewer's verdict. The squash keeps --signoff as the owner's standing certification of origin and adds Approved-by, Delegated-by and Reviewed-by; the approval counts in none of the owner's approval figures",
+      },
+      {
+        name: 'reviewed-by',
+        type: 'string',
+        description:
+          'With --delegated-by: the independent read-only reviewer of the approved head, neither the dispatch that built the branch nor this session (its dispatch or session ID)',
+      },
+      {
+        name: 'review-verdict',
+        type: 'string',
+        description:
+          'With --delegated-by: the reviewer\'s verdict; only "approve" lets the approval stand',
+      },
+      {
+        name: 'role',
+        type: 'string',
+        description:
+          'With --delegated-by: the role of the session running it (or HITLD_ROLE); only chief-of-staff may',
+      },
       SESSION,
     ],
     run: (input, ctx) =>
@@ -3687,6 +3823,7 @@ const table = [
             );
           }
         }
+        const delegated = delegationInput(p, input, ctx);
         if (p.policy.merge.via === 'pull-request') {
           if (head !== null && names) {
             const signedOffBy = signoffOf(input);
@@ -3700,6 +3837,7 @@ const table = [
               by,
               run: p.state.run.id,
               github: githubFor(p, ctx),
+              delegated,
             });
             return {
               ok: true,
@@ -3740,6 +3878,7 @@ const table = [
             by,
             run: p.state.run.id,
             github: githubFor(p, ctx),
+            delegated,
           });
           return {
             ok: true,

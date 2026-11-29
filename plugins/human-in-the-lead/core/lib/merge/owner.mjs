@@ -75,9 +75,11 @@ import { advanceTo, runMergeQueue } from './queue.mjs';
  *
  * @typedef {{ area: string, clean_run: number, approvals: number, change: Record<string, unknown>, question: string }} Proposal
  * @typedef {{ approvals: number, as_presented: number, reverted: number, median_latency_ms: number | null, clean_run: number,
- *   delegated: number, delegated_reverted: number }} AreaApprovals delegated: merges made without
- *   asking under the owner's delegation (merge.pull_request.delegated_by); a revert of one resets
- *   the clean run
+ *   delegated: number, delegated_reverted: number, delegated_approvals: number }} AreaApprovals
+ *   delegated: merges made without asking under the owner's delegation
+ *   (merge.pull_request.delegated_by); delegated_approvals: approvals the chief of staff gave under
+ *   it (HITLD-872), which count in neither approvals, the latency nor the clean run (HITLD-1096); a
+ *   revert of either resets the clean run
  */
 
 /** The private store key of the batch last put to the owner. */
@@ -600,8 +602,11 @@ export function revertEvents(trust, item) {
 /**
  * The owner's merge approvals per area: how many, how many as presented, how many reverted since,
  * the median latency, and the clean run: the latest approvals in a row that were taken as
- * presented and not reverted. A revert of a merge made without asking under the owner's delegation
- * counts against the area too: the run starts again from the revert.
+ * presented and not reverted. Only the owner's own approvals count (decision HITLD-1096): an
+ * approval recorded with another decider (the chief of staff's under the owner's delegation) is
+ * counted apart, as delegated_approvals. A revert of a merge made without asking under the owner's
+ * delegation, or of one the chief of staff approved, counts against the area too: the run starts
+ * again from the revert.
  * @param {Record<string, any>[]} trust
  * @returns {Record<string, AreaApprovals>}
  */
@@ -621,6 +626,7 @@ export function approvalSummary(trust) {
       clean_run: 0,
       delegated: 0,
       delegated_reverted: 0,
+      delegated_approvals: 0,
       latencies: [],
     });
   /** @type {Set<string>} */
@@ -638,6 +644,12 @@ export function approvalSummary(trust) {
       continue;
     }
     if (e.kind !== 'merge-approval') continue;
+    // An approval someone other than the owner gave is not the owner's evidence (HITLD-1096).
+    if (e.decider !== undefined && e.decider !== 'owner') {
+      of(e.area).delegated_approvals++;
+      delegated.add(`${e.area}\0${e.subject}`);
+      continue;
+    }
     const a = of(e.area);
     const back = reverted.has(`${e.area}\0${e.subject}`);
     a.approvals++;
