@@ -7,9 +7,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ownerStamps } from '../lib/digest/parts.mjs';
+import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { delegationLapsed, delegationRefusal, NEVER_DELEGATED } from '../lib/merge/delegation.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import { approvalSummary } from '../lib/merge/owner.mjs';
@@ -291,6 +292,17 @@ test('a delegated approval clears only files under the subareas its entry names 
   assert.deepEqual(files(['core/lib/other/a.mjs', 'core/lib/report/a.mjs']), [
     'core/lib/other/a.mjs',
   ]);
+  // And one moved out of a subarea is refused for its new name.
+  assert.deepEqual(files(['core/lib/report/a.mjs', 'core/lib/other/a.mjs']), [
+    'core/lib/other/a.mjs',
+  ]);
+  // A subarea that is not a path inside the repository clears nothing, even where its text names
+  // the scenarios (policy load refuses it first).
+  assert.deepEqual(
+    files(['evals/scenarios/s1.json', 'evals/a.md'], policyWith(['evals/scenarios/..'])),
+    ['evals/scenarios/s1.json', 'evals/a.md'],
+  );
+  assert.deepEqual(files(['src/a.js'], policyWith(['/src', ' '])), ['src/a.js']);
   // The eval scenarios and .gitattributes only under a subarea that names them: evals/** and **
   // leave them out.
   assert.deepEqual(files(['evals/scenarios/s1.json', 'evals/README.md']), [
@@ -324,6 +336,37 @@ test('a delegated approval clears only files under the subareas its entry names 
   assert.deepEqual(delegationLapsed(narrowed, 'HITLD-855', ['core/lib/report/a.mjs'], at)?.files, [
     'core/lib/report/a.mjs',
   ]);
+});
+
+test('policy refuses a delegated subarea that is not a path inside the repository (HITLD-1143)', () => {
+  const raw = JSON.parse(
+    readFileSync(new URL('../../.human-in-the-lead/policy.json', import.meta.url), 'utf8'),
+  );
+  /** @param {string[]} subareas */
+  const load = (subareas) => {
+    const p = structuredClone(raw);
+    p.merge = {
+      ...p.merge,
+      pull_request: {
+        ...p.merge?.pull_request,
+        delegated_approvals: [
+          { decision: 'HITLD-855', areas: ['core'], subareas, until: '2026-12-31' },
+        ],
+      },
+    };
+    return resolvePolicy(p).errors;
+  };
+  assert.deepEqual(load(['core/lib/report', '**/core/lib/kb/**', 'work/items/*.md']), []);
+  for (const bad of ['evals/scenarios/..', '../outside', 'a/../b', '/etc', '', '   ']) {
+    const errors = load(['core/lib/report', bad]);
+    assert.equal(errors.length, 1, bad);
+    assert.equal(errors[0].path, 'merge.pull_request.delegated_approvals[0].subareas[1]', bad);
+    assert.match(
+      errors[0].message,
+      /a path inside the repository: not empty, not starting with \/, and with no \.\. segment/,
+      bad,
+    );
+  }
 });
 
 test('a delegated approval reads the owner sign-off from the state it changes, not an earlier read', () => {

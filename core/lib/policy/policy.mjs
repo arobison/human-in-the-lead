@@ -85,6 +85,10 @@ export function mergePolicy(base, over) {
   return out;
 }
 
+/** Why a delegated approval's subarea is refused at load (HITLD-1143). */
+const SUBAREA_NOT_SAFE =
+  'a subarea is a path inside the repository: not empty, not starting with /, and with no .. segment';
+
 /**
  * Merge a project's policy with the defaults and validate the result. A setting under its name
  * before HITLD-82 is read under the new one (settings/renamed.mjs) and named in `renamed`.
@@ -112,7 +116,14 @@ export function resolvePolicy(raw, registry = schemas()) {
   const address = isObject(remote) && Object.hasOwn(remote, 'url');
   const errors = registry
     .validateEntity('policy', merged)
-    .filter((e) => !(address && e.path === 'store.remote.url'));
+    .filter((e) => !(address && e.path === 'store.remote.url'))
+    // A delegation's subarea must be a path inside the repository (HITLD-1143): say so in words.
+    .map((e) =>
+      /\.delegated_approvals\[\d+\]\.subareas\[\d+\]$/.test(e.path) &&
+      e.message.includes('does not match the expected form')
+        ? { ...e, message: SUBAREA_NOT_SAFE }
+        : e,
+    );
   if (address) errors.unshift({ path: 'store.remote.url', message: ADDRESS_MOVED });
   return errors.length
     ? { policy: null, errors, renamed, raw: current }

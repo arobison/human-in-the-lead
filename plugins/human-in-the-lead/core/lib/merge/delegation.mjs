@@ -178,12 +178,22 @@ function subareaGlobs(s) {
 }
 
 /**
+ * A subarea that is a path inside the repository: not empty, not starting with a slash, no `..`
+ * segment (the schema refuses the others at load; one that reaches here clears nothing).
+ * @param {string} s
+ */
+export function safeSubarea(s) {
+  const t = s.trim();
+  return t !== '' && !t.startsWith('/') && !t.split('/').includes('..');
+}
+
+/**
  * The changed files under none of a delegation's subareas, the ones that only a subarea naming
  * them covers (NAMED_ONLY) counted only under such a subarea.
  * @param {Delegation} d @param {string[]} changed
  */
 export function outsideSubareas(d, changed) {
-  const subs = d.subareas ?? [];
+  const subs = (d.subareas ?? []).filter(safeSubarea);
   return changed.filter((f) => {
     const special = NAMED_ONLY.find((n) => matchesAny([n.glob], f));
     const usable = special ? subs.filter((s) => special.named(s)) : subs;

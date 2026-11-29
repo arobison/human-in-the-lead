@@ -72,9 +72,12 @@
                 "uniqueItems": true
               },
               "subareas": {
-                "description": "The folders or globs it may clear (HITLD-1143), for example [\"core/lib/report\", \"evals/baselines/**\", \"work/items/*.md\"]: a pull request falls under it only when every file it changes, a renamed file under its old and its new name, is under one of them. Each covers what it matches (a folder, a file or a glob) and everything under that; a built plugin's copy counts only when a glob takes it in (\"**/core/lib/report\"). A path under none is refused, so a new file the owner did not name waits for them. .gitattributes and evals/scenarios/** are covered only by a subarea that names them. The fixed never-delegated files stay refused whatever it names. An entry without subareas clears no file.",
+                "description": "The folders or globs it may clear (HITLD-1143), for example [\"core/lib/report/**\", \"evals/README.md\", \"work/items/*.md\"]: a pull request falls under it only when every file it changes, a renamed file under its old and its new name, is under one of them. Each covers what it matches (a folder, a file or a glob) and everything under that; a built plugin's copy counts only when a glob takes it in (\"**/core/lib/report\"). A path under none is refused, so a new file the owner did not name waits for them. .gitattributes and evals/scenarios/** are covered only by a subarea that names them. The fixed never-delegated files stay refused whatever it names. Each is a path inside the repository: not empty, not starting with /, and with no .. segment. An entry without subareas clears no file.",
                 "type": "array",
-                "items": { "type": "string", "minLength": 1 },
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!/)(?!(?:.*/)?\\.\\.(?:/|$))(?=.*\\S).+$"
+                },
                 "uniqueItems": true
               },
               "until": {
