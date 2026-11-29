@@ -11,7 +11,7 @@ constraint_of: [HITLD-67 c1]
 
 ## Done when
 
-- `.hitld/policy.json` (the project's `merge.pull_request.delegated_approvals`) gets one entry that names the chief of staff, the areas `core`, `evals` and the tracker files under `work/`, and `until` 2026-12-06, recorded with its basis (decision HITLD-1140).
+- `.hitld/policy.json` (the project's `merge.pull_request.delegated_approvals`) gets one entry that names the chief of staff, the delegable `subareas` (HITLD-1143: folders or globs under `core`, `evals` and the tracker files under `work/`, listed for the owner's yes in the pull request, since a path under none of them is refused), and `until` 2026-12-06, recorded with its basis (decision HITLD-1140).
 - The never-delegated list from HITLD-872 still refuses guard, hooks, policy, rights, skills, agents, contracts, design rules, the merge path, schemas, store, dco, release and credential paths even where the areas cover them. A test or a dry-run of `merge approve --delegated-by` on a sample PR shows both: an ordinary core change is accepted and a merge-path change is refused.
 - The entry's last day shows in the owner's digest the week before it lapses, so the owner can renew or let it end.
 - `npm run check` and `hitld work check` pass.
