@@ -2,10 +2,10 @@
 id: HITLD-1137
 title: Executor commits can carry the Agent-Model trailer without breaking the session rule that forbids model identifiers in commit messages
 kind: work
-state: proposed
+state: dropped
+reason: "Dropped by the owner on 2026-11-29 (decision HITLD-1152): HITLD-203 stands, so the Agent-Model trailer keeps carrying the model ID and the brief tells executors to add it; a missing trailer is a compliance problem the chief of staff watches."
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c?]
 ---
 
 ## Done when
