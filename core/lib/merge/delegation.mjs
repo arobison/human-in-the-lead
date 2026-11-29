@@ -4,8 +4,8 @@
 // The scope is an entry of merge.pull_request.delegated_approvals: the decision that delegated it,
 // the areas (policy rights.areas) it covers and the last day it holds, both set by the owner. A
 // pull request falls under it only when every file it changes is in one of those areas, none is a
-// guard, policy, rights, skill or design-rule file (NEVER_DELEGATED, which no entry can take back),
-// and an independent read-only reviewer, neither the agent that built it nor the one approving it,
+// file of the kinds that never merge without the owner's yes (NEVER_DELEGATED and the project's
+// merge.public_globs, which no entry can take back), and an independent read-only reviewer, neither the agent that built it nor the one approving it,
 // gave the verdict approve for the head approved. Anything else waits for the owner's own yes.
 
 import { matchesAny } from '../precedent/glob.mjs';
@@ -13,8 +13,10 @@ import { areasOf } from './owner.mjs';
 
 /**
  * The files no delegated approval covers, in any project, whatever the delegation's areas: the
- * guard, policy, decision rights, skills (and the agents and hooks beside them), and the design's
- * rules. Each also matches its copy in a built plugin.
+ * guard, policy, decision rights, skills (and the agents and hooks beside them), the design's
+ * rules, the public schemas, the merge path (this check included) and the release path, and the
+ * code that holds credentials, secrets and the private store. Each also matches its copy in a
+ * built plugin. The project's merge.public_globs are never delegated either (delegationRefusal).
  */
 export const NEVER_DELEGATED = Object.freeze([
   // The guard and the hooks that run it.
@@ -35,6 +37,25 @@ export const NEVER_DELEGATED = Object.freeze([
   '**/CLAUDE.md',
   // The design's rules.
   'docs/design/**',
+  // Public schemas, and the command line and agent contract others call.
+  '**/schemas/**',
+  '**/core/lib/cli/**',
+  '**/core/lib/contract/**',
+  // The merge path: the queue and this check, the sign-off check, the security scan and CI.
+  '**/core/lib/merge/**',
+  '**/core/lib/dco/**',
+  '**/core/lib/security/**',
+  '.github/**',
+  'scripts/**',
+  // The release path.
+  '**/core/lib/release/**',
+  '**/core/bin/**',
+  'packaging/**',
+  // Credentials, secrets and the private store.
+  '**/core/lib/env/keychain.mjs',
+  '**/core/lib/env/secrets.mjs',
+  '**/core/lib/forge/**',
+  '**/core/lib/store/**',
 ]);
 
 /** The verdict a reviewer gives that lets a delegated approval stand. */
@@ -108,11 +129,12 @@ export function delegationRefusal(o) {
       message: `the reviewer's verdict is ${o.verdict || 'not given'}, not ${APPROVING_VERDICT}: put the pull request to the owner with the review. Nothing was approved`,
     };
   }
-  const never = o.changed.filter((f) => matchesAny([...NEVER_DELEGATED], f));
+  const owner = [...NEVER_DELEGATED, ...(o.policy.merge?.public_globs ?? [])];
+  const never = o.changed.filter((f) => matchesAny(owner, f));
   if (never.length) {
     return {
       code: 'waits-for-owner',
-      message: `it changes guard, policy, rights, skill or design-rule files, which no delegation covers: ${never.join(', ')}; put it to the owner. Nothing was approved`,
+      message: `it changes files no delegation covers (guard, policy, rights, skills, design rules, public schemas and interfaces, the merge and release paths, credentials, secrets and the store): ${never.join(', ')}; put it to the owner. Nothing was approved`,
       files: never,
     };
   }

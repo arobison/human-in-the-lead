@@ -1220,6 +1220,32 @@ function signoffOf(input) {
 }
 
 /**
+ * The sign-off an approval carries. The owner's own approval gives it with --signoff; a delegated
+ * one (HITLD-872) carries only the one the owner's latest own approval recorded (owner_signoff), as
+ * their standing certification of origin: none recorded yet, or a --signoff that differs, refuses.
+ * @param {any} p @param {Record<string, unknown>} input
+ * @param {import('../../merge/pull-request.mjs').DelegatedApproval | null} delegated
+ */
+function signoffFor(p, input, delegated) {
+  if (!delegated) return signoffOf(input);
+  const known = readPullState(p.store).owner_signoff ?? null;
+  if (!known) {
+    throw new Refusal(
+      'no-signoff',
+      "no sign-off of the owner's is recorded yet: a delegated approval carries only the one the owner's own latest approval recorded; put the pull request to the owner. Nothing was approved",
+    );
+  }
+  const given = typeof input.signoff === 'string' ? input.signoff.trim() : '';
+  if (given && given !== known) {
+    throw new Refusal(
+      'signoff-mismatch',
+      `--signoff is not the owner's recorded sign-off (${known}): a delegated approval carries only that one; give it, or leave --signoff out. Nothing was approved`,
+    );
+  }
+  return known;
+}
+
+/**
  * The GitHub client for this project's remote: the one the context gives (tests and evals pass a
  * fake), else `gh api` with the session's own sign-in.
  * @param {{ repoRoot: string, policy: Record<string, any> }} p @param {Ctx} ctx
@@ -3826,7 +3852,7 @@ const table = [
         const delegated = delegationInput(p, input, ctx);
         if (p.policy.merge.via === 'pull-request') {
           if (head !== null && names) {
-            const signedOffBy = signoffOf(input);
+            const signedOffBy = signoffFor(p, input, delegated);
             const by = identityOf(p, input, ctx).session;
             if (!by) throw new Refusal('usage', NO_SESSION);
             const done = approveHead({
@@ -3874,7 +3900,7 @@ const table = [
             p,
             all,
             names,
-            signedOffBy: signoffOf(input),
+            signedOffBy: signoffFor(p, input, delegated),
             by,
             run: p.state.run.id,
             github: githubFor(p, ctx),

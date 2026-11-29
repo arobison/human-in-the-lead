@@ -2269,3 +2269,60 @@ test('an early approval is dropped unused when its branch is sent back, or when 
     t.done();
   }
 });
+
+test('a delegated approval is dropped when its delegation ends or is removed before the queue merges it (HITLD-872)', async () => {
+  const t = setup();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const entry = { decision: 'HITLD-855', areas: ['unassigned'], until: '2026-12-31' };
+    const merge = { pull_request: { delegated_approvals: [entry] } };
+    const delegated = {
+      approved_by: 'chief-of-staff',
+      delegated_by: 'HITLD-855',
+      reviewed_by: 'r-1',
+      review_verdict: 'approve',
+    };
+    /** @param {any} state */
+    const approve = (state) =>
+      approvePulls({
+        state,
+        all: true,
+        signedOffBy: OWNER,
+        by: 'cos',
+        at: '2026-12-01T00:00:00Z',
+        heads: t.remoteTip,
+        delegated,
+      });
+    const inside = () => new Date('2026-12-02T00:00:00Z');
+    const first = await t.pass([a], { mode: 'owner', merge, now: inside });
+    assert.equal(approve(first.state).refused, null);
+    // Its last day passed before the queue merged it: the approval is dropped and it waits.
+    const late = await t.pass([a], {
+      mode: 'owner',
+      merge,
+      state: first.state,
+      now: () => new Date('2027-01-01T00:00:00Z'),
+    });
+    assert.deepEqual(late.merged, []);
+    assert.deepEqual(
+      late.awaiting_owner.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.equal(late.state.branches[a.branch].approval, undefined);
+    // Approved again, then the entry is removed from policy: the same.
+    assert.equal(approve(late.state).refused, null);
+    const removed = await t.pass([a], { mode: 'owner', state: late.state, now: inside });
+    assert.deepEqual(removed.merged, []);
+    assert.equal(removed.state.branches[a.branch].approval, undefined);
+    // Approved again with the delegation in place and in date: it merges, with the trailers.
+    assert.equal(approve(removed.state).refused, null);
+    const ok = await t.pass([a], { mode: 'owner', merge, state: removed.state, now: inside });
+    assert.deepEqual(
+      ok.merged.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.match(git(t.remote, 'log', '-1', '--format=%B', 'main'), /^Delegated-by: HITLD-855$/m);
+  } finally {
+    t.done();
+  }
+});

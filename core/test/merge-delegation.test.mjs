@@ -13,7 +13,7 @@ import { ownerStamps } from '../lib/digest/parts.mjs';
 import { delegationRefusal, NEVER_DELEGATED } from '../lib/merge/delegation.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import { approvalSummary } from '../lib/merge/owner.mjs';
-import { pullTrustEvents } from '../lib/merge/pull-request.mjs';
+import { PULL_STATE_KEY, pullTrustEvents, readPullState } from '../lib/merge/pull-request.mjs';
 
 const POLICY = {
   rights: {
@@ -89,12 +89,39 @@ test('no delegation covers guard, policy, rights, skill or design-rule files, wh
     'agents/reviewer.md',
     'templates/AGENTS.contract.md',
     'docs/design/0001-human-in-the-lead/14-integration.md',
+    // Public schemas, the command line and the agent contract.
+    'schemas/item.schema.json',
+    'core/lib/cli/commands/orchestrator.mjs',
+    'core/lib/contract/report.mjs',
+    // The merge path, this check included, and CI.
+    'core/lib/merge/delegation.mjs',
+    'plugins/human-in-the-lead/core/lib/merge/pull-request.mjs',
+    'core/lib/dco/check.mjs',
+    'core/lib/security/scan.mjs',
+    '.github/workflows/ci.yml',
+    'scripts/codeql-scan.mjs',
+    // The release path.
+    'core/lib/release/make.mjs',
+    'core/bin/release-check.mjs',
+    'packaging/npm/package.json',
+    // Credentials, secrets and the store.
+    'core/lib/env/secrets.mjs',
+    'core/lib/env/keychain.mjs',
+    'core/lib/forge/check.mjs',
+    'core/lib/store/sealed.mjs',
+    'plugins/human-in-the-lead/core/lib/store/store.mjs',
   ]) {
     const r = refusal({ policy: everywhere, changed: ['src/calc.js', f] });
     assert.equal(r?.code, 'waits-for-owner', f);
     assert.deepEqual(r?.files, [f]);
   }
   assert.ok(NEVER_DELEGATED.includes('.human-in-the-lead/**'));
+  // The project's own public interface is never delegated either, even inside the areas.
+  const api = { ...everywhere, merge: { ...everywhere.merge, public_globs: ['src/api/**'] } };
+  const r = refusal({ policy: api, changed: ['src/calc.js', 'src/api/index.js'] });
+  assert.equal(r?.code, 'waits-for-owner');
+  assert.deepEqual(r?.files, ['src/api/index.js']);
+  assert.equal(refusal({ policy: api }), null, 'the rest of src still is');
 });
 
 test("the owner's approval figures count only the owner's own approvals (HITLD-1096)", () => {
@@ -264,9 +291,10 @@ test('the chief of staff approves a presented pull request under the delegation;
     assert.deepEqual(first.result.merged, []);
 
     const cos = { HITLD_ROLE: 'chief-of-staff' };
-    const sign = ['--signoff', 'Owner Person <owner@example.com>'];
+    const OWNER = 'Owner Person <owner@example.com>';
+    const sign = ['--signoff', OWNER];
     const approve = (/** @type {string[]} */ ...args) =>
-      hitld(['merge', 'approve', '--only', branch, ...sign, ...args], cos);
+      hitld(['merge', 'approve', '--only', branch, ...args], cos);
     const review = ['--reviewed-by', 'reviewer-1', '--review-verdict', 'approve'];
     // Another role, no review, the builder as reviewer, a delegation policy does not hold: refused.
     const executor = await hitld(
@@ -274,7 +302,24 @@ test('the chief of staff approves a presented pull request under the delegation;
       { HITLD_ROLE: 'orchestrator' },
     );
     assert.equal(executor.result.error, 'not-permitted', JSON.stringify(executor.result));
-    assert.equal((await approve('--delegated-by', 'HITLD-855')).result.error, 'needs-review');
+    assert.equal(
+      (await approve(...sign, '--delegated-by', 'HITLD-855')).result.error,
+      'needs-review',
+    );
+    // No sign-off of the owner's recorded yet: a delegated approval has none to carry.
+    const unsigned = await approve(...sign, '--delegated-by', 'HITLD-855', ...review);
+    assert.equal(unsigned.result.error, 'no-signoff', JSON.stringify(unsigned.result));
+    // The owner's own earlier approval recorded their sign-off.
+    const store = openStore(join(c.data, 'human-in-the-lead', 'orch-fixture'));
+    store.write(PULL_STATE_KEY, JSON.stringify({ ...readPullState(store), owner_signoff: OWNER }));
+    const other = await approve(
+      '--signoff',
+      'Someone Else <else@example.com>',
+      '--delegated-by',
+      'HITLD-855',
+      ...review,
+    );
+    assert.equal(other.result.error, 'signoff-mismatch', JSON.stringify(other.result));
     const own = await approve(
       '--delegated-by',
       'HITLD-855',
@@ -285,11 +330,12 @@ test('the chief of staff approves a presented pull request under the delegation;
     );
     assert.equal(own.result.error, 'review-not-independent', JSON.stringify(own.result));
     assert.equal(
-      (await approve('--delegated-by', 'HITLD-9', ...review)).result.error,
+      (await approve(...sign, '--delegated-by', 'HITLD-9', ...review)).result.error,
       'no-delegation',
     );
-    assert.equal((await approve('--reviewed-by', 'reviewer-1')).result.error, 'usage');
+    assert.equal((await approve(...sign, '--reviewed-by', 'reviewer-1')).result.error, 'usage');
 
+    // With no --signoff, it carries the owner's recorded one.
     const ok = await approve('--delegated-by', 'HITLD-855', ...review);
     assert.equal(ok.exit, 0, JSON.stringify(ok.result));
     assert.deepEqual(ok.result.approved, [branch]);
@@ -306,7 +352,6 @@ test('the chief of staff approves a presented pull request under the delegation;
     ]) {
       assert.match(message, new RegExp(`^${line}$`, 'm'), `${line} in ${message}`);
     }
-    const store = openStore(join(c.data, 'human-in-the-lead', 'orch-fixture'));
     const approvals = readLedger(store).events.filter((e) => e.event === 'merge-approved');
     assert.equal(approvals.length, 1);
     assert.equal(approvals[0].role, 'chief-of-staff');

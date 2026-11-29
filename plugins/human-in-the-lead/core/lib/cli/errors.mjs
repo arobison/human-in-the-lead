@@ -152,6 +152,8 @@ export const ERROR_CODES = Object.freeze({
     "A delegated approval needs an independent read-only reviewer's verdict (--reviewed-by, --review-verdict): stop and ask the owner. Nothing was approved.",
   'review-not-independent':
     'The reviewer named is the agent that built the branch or the one approving it: a delegated approval needs a different agent. Nothing was approved.',
+  'signoff-mismatch':
+    "The --signoff given is not the owner's recorded sign-off: a delegated approval carries only the one the owner's own latest approval recorded. Nothing was approved.",
   'review-not-approved':
     "The reviewer's verdict is not approve: put the pull request to the owner with the review. Nothing was approved.",
   ambiguous:

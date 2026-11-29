@@ -199,6 +199,7 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `delegation-expired`: The delegation's last day (merge.pull_request.delegated_approvals) has passed: only the owner extends it; put the pull request to the owner. Nothing was approved.
 - `needs-review`: A delegated approval needs an independent read-only reviewer's verdict (--reviewed-by, --review-verdict): stop and ask the owner. Nothing was approved.
 - `review-not-independent`: The reviewer named is the agent that built the branch or the one approving it: a delegated approval needs a different agent. Nothing was approved.
+- `signoff-mismatch`: The --signoff given is not the owner's recorded sign-off: a delegated approval carries only the one the owner's own latest approval recorded. Nothing was approved.
 - `review-not-approved`: The reviewer's verdict is not approve: put the pull request to the owner with the review. Nothing was approved.
 - `ambiguous`: The name matches more than one presented branch, or a branch other than the item was dispatched on.
 - `no-github-remote`: merge.via is pull-request, and the git remote merge.pull_request.remote names no GitHub repository.
