@@ -1,0 +1,27 @@
+---
+id: HITLD-1141
+title: The project policy gets a delegated_approvals entry for core, evals and tracker areas until 2026-12-06
+kind: work
+state: planned
+created: 2026-11-29
+project: HITLD-15
+needs: [HITLD-872]
+constraint_of: [HITLD-67 c1]
+---
+
+## Done when
+
+- `.hitld/policy.json` (the project's `merge.pull_request.delegated_approvals`) gets one entry that names the chief of staff, the areas `core`, `evals` and the tracker files under `work/`, and `until` 2026-12-06, recorded with its basis (decision HITLD-1140).
+- The never-delegated list from HITLD-872 still refuses guard, hooks, policy, rights, skills, agents, contracts, design rules, the merge path, schemas, store, dco, release and credential paths even where the areas cover them. A test or a dry-run of `merge approve --delegated-by` on a sample PR shows both: an ordinary core change is accepted and a merge-path change is refused.
+- The entry's last day shows in the owner's digest the week before it lapses, so the owner can renew or let it end.
+- `npm run check` and `hitld work check` pass.
+
+## Why
+
+The owner chose the scope on 2026-11-29 (decision HITLD-1140): core, evals and tracker until 2026-12-06. PR 719 (HITLD-872) builds the mechanism but ships no entry, so no delegation applies until the policy carries one.
+
+## Notes
+
+Owner-held: policy change. Lands after HITLD-872 merges. Delegated approvals are listed in the owner's digest and counted apart from the owner's own (HITLD-1096, HITLD-1097).
+
+Checked: searched work/items for delegated_approvals, delegated approval and until; only the new decision HITLD-1140 names the entry. HITLD-855 and HITLD-865 set the rule, HITLD-872 builds the mechanism, none files the entry.
