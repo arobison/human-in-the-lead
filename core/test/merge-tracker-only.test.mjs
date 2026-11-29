@@ -1,13 +1,13 @@
 // Tracker-only merges without the owner (HITLD-871): the queue, and `hitld merge --tracker-only`,
-// against a fake GitHub whose repository is a bare git remote. A merge the owner did not approve
-// changes only the item a live dispatch on its branch claimed (never the fields that carry rights or
-// ordering, never a state the claim and close flow does not set), a decision's recorded answer, and
-// a decision it adds that is a choice the rights flow recorded; another item, a milestone, an added
-// item, any other added decision, a decision's question rewritten, a view or any other tracker file
-// waits for the owner; an item promoted out of proposed is refused. The command runs the queue's
-// guards (answers, symbolic links, quarantine, duplicate IDs, private terms, the head branch's
-// origin, the checks) and merges with the owner's delegated sign-off, or with their own yes as
-// `hitld merge approve` recorded it for that head; only the chief of staff runs it.
+// against a fake GitHub whose repository is a bare git remote. The command serves only an item-less
+// work publish branch: a branch with a live dispatch is the queue's. A merge the owner did not
+// approve carries, in the tracker, only a decision's recorded answer (its file what the rights
+// flow's answer writer makes of main's) and a decision it adds whose whole file the rights flow and
+// the tracker write again from its ask record and its recorded answer; the queue's claimed item
+// changes only the keys the claim and close flow writes. Anything else waits for the owner; an item
+// promoted out of proposed is refused. The command runs the queue's guards, takes the owner's yes
+// only as `hitld merge approve` recorded it ahead, held as the queue holds one, and records the
+// merge as the queue does; a queue pass keeps a publish branch's approval.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,12 +15,25 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { compileTerms } from '../lib/guard/private-terms.mjs';
-import { delegatedTrackerScope } from '../lib/merge/answers.mjs';
+import { CLAIM_KEYS, delegatedTrackerScope } from '../lib/merge/answers.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
-import { approveAhead, emptyPullState, runPullRequestQueue } from '../lib/merge/pull-request.mjs';
-import { liveClaim, mergeTrackerOnly } from '../lib/merge/tracker-only.mjs';
-import { checkCode } from '../lib/rights/flow.mjs';
-import { decisionBody } from '../lib/tracker/files/tracker.mjs';
+import {
+  PULL_STATE_KEY,
+  approveAhead,
+  emptyPullState,
+  readPullState,
+  runPullRequestQueue,
+} from '../lib/merge/pull-request.mjs';
+import { mergeTrackerOnly, queueBranch } from '../lib/merge/tracker-only.mjs';
+import { answeredFields, askedDraft, checkCode } from '../lib/rights/flow.mjs';
+import { readTrustEvents } from '../lib/rights/trust.mjs';
+import { awaitingMerge } from '../lib/dispatch/plan.mjs';
+import { appendEvent, readLedger } from '../lib/ledger/ledger.mjs';
+import { openStore, privateStorePath } from '../lib/store/store.mjs';
+import { resolveLayout, trackerDefaults } from '../lib/tracker/files/config.mjs';
+import { allowedKeys, applyPatch, keyOrder, toStored } from '../lib/tracker/files/format.mjs';
+import { renderItem } from '../lib/tracker/files/frontmatter.mjs';
+import { draftStored, transitionChanges } from '../lib/tracker/files/tracker.mjs';
 import { tempDir } from './helpers/tmp.mjs';
 import { recordStatusLine } from '../harness/claude-code/statusline.mjs';
 import { main } from '../lib/cli/main.mjs';
@@ -40,13 +53,18 @@ const ANSWERS = [
   { event: 'answered', decision: 'D-1', at: AT, text: 'A. Yes' },
   { event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' },
 ];
+/** The tracker's layout in these repositories: the reference one, under the key D. */
+const LAYOUT = resolveLayout(trackerDefaults(), {
+  project: { key: 'D' },
+  merge: { main_branch: 'main' },
+});
 
 /** The ask record of D-2, a choice the rights flow recorded, true to its own check code. */
 const D2_ASKED = (() => {
   const rec = {
     deciders: ['owner'],
     area: null,
-    basis: null,
+    basis: 'novelty',
     classification: 'public',
     offer: null,
     title: 'Decision D-2',
@@ -60,6 +78,39 @@ const D2_ASKED = (() => {
   };
   return { ...rec, check: checkCode(rec) };
 })();
+
+/** Where the tracker writes D-2. */
+const D2_PATH = `work/${LAYOUT.folders.item}/D-2-decision-d-2.md`;
+
+/**
+ * D-2 as the rights flow and the tracker write a recorded choice: the decision filed from its ask
+ * record, answered "A. Yes" at AT via chat by the owner, set done.
+ */
+const recordedChoice = () => {
+  const { data, body } = draftStored(askedDraft(D2_ASKED), LAYOUT, '2026-11-20');
+  const answer = toStored(
+    answeredFields({ answer: 'A. Yes', at: AT, via: 'chat', by: 'owner' }),
+    'decision',
+    LAYOUT,
+  ).stored;
+  const stored = applyPatch(
+    applyPatch({ ...data, id: 'D-2' }, answer, LAYOUT),
+    transitionChanges('decision', 'done', null),
+    LAYOUT,
+  );
+  return renderItem(stored, keyOrder('decision', LAYOUT), body);
+};
+
+/**
+ * A file with one front matter key set (added, or its value replaced).
+ * @param {string} text @param {string} key @param {string} value
+ */
+const setKey = (text, key, value) => {
+  const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
+  if (!m) throw new Error('no front matter');
+  const lines = m[1].split('\n').filter((l) => !l.startsWith(`${key}:`));
+  return `---\n${[...lines, `${key}: ${value}`].join('\n')}\n---\n${m[2]}`;
+};
 
 /** @param {string} cwd @param {...string} args */
 const git = (cwd, ...args) =>
@@ -86,19 +137,12 @@ const work = (id, state, done = `${id} works.`, extra = '') =>
 const decision = (id, answer = '', question = 'Which?') =>
   `---\nid: ${id}\ntitle: Decision ${id}\nkind: decision\nstate: ${answer ? 'done' : 'planned'}\ndecider: owner\n${answer}---\n\n## Question\n\n${question}\n`;
 
-/** @param {string} text @param {string} [by] */
-const answered = (text, by = 'owner') =>
-  `answer: "${text}"\nanswered_at: ${AT}\nanswered_via: main-session\nanswered_by: ${by}\n`;
-
-/** D-2 as the rights flow writes a recorded choice: its body rendered from the ask record. */
-const recordedChoice = (body = decisionBody(D2_ASKED), by = 'owner') =>
-  `---\nid: D-2\ntitle: Decision D-2\nkind: decision\nstate: done\ndecider: owner\n${answered('A. Yes', by)}---\n${body}`;
+/** @param {string} text @param {string} [by] @param {string} [more] */
+const answered = (text, by = 'owner', more = '') =>
+  `answer: "${text}"\nanswered_at: ${AT}\nanswered_via: main-session\nanswered_by: ${by}\n${more}`;
 
 const milestone = (/** @type {string} */ text) =>
   `---\nid: M-1\ntitle: A milestone\nkind: milestone\nstate: planned\n---\n\n${text}\n`;
-
-/** W-1 as its claim and close leave it, claimed by D-1. @param {string} [done] @param {string} [extra] */
-const ownDone = (done, extra = '') => work('W-1', 'done', done, `claimed_by: D-1\n${extra}`);
 
 /**
  * A clone of a bare remote standing in for GitHub. Main holds W-1 to W-3 planned, P-1 proposed,
@@ -179,9 +223,9 @@ function setup(o = {}) {
   };
   /**
    * @param {number} number
-   * @param {{ claim?: Record<string, { item: string, dispatch: string }>, classification?: any,
+   * @param {{ live?: Record<string, { item: string, dispatch: string }>, classification?: any,
    *   trackerCheck?: (dir: string) => string[], delegatedBy?: string | null,
-   *   asked?: Record<string, any> }} [x]
+   *   asked?: Record<string, any> }} [x] live: the live dispatch on a branch
    */
   const merge = (number, x = {}) =>
     mergeTrackerOnly({
@@ -196,78 +240,187 @@ function setup(o = {}) {
         answers: ANSWERS,
         delegatedBy: x.delegatedBy === undefined ? 'D-159' : x.delegatedBy,
         asked: (id) => x.asked?.[id] ?? null,
+        layout: LAYOUT,
         ...(x.classification ? { classification: x.classification } : {}),
         ...(x.trackerCheck ? { trackerCheck: x.trackerCheck } : {}),
       },
       policy: POLICY,
-      claimOf: (b) => x.claim?.[b] ?? null,
+      queueBranch: (b) => x.live?.[b] ?? null,
       state,
     });
+  /** The scope rule's findings for one branch's files, as paths. */
+  const scope = (
+    /** @type {string} */ name,
+    /** @type {Record<string, string>} */ files,
+    /** @type {{ claimed?: string | null, dispatch?: string | null }} */ c = {},
+  ) => {
+    branch(name, files);
+    const head = git(root, 'rev-parse', name);
+    const r = delegatedTrackerScope({
+      dir: root,
+      base: git(root, 'merge-base', 'main', head),
+      head,
+      paths: Object.keys(files),
+      claimed: c.claimed ?? null,
+      dispatch: c.dispatch ?? null,
+      events: ANSWERS,
+      layout: LAYOUT,
+      asked: (id) => (id === 'D-2' ? D2_ASKED : null),
+    });
+    return {
+      waits: r.waits.map((x) => x.path),
+      refused: r.refused.map((x) => x.path),
+      why: r.waits.map((x) => x.why),
+    };
+  };
   const mainMessage = () => git(remote, 'log', '-1', '--format=%B', 'main');
   const done = () => rmSync(base, { recursive: true, force: true });
-  return { root, remote, github, checks, state, branch, approve, merge, mainMessage, done };
+  return { root, remote, github, checks, state, branch, approve, merge, scope, mainMessage, done };
 }
 
-test('the scope rule: the claimed item within its claim and close, a recorded answer and a recorded choice pass; anything else waits; a promotion is refused', () => {
+test('the scope rule for a branch no dispatch claimed: a recorded answer and a recorded choice pass; anything else waits; a promotion is refused', () => {
   const t = setup();
   try {
+    const choice = recordedChoice();
     const cases = {
-      own: { 'work/items/W-1.md': work('W-1', 'done', 'W-1 works, and says so.') },
-      ownConstraint: { 'work/items/W-1.md': work('W-1', 'done', 'x', 'constraint_of: [M-1 c1]\n') },
-      ownProject: { 'work/items/W-1.md': work('W-1', 'done', 'x', 'project: P-9\n') },
-      ownNeeds: { 'work/items/W-1.md': work('W-1', 'done', 'x', 'needs: [W-2]\n') },
-      ownHolds: { 'work/items/W-1.md': work('W-1', 'done', 'x', 'holds: [W-3]\n') },
-      ownDropped: { 'work/items/W-1.md': work('W-1', 'dropped', 'x', 'reason: no\n') },
+      answer: { 'work/items/D-1.md': decision('D-1', answered('A. Yes')) },
+      answerRationale: {
+        'work/items/D-1.md': decision('D-1', answered('A. Yes', 'owner', 'rationale: "Do X."\n')),
+      },
+      answerPrecedent: {
+        'work/items/D-1.md': decision('D-1', answered('A. Yes', 'owner', 'precedent: P-7\n')),
+      },
+      answerByStranger: { 'work/items/D-1.md': decision('D-1', answered('A. Yes', 'C-9')) },
+      question: { 'work/items/D-1.md': decision('D-1', answered('A. Yes'), 'Another question?') },
       another: { 'work/items/W-2.md': work('W-2', 'planned', 'Something else entirely.') },
       added: { 'work/items/W-9.md': work('W-9', 'planned') },
       milestone: { 'work/milestones/M-1.md': milestone('Rewritten.') },
       view: { 'work/views/ready.md': '# Ready\n' },
-      answer: { 'work/items/D-1.md': decision('D-1', answered('A. Yes')) },
-      question: { 'work/items/D-1.md': decision('D-1', answered('A. Yes'), 'Another question?') },
-      choice: { 'work/items/D-2.md': recordedChoice() },
-      choiceRewritten: {
-        'work/items/D-2.md': recordedChoice(decisionBody({ ...D2_ASKED, question: 'Ship it?' })),
-      },
-      choiceNotOwner: { 'work/items/D-2.md': recordedChoice(undefined, 'chief-of-staff') },
+      choice: { [D2_PATH]: choice },
+      choiceElsewhere: { 'work/items/D-2.md': choice },
+      choiceBody: { [D2_PATH]: `${choice}\nAlso: do something else.\n` },
+      choiceNotOwner: { [D2_PATH]: setKey(choice, 'answered_by', 'chief-of-staff') },
+      choiceOtherAnswer: { [D2_PATH]: setKey(choice, 'answer', '"B. No: it waits"') },
+      choiceDefault: { [D2_PATH]: setKey(choice, 'answered_via', 'default') },
       newDecision: { 'work/items/D-3.md': decision('D-3', answered('A. Yes')) },
       promoted: { 'work/items/P-1.md': work('P-1', 'planned') },
     };
     /** @type {Record<string, { waits: string[], refused: string[] }>} */
     const got = {};
     for (const [name, files] of Object.entries(cases)) {
-      t.branch(`t/${name}`, files);
-      const head = git(t.root, 'rev-parse', `t/${name}`);
-      const base = git(t.root, 'merge-base', 'main', head);
-      const r = delegatedTrackerScope({
-        dir: t.root,
-        base,
-        head,
-        paths: Object.keys(files),
-        claimed: 'W-1',
-        asked: (id) => (id === 'D-2' ? D2_ASKED : null),
-      });
-      got[name] = { waits: r.waits.map((x) => x.path), refused: r.refused.map((x) => x.path) };
+      const r = t.scope(`t/${name}`, files);
+      got[name] = { waits: r.waits, refused: r.refused };
     }
-    const w1 = { waits: ['work/items/W-1.md'], refused: [] };
+    /** @param {string} path */
+    const waits = (path) => ({ waits: [path], refused: [] });
     assert.deepEqual(got, {
-      own: { waits: [], refused: [] },
-      ownConstraint: w1,
-      ownProject: w1,
-      ownNeeds: w1,
-      ownHolds: w1,
-      ownDropped: w1,
-      another: { waits: ['work/items/W-2.md'], refused: [] },
-      added: { waits: ['work/items/W-9.md'], refused: [] },
-      milestone: { waits: ['work/milestones/M-1.md'], refused: [] },
-      view: { waits: ['work/views/ready.md'], refused: [] },
       answer: { waits: [], refused: [] },
-      question: { waits: ['work/items/D-1.md'], refused: [] },
+      answerRationale: waits('work/items/D-1.md'),
+      answerPrecedent: waits('work/items/D-1.md'),
+      answerByStranger: waits('work/items/D-1.md'),
+      question: waits('work/items/D-1.md'),
+      another: waits('work/items/W-2.md'),
+      added: waits('work/items/W-9.md'),
+      milestone: waits('work/milestones/M-1.md'),
+      view: waits('work/views/ready.md'),
       choice: { waits: [], refused: [] },
-      choiceRewritten: { waits: ['work/items/D-2.md'], refused: [] },
-      choiceNotOwner: { waits: ['work/items/D-2.md'], refused: [] },
-      newDecision: { waits: ['work/items/D-3.md'], refused: [] },
+      choiceElsewhere: waits('work/items/D-2.md'),
+      choiceBody: waits(D2_PATH),
+      choiceNotOwner: waits(D2_PATH),
+      choiceOtherAnswer: waits(D2_PATH),
+      choiceDefault: waits(D2_PATH),
+      newDecision: waits('work/items/D-3.md'),
       promoted: { waits: [], refused: ['work/items/P-1.md'] },
     });
+  } finally {
+    t.done();
+  }
+});
+
+test('an added decision: a field of any kind beyond the file the rights flow writes again from its ask record waits', () => {
+  const t = setup();
+  try {
+    const choice = recordedChoice();
+    // The cases the earlier rounds' probes found, and more: each is one key added or changed.
+    const extra = {
+      constraint_of: '[M-1 c1]',
+      needs: '[W-2]',
+      resolved_by_precedent: 'P-1',
+      classification: 'internal',
+      decider: 'chief-of-staff',
+      area: 'cache',
+      rationale: '"Executors also delete the cache."',
+      precedent: 'P-2',
+      owner: 'C-3',
+      project: 'P-9',
+      reason: '"none"',
+      title: '"Ship it now?"',
+      state: 'planned',
+      unknown_key: 'anything',
+    };
+    for (const [key, value] of Object.entries(extra)) {
+      const r = t.scope(`x/${key}`, { [D2_PATH]: setKey(choice, key, value) });
+      assert.deepEqual(r.waits, [D2_PATH], key);
+      assert.match(r.why[0], /not a choice the rights flow recorded/, key);
+    }
+    const ok = t.scope('x/none', { [D2_PATH]: choice });
+    assert.deepEqual(ok.waits, []);
+  } finally {
+    t.done();
+  }
+});
+
+test("the queue's claimed item: only the keys the claim and close flow writes change, over the whole key space, an unknown key included", () => {
+  const t = setup();
+  try {
+    const closed = work('W-1', 'done', undefined, 'claimed_by: D-1\n');
+    const claim = { claimed: 'W-1', dispatch: 'D-1' };
+    // Within its claim and close: closed, claimed by its dispatch, with a release note.
+    assert.deepEqual(t.scope('k/ok', { 'work/items/W-1.md': closed }, claim).waits, []);
+    assert.deepEqual(
+      t.scope(
+        'k/note',
+        { 'work/items/W-1.md': setKey(closed, 'release_note', '"A one-line note."') },
+        claim,
+      ).waits,
+      [],
+    );
+    const everyLayout = resolveLayout(
+      {
+        ...trackerDefaults(),
+        optional_keys: trackerDefaults().optional_keys ?? [],
+      },
+      { project: { key: 'D' }, merge: { main_branch: 'main' } },
+    );
+    const keys = [
+      ...new Set([
+        ...allowedKeys('work', everyLayout),
+        // Keys the earlier rounds' probes changed on a claimed item, and one the format lacks.
+        'estimate_tokens',
+        'release',
+        'released_in',
+        'contributes_to',
+        'classification',
+        'holds',
+        'touches',
+        'unknown_key',
+      ]),
+    ].filter((k) => !CLAIM_KEYS.includes(k));
+    assert.ok(keys.includes('constraint_of') && keys.includes('project'));
+    for (const key of keys) {
+      const r = t.scope(`k/${key}`, { 'work/items/W-1.md': setKey(closed, key, 'changed') }, claim);
+      assert.deepEqual(r.waits, ['work/items/W-1.md'], key);
+    }
+    // Within CLAIM_KEYS, only as the flow writes them: no other state, no other claimant.
+    const bad = {
+      dropped: setKey(closed, 'state', 'dropped'),
+      otherClaimant: setKey(closed, 'claimed_by', 'D-9'),
+      body: closed.replace('W-1 works.', 'W-1 works, and something else.'),
+    };
+    for (const [name, text] of Object.entries(bad)) {
+      const r = t.scope(`k/${name}`, { 'work/items/W-1.md': text }, claim);
+      assert.deepEqual(r.waits, ['work/items/W-1.md'], name);
+    }
   } finally {
     t.done();
   }
@@ -287,21 +440,23 @@ test('the queue: a delegated merge changes only its own item within its claim an
       git(t.root, 'checkout', '-q', 'main');
       return { item: id, branch: name };
     };
+    const settings = {
+      mainBranch: 'main',
+      remote: 'origin',
+      checks: ['test'],
+      checkTimeoutMinutes: 60,
+      generated: [],
+      delegatedBy: 'D-159',
+      layout: LAYOUT,
+      itemAt: () => ({ state: 'done', title: 'Item', body: '' }),
+    };
     const own = executor('W-1', {});
     const other = executor('W-2', { 'work/items/W-3.md': work('W-3', 'planned', 'Rewritten.') });
     const promote = executor('W-3', { 'work/items/P-1.md': work('P-1', 'planned') });
     const r = await runPullRequestQueue({
       repoRoot: t.root,
       entries: [own, other, promote],
-      settings: {
-        mainBranch: 'main',
-        remote: 'origin',
-        checks: ['test'],
-        checkTimeoutMinutes: 60,
-        generated: [],
-        delegatedBy: 'D-159',
-        itemAt: (_dir, id) => ({ state: 'done', title: `Item ${id}`, body: '' }),
-      },
+      settings,
       policy: POLICY,
       github: t.github,
       state: t.state,
@@ -320,32 +475,90 @@ test('the queue: a delegated merge changes only its own item within its claim an
     );
     assert.match(String(r.rejected[0].message), /P-1 goes from proposed to planned/);
 
-    // An executor branch that changes its own item's constraint_of waits for the owner.
+    // Its own item's constraint_of, or a claimant other than its dispatch, waits for the owner.
     git(t.root, 'fetch', '-q', 'origin');
-    const reordered = executor('W-2', {}, 'constraint_of: [M-1 c1]\n');
+    const reordered = executor('W-2', {}, 'constraint_of: [M-1 c1]\nclaimed_by: D-9\n');
     const again = await runPullRequestQueue({
       repoRoot: t.root,
-      entries: [{ ...reordered, branch: 'hitld/W-2' }],
-      settings: {
-        mainBranch: 'main',
-        remote: 'origin',
-        checks: ['test'],
-        checkTimeoutMinutes: 60,
-        generated: [],
-        delegatedBy: 'D-159',
-        itemAt: (_dir, id) => ({ state: 'done', title: `Item ${id}`, body: '' }),
-      },
+      entries: [{ ...reordered, dispatch: 'D-2' }],
+      settings,
       policy: POLICY,
       github: t.github,
       state: emptyPullState(),
     });
     assert.deepEqual(
       again.awaiting_owner.flatMap((x) => (x.outside_claim ?? []).map((f) => f.why)),
-      ['W-2, the claimed item, changes beyond its claim and close: its constraint_of changes'],
+      [
+        "W-2, the claimed item, changes beyond its claim and close: its constraint_of changes; it is claimed by D-9, and the branch is D-2's",
+      ],
     );
   } finally {
     t.done();
   }
+});
+
+test("a queue pass with nothing waiting drops approvals recorded ahead only for the queue's own branches", async () => {
+  const t = setup();
+  try {
+    const pub = t.branch('tracker/pub', { 'work/items/W-2.md': work('W-2', 'planned', 'New.') });
+    const own = t.branch('hitld/W-1', { 'work/items/W-1.md': work('W-1', 'done') });
+    t.approve(pub, 'tracker/pub');
+    t.approve(own, 'hitld/W-1');
+    const events = [
+      { event: 'dispatched', dispatch: 'D-1', item: 'W-1', branch: 'hitld/W-1', at: AT },
+    ];
+    const r = await runPullRequestQueue({
+      repoRoot: t.root,
+      entries: [],
+      settings: {
+        mainBranch: 'main',
+        remote: 'origin',
+        checks: ['test'],
+        checkTimeoutMinutes: 60,
+        generated: [],
+        itemAt: () => null,
+      },
+      policy: POLICY,
+      github: t.github,
+      state: t.state,
+      owns: (b) => queueBranch(events, b) !== null,
+    });
+    assert.deepEqual(
+      r.ahead.expired.map((x) => x.branch),
+      ['hitld/W-1'],
+    );
+    assert.deepEqual(Object.keys(r.state.approved_ahead ?? {}), ['tracker/pub']);
+  } finally {
+    t.done();
+  }
+});
+
+test('queueBranch: a dispatch in flight on the branch, or one queued to merge from it; none once it ends', () => {
+  const dispatched = { event: 'dispatched', dispatch: 'D-1', item: 'W-1', branch: 'hitld/W-1' };
+  assert.deepEqual(queueBranch([dispatched], 'hitld/W-1'), { dispatch: 'D-1', item: 'W-1' });
+  assert.equal(queueBranch([dispatched], 'tracker/pub'), null);
+  const reported = { event: 'reported', dispatch: 'D-1', item: 'W-1' };
+  const verified = {
+    id: 'v-1',
+    event: 'verified',
+    item: 'W-1',
+    result: 'pass',
+    branch: 'hitld/W-1',
+  };
+  // Reported and queued to merge: still the queue's.
+  assert.deepEqual(queueBranch([dispatched, reported, verified], 'hitld/W-1'), {
+    dispatch: 'D-1',
+    item: 'W-1',
+  });
+  // Merged: no longer anyone's dispatch.
+  assert.equal(
+    queueBranch([dispatched, reported, verified, { event: 'merged', item: 'W-1' }], 'hitld/W-1'),
+    null,
+  );
+  assert.equal(
+    queueBranch([dispatched, { event: 'abandoned', dispatch: 'D-1' }], 'hitld/W-1'),
+    null,
+  );
 });
 
 test('--tracker-only: a recorded answer and a recorded choice merge under the delegation, with the owner sign-off and Delegated-by', () => {
@@ -357,8 +570,8 @@ test('--tracker-only: a recorded answer and a recorded choice merge under the de
     const r = t.merge(pr.number);
     assert.equal(r.refused, null, JSON.stringify(r.refused));
     assert.equal(r.merged?.delegated_by, 'D-159');
-    assert.equal(r.merged?.claimed, null);
     assert.equal(r.merged?.approval, null);
+    assert.deepEqual(r.merged?.closed, []);
     const message = t.mainMessage();
     assert.match(message, /^Tracker: tracker\/answer \(#1\)/);
     assert.match(message, /^Agent-Role: chief-of-staff$/m);
@@ -369,10 +582,13 @@ test('--tracker-only: a recorded answer and a recorded choice merge under the de
     assert.doesNotMatch(message, /Work-Item/);
     assert.match(String(r.merged?.reverse), /^git revert --no-edit /);
 
-    // A choice the chief of staff recorded and published: the ask record and the answer agree.
+    // A choice the chief of staff recorded and published: the file the writer makes again.
     git(t.root, 'fetch', '-q', 'origin');
     git(t.root, 'reset', '-q', '--hard', 'origin/main');
-    const choice = t.branch('tracker/choice', { 'work/items/D-2.md': recordedChoice() });
+    const choice = t.branch('tracker/choice', { [D2_PATH]: recordedChoice() });
+    const none = t.merge(choice.number).refused;
+    assert.equal(none?.code, 'waits-for-owner');
+    assert.match(String(none?.message), /no question under its ID is recorded as asked/);
     const c = t.merge(choice.number, { asked: { 'D-2': D2_ASKED } });
     assert.equal(c.refused, null, JSON.stringify(c.refused));
     assert.equal(c.merged?.delegated_by, 'D-159');
@@ -381,37 +597,30 @@ test('--tracker-only: a recorded answer and a recorded choice merge under the de
   }
 });
 
-test('--tracker-only: a choice whose text is not the one recorded, or with no ask record, waits for the owner', () => {
+test('--tracker-only: a branch with a live dispatch is the queue’s, and refused', () => {
   const t = setup();
   try {
-    const off = t.branch('tracker/off', {
-      'work/items/D-2.md': recordedChoice(`${decisionBody(D2_ASKED)}\nAlso: do something else.\n`),
+    const own = t.branch('hitld/W-1', {
+      'work/items/W-1.md': work('W-1', 'done', undefined, 'claimed_by: D-1\n'),
     });
-    const r = t.merge(off.number, { asked: { 'D-2': D2_ASKED } }).refused;
-    assert.equal(r?.code, 'waits-for-owner');
-    assert.match(String(r?.message), /its body is not the question recorded asking it/);
-    const none = t.merge(off.number).refused;
-    assert.match(String(none?.message), /no question under its ID is recorded as asked/);
+    const r = t.merge(own.number, { live: { 'hitld/W-1': { item: 'W-1', dispatch: 'D-1' } } });
+    assert.equal(r.refused?.code, 'dispatch-branch');
+    assert.match(String(r.refused?.message), /the merge queue serves it/);
+    // With no live dispatch, the same change is a change to another item: it waits.
+    const w = t.merge(own.number).refused;
+    assert.equal(w?.code, 'waits-for-owner');
+    assert.match(String(w?.message), /no dispatch claimed an item on this branch/);
     assert.equal(t.github.merges.length, 0);
   } finally {
     t.done();
   }
 });
 
-test('--tracker-only: the claimed item merges; another item, a forged answer or a link waits; only the owner recorded yes for that head merges it', () => {
+test('--tracker-only: another item, a forged answer or a link waits; only the owner recorded yes for that head merges it, and it does not merge another pull request or head', () => {
   const t = setup();
   try {
-    const claim = { item: 'W-1', dispatch: 'D-1' };
-    const own = t.branch('hitld/W-1', { 'work/items/W-1.md': ownDone() });
-    const ok = t.merge(own.number, { claim: { 'hitld/W-1': claim } });
-    assert.equal(ok.refused, null, JSON.stringify(ok.refused));
-    assert.equal(ok.merged?.claimed, 'W-1');
-    git(t.root, 'fetch', '-q', 'origin');
-    git(t.root, 'reset', '-q', '--hard', 'origin/main');
-
-    const other = t.branch('hitld/W-2', { 'work/items/W-3.md': work('W-3', 'planned', 'Hm.') });
-    const otherClaim = { 'hitld/W-2': { item: 'W-2', dispatch: 'D-2' } };
-    const waits = t.merge(other.number, { claim: otherClaim }).refused;
+    const other = t.branch('tracker/other', { 'work/items/W-3.md': work('W-3', 'planned', 'Hm.') });
+    const waits = t.merge(other.number).refused;
     assert.equal(waits?.code, 'waits-for-owner');
     assert.deepEqual(
       waits?.findings?.map((f) => f.path),
@@ -419,7 +628,7 @@ test('--tracker-only: the claimed item merges; another item, a forged answer or 
     );
     assert.match(
       String(waits?.message),
-      /hitld merge approve --only hitld\/W-2 --head [0-9a-f]{40}/,
+      /hitld merge approve --only tracker\/other --head [0-9a-f]{40}/,
     );
 
     const forged = t.branch('tracker/forged', {
@@ -438,22 +647,36 @@ test('--tracker-only: the claimed item merges; another item, a forged answer or 
     assert.ok(l?.findings?.some((x) => x.why === 'a symbolic link is added, changed or removed'));
 
     // The owner's yes, recorded for the head, then the branch moves: the yes does not hold.
-    t.approve(other, 'hitld/W-2');
-    t.branch('hitld/W-2', {
+    t.approve(other, 'tracker/other');
+    t.branch('tracker/other', {
       'work/items/W-3.md': work('W-3', 'planned', 'Something the owner never saw.'),
     });
-    const moved = t.merge(other.number, { claim: otherClaim }).refused;
+    const moved = t.merge(other.number).refused;
     assert.equal(moved?.code, 'waits-for-owner');
     assert.match(String(moved?.message), /was of another head: the branch moved since/);
 
-    // Recorded again for the head as it is: it merges with their sign-off and no delegation, and
-    // the approval is reported used.
-    t.approve(other, 'hitld/W-2');
-    const yes = t.merge(other.number, { claim: otherClaim });
+    // An approval of one pull request does not merge another one from the same branch name.
+    t.approve(other, 'tracker/other');
+    const pull = t.github.pulls.find((x) => x.number === other.number);
+    if (pull) pull.state = 'closed';
+    const reopened = t.github.createPull({
+      head: 'tracker/other',
+      base: 'main',
+      title: 'again',
+      body: '',
+    });
+    assert.equal(t.merge(reopened.number).refused?.code, 'waits-for-owner');
+    if (pull) pull.state = 'open';
+    const p2 = t.github.pulls.find((x) => x.number === reopened.number);
+    if (p2) p2.state = 'closed';
+
+    // For the head as it is: it merges with their sign-off and no delegation, and the approval is
+    // reported for the caller to remove.
+    const yes = t.merge(other.number);
     assert.equal(yes.refused, null, JSON.stringify(yes.refused));
     assert.equal(yes.merged?.delegated_by, null);
     assert.equal(yes.merged?.approved_by_owner, true);
-    assert.equal(yes.merged?.approval?.source, 'ahead');
+    assert.equal(yes.merged?.approval?.number, other.number);
     assert.match(t.mainMessage(), /^Signed-off-by: Owner Person <owner@example\.com>$/m);
     assert.doesNotMatch(t.mainMessage(), /Delegated-by/);
   } finally {
@@ -469,52 +692,8 @@ test('--tracker-only: a promotion out of proposed is refused under the delegatio
     assert.equal(r?.code, 'owner-only-state');
     assert.match(String(r?.message), /P-1 goes from proposed to planned/);
     t.approve(pr, 'tracker/promote');
-    assert.equal(t.merge(pr.number).refused, null);
-  } finally {
-    t.done();
-  }
-});
-
-test('a claim: only a live dispatch on the branch, and only when the branch itself holds that claim', () => {
-  const dispatched = (/** @type {string} */ d, /** @type {string} */ item) => ({
-    event: 'dispatched',
-    dispatch: d,
-    item,
-    branch: 'hitld/W-1',
-  });
-  assert.deepEqual(liveClaim([dispatched('D-1', 'W-1')], 'hitld/W-1'), {
-    item: 'W-1',
-    dispatch: 'D-1',
-  });
-  assert.equal(liveClaim([dispatched('D-1', 'W-1')], 'hitld/W-2'), null);
-  // Its item merged: a branch pushed later under the same name claims nothing.
-  assert.equal(
-    liveClaim([dispatched('D-1', 'W-1'), { event: 'merged', item: 'W-1' }], 'hitld/W-1'),
-    null,
-  );
-  assert.equal(
-    liveClaim([dispatched('D-1', 'W-1'), { event: 'abandoned', dispatch: 'D-1' }], 'hitld/W-1'),
-    null,
-  );
-  // A later dispatch on the branch (a follow-up) is the live one.
-  assert.deepEqual(
-    liveClaim(
-      [dispatched('D-1', 'W-1'), { event: 'abandoned', dispatch: 'D-1' }, dispatched('D-2', 'W-1')],
-      'hitld/W-1',
-    ),
-    { item: 'W-1', dispatch: 'D-2' },
-  );
-
-  // A live dispatch whose claim the branch does not hold (its item file names another claimant):
-  // the branch claims nothing, and its change to the item waits.
-  const t = setup();
-  try {
-    const pr = t.branch('hitld/W-1', {
-      'work/items/W-1.md': work('W-1', 'done', undefined, 'claimed_by: D-9\n'),
-    });
-    const r = t.merge(pr.number, { claim: { 'hitld/W-1': { item: 'W-1', dispatch: 'D-1' } } });
-    assert.equal(r.refused?.code, 'waits-for-owner');
-    assert.match(String(r.refused?.message), /no dispatch claimed an item on this branch/);
+    const ok = t.merge(pr.number);
+    assert.equal(ok.refused, null);
   } finally {
     t.done();
   }
@@ -525,9 +704,8 @@ test('--tracker-only: code, a fork, the quarantine file, a duplicate ID, a priva
     checks: { 'tracker/red': [{ name: 'test', state: 'failure' }], 'tracker/slow': [] },
   });
   try {
-    /** @param {string} b */
-    const claimOn = (b) => ({ [b]: { item: 'W-1', dispatch: 'D-1' } });
-    const code = t.branch('tracker/code', { 'work/items/W-1.md': ownDone(), 'a.txt': 'a\n' });
+    const answer = () => ({ 'work/items/D-1.md': decision('D-1', answered('A. Yes')) });
+    const code = t.branch('tracker/code', { ...answer(), 'a.txt': 'a\n' });
     const c = t.merge(code.number).refused;
     assert.equal(c?.code, 'not-tracker-only');
     assert.deepEqual(c?.files, ['a.txt']);
@@ -537,24 +715,20 @@ test('--tracker-only: code, a fork, the quarantine file, a duplicate ID, a priva
     });
     assert.equal(t.merge(quarantine.number).refused?.code, 'not-tracker-only');
 
-    const fork = t.branch('tracker/fork', {
-      'work/items/D-1.md': decision('D-1', answered('A. Yes')),
-    });
+    const fork = t.branch('tracker/fork', answer());
     const p = t.github.pulls.find((x) => x.number === fork.number);
     if (p) p.head_repo = 'stranger/project';
     assert.equal(t.merge(fork.number).refused?.code, 'foreign-head');
 
-    const dup = t.branch('tracker/dup', { 'work/items/W-1.md': ownDone() });
-    const d = t.merge(dup.number, {
-      claim: claimOn('tracker/dup'),
-      trackerCheck: () => ['W-1 is in two files'],
-    }).refused;
+    const dup = t.branch('tracker/dup', answer());
+    const d = t.merge(dup.number, { trackerCheck: () => ['D-1 is in two files'] }).refused;
     assert.equal(d?.code, 'duplicate-id');
 
     const term = 'Example Partner Co';
-    const named = t.branch('tracker/term', { 'work/items/W-1.md': ownDone(`Ships for ${term}.`) });
+    const named = t.branch('tracker/term', {
+      'work/items/D-1.md': decision('D-1', answered('A. Yes'), `For ${term}?`),
+    });
     const n = t.merge(named.number, {
-      claim: claimOn('tracker/term'),
       classification: {
         ceiling: 'public',
         defaultClassification: 'public',
@@ -565,28 +739,16 @@ test('--tracker-only: code, a fork, the quarantine file, a duplicate ID, a priva
     assert.equal(n?.code, 'classification');
     assert.doesNotMatch(JSON.stringify(n), new RegExp(term));
 
-    const red = t.branch('tracker/red', { 'work/items/W-1.md': ownDone() });
-    assert.equal(
-      t.merge(red.number, { claim: claimOn('tracker/red') }).refused?.code,
-      'checks-failed',
-    );
-    const slow = t.branch('tracker/slow', { 'work/items/W-1.md': ownDone() });
-    assert.equal(
-      t.merge(slow.number, { claim: claimOn('tracker/slow') }).refused?.code,
-      'checks-pending',
-    );
+    const red = t.branch('tracker/red', answer());
+    assert.equal(t.merge(red.number).refused?.code, 'checks-failed');
+    const slow = t.branch('tracker/slow', answer());
+    assert.equal(t.merge(slow.number).refused?.code, 'checks-pending');
 
     // No sign-off of the owner's known yet, or no delegation: it is put to the owner.
-    const own = t.branch('tracker/own', { 'work/items/W-1.md': ownDone() });
-    assert.equal(
-      t.merge(own.number, { claim: claimOn('tracker/own'), delegatedBy: null }).refused?.code,
-      'no-signoff',
-    );
+    const own = t.branch('tracker/own', answer());
+    assert.equal(t.merge(own.number, { delegatedBy: null }).refused?.code, 'no-signoff');
     t.state.owner_signoff = null;
-    assert.equal(
-      t.merge(own.number, { claim: claimOn('tracker/own') }).refused?.code,
-      'no-signoff',
-    );
+    assert.equal(t.merge(own.number).refused?.code, 'no-signoff');
     // Nothing above merged.
     assert.equal(t.github.merges.length, 0);
   } finally {
@@ -594,7 +756,7 @@ test('--tracker-only: code, a fork, the quarantine file, a duplicate ID, a priva
   }
 });
 
-test('the command: the chief of staff only, no lease, the claim from the ledger, no --signoff, and the owner yes only as hitld merge approve recorded it', async () => {
+test('the command: the chief of staff only, no lease, a dispatch branch refused, the owner yes only as recorded, used once and removed from the state as it is, and recorded as the queue records a merge', async () => {
   const c = makeConsumer({
     policy: {
       merge: {
@@ -605,6 +767,12 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
         full_suite: ['node --test "test/*.test.js"'],
       },
     },
+    files: {
+      'work/projects/W-20-the-project.md': item(
+        { id: 'W-20', title: 'The project', kind: 'project', state: 'planned', owner: 'owner' },
+        '\n## Summary\n\n',
+      ),
+    },
   });
   try {
     const remote = join(c.base, 'remote.git');
@@ -612,6 +780,18 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
     git(c.root, 'remote', 'add', 'origin', remote);
     git(c.root, 'push', '-q', 'origin', 'main');
     const github = fakeGitHub({ remote, checks: () => [{ name: 'test', state: 'success' }] });
+    const store = openStore(privateStorePath('orch-fixture', { env: c.env, repoRoot: c.root }));
+    /** Run between the command's read of the queue's state and its write: another session's. */
+    let meanwhile = () => {};
+    const gh = {
+      ...github,
+      /** @type {typeof github.mergePull} */
+      mergePull: (n, m) => {
+        const r = github.mergePull(n, m);
+        meanwhile();
+        return r;
+      },
+    };
     /** @param {string[]} argv @param {Record<string, string>} [env] */
     const hitld = async (argv, env = { HITLD_ROLE: 'chief-of-staff' }) => {
       let out = '';
@@ -620,7 +800,7 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
         err: () => {},
         cwd: c.root,
         env: { ...c.env, ...env },
-        github: () => github,
+        github: () => gh,
       });
       return { exit, result: JSON.parse(out) };
     };
@@ -631,11 +811,11 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
     const branch = start.result.branch;
     /** @param {string} name @param {Record<string, string>} files */
     const push = (name, files) => {
-      git(c.root, 'switch', '-q', '-c', name, 'main');
+      git(c.root, 'switch', '-q', '-C', name, 'main');
       put(c.root, files);
       git(c.root, 'add', '-A');
       git(c.root, 'commit', '-q', '--no-verify', '-m', name);
-      git(c.root, 'push', '-q', 'origin', name);
+      git(c.root, 'push', '-q', '-f', 'origin', name);
       git(c.root, 'switch', '-q', 'main');
       return github.createPull({ head: name, base: 'main', title: name, body: '' }).number;
     };
@@ -659,22 +839,34 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
       }),
     });
 
-    const executor = await hitld(['merge', '--tracker-only', String(own)], {
+    // The executor guard is checked first; a --role does not stand in for the session's role.
+    const executor = await hitld(['merge', '--tracker-only', String(other)], {
       HITLD_ROLE: 'executor',
       HITLD_DISPATCH: start.result.dispatch,
     });
     assert.equal(executor.result.error, 'not-permitted');
+    assert.match(executor.result.message, /runs for a dispatch/);
+    const flagged = await hitld(
+      ['merge', '--tracker-only', String(other), '--role', 'chief-of-staff'],
+      { HITLD_ROLE: 'executor' },
+    );
+    assert.equal(flagged.result.error, 'not-permitted', JSON.stringify(flagged.result));
+    const mismatch = await hitld(
+      ['merge', '--tracker-only', String(other), '--role', 'chief-of-staff'],
+      { HITLD_ROLE: 'orchestrator' },
+    );
+    assert.equal(mismatch.result.error, 'not-permitted');
     // An orchestrator, or a session that names no role, may not: the right is the chief of staff's.
     for (const env of /** @type {Record<string, string>[]} */ ([
       { HITLD_ROLE: 'orchestrator' },
       {},
     ])) {
-      const r = await hitld(['merge', '--tracker-only', String(own)], env);
+      const r = await hitld(['merge', '--tracker-only', String(other)], env);
       assert.equal(r.result.error, 'not-permitted', JSON.stringify(r.result));
       assert.match(r.result.message, /the chief of staff's right/);
     }
     const byFlag = await hitld(
-      ['merge', '--tracker-only', String(own), '--role', 'chief-of-staff'],
+      ['merge', '--tracker-only', String(other), '--role', 'chief-of-staff'],
       {},
     );
     assert.notEqual(byFlag.result.error, 'not-permitted');
@@ -682,10 +874,45 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
     // A bare --signoff is no yes of the owner's: refused, nothing merged.
     const bare = await hitld(['merge', '--tracker-only', String(other), '--signoff', OWNER]);
     assert.equal(bare.result.error, 'usage', JSON.stringify(bare.result));
+    // The dispatch's branch is the queue's.
+    const dispatchBranch = await hitld(['merge', '--tracker-only', String(own)]);
+    assert.equal(dispatchBranch.result.error, 'dispatch-branch', JSON.stringify(dispatchBranch));
     assert.equal(github.merges.length, 0);
 
+    // A choice recorded with the rights flow's own writer, published on an item-less branch.
+    const q = {
+      title: 'Ship it this week?',
+      question: 'Ship it this week?',
+      context: 'The owner chose in conversation.',
+      options: [
+        { label: 'Yes', what_happens: 'it ships' },
+        { label: 'No', what_happens: 'it waits' },
+      ],
+      recommendation: { option: 'A', why: 'It is ready.' },
+      triggers: [{ basis: 'novelty', reason: 'no rule covers it' }],
+      item_kind: 'work',
+      classification: 'public',
+      parent: 'W-20',
+    };
+    const filed = await hitld(
+      ['rights', 'record', '--question', JSON.stringify(q), '--answer', 'A', '--via', 'chat'],
+      {},
+    );
+    assert.equal(filed.exit, 0, JSON.stringify(filed.result));
+    const decided = String(filed.result.decision);
+    git(c.root, 'switch', '-q', '-c', 'tracker/choice', 'main');
+    git(c.root, 'add', '-A');
+    git(c.root, 'commit', '-q', '--no-verify', '-m', `Publish ${decided}`);
+    git(c.root, 'push', '-q', 'origin', 'tracker/choice');
+    git(c.root, 'switch', '-q', 'main');
+    const choice = github.createPull({
+      head: 'tracker/choice',
+      base: 'main',
+      title: 'choice',
+      body: '',
+    }).number;
     // No sign-off of the owner's is known yet: put to the owner.
-    const first = await hitld(['merge', '--tracker-only', String(own)]);
+    const first = await hitld(['merge', '--tracker-only', String(choice)]);
     assert.equal(first.result.error, 'no-signoff', JSON.stringify(first.result));
 
     const waits = await hitld(['merge', '--tracker-only', `#${other}`]);
@@ -694,8 +921,7 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
       waits.result.findings.map((/** @type {any} */ f) => f.item),
       ['W-2'],
     );
-    // The owner's own yes, recorded for that head: it merges with their sign-off, and the
-    // approval is used.
+    // The owner's own yes, recorded for that head.
     const head = git(remote, 'rev-parse', 'tracker/other');
     const approved = await hitld([
       'merge',
@@ -708,19 +934,117 @@ test('the command: the chief of staff only, no lease, the claim from the ledger,
       OWNER,
     ]);
     assert.equal(approved.exit, 0, JSON.stringify(approved.result));
+    // A pass of the queue with nothing waiting keeps it: the branch is not the queue's.
+    const pass = await hitld(['merge'], {});
+    assert.equal(pass.exit, 0, JSON.stringify(pass.result));
+    assert.ok(readPullState(store).approved_ahead?.['tracker/other']);
+
+    // Another session writes the queue's state while the merge runs: its write stays.
+    meanwhile = () => {
+      const s = readPullState(store);
+      s.approved_ahead = {
+        ...s.approved_ahead,
+        'tracker/later': {
+          number: 99,
+          head: 'f'.repeat(40),
+          signed_off_by: OWNER,
+          at: AT,
+          by: 'chief-of-staff',
+        },
+      };
+      store.write(PULL_STATE_KEY, JSON.stringify(s));
+    };
     const yes = await hitld(['merge', '--tracker-only', String(other)]);
+    meanwhile = () => {};
     assert.equal(yes.exit, 0, JSON.stringify(yes.result));
     assert.equal(yes.result.merged.approved_by_owner, true);
-    assert.equal(yes.result.merged.claimed, null);
     assert.match(git(remote, 'log', '-1', '--format=%B', 'main'), /^Signed-off-by: Owner/m);
+    const after = readPullState(store);
+    assert.equal(after.approved_ahead?.['tracker/other'], undefined);
+    assert.ok(after.approved_ahead?.['tracker/later']);
+    const events = readLedger(store).events;
+    assert.equal(
+      events.filter(
+        (e) => e.event === 'merge-approved' && (e.branches ?? []).includes('tracker/other'),
+      ).length,
+      1,
+    );
+    // It set no item done: no item to record merged, and the trust record has the merge.
+    assert.equal(
+      events.filter((e) => e.event === 'merged' && e.branch === 'tracker/other').length,
+      0,
+    );
+    assert.ok(
+      readTrustEvents(store).some((e) => e.kind === 'merge-approval' && e.subject === `#${other}`),
+    );
+    // The used approval does not merge a new head on that branch, in a new pull request.
+    git(c.root, 'fetch', '-q', 'origin');
+    git(c.root, 'merge', '-q', '--ff-only', 'origin/main');
+    const again = push('tracker/other', {
+      'work/items/W-2-another-thing.md': item({
+        id: 'W-2',
+        title: 'Rewritten again',
+        kind: 'work',
+        state: 'planned',
+        touches: ['src/other.js'],
+      }),
+    });
+    assert.equal(
+      (await hitld(['merge', '--tracker-only', String(again)])).result.error,
+      'waits-for-owner',
+    );
 
-    // That yes also recorded the owner's sign-off, so the claimed item now merges under the
-    // delegation, its claim taken from the ledger.
-    const claimed = await hitld(['merge', '--tracker-only', String(own)]);
-    assert.equal(claimed.exit, 0, JSON.stringify(claimed.result));
-    assert.equal(claimed.result.merged.claimed, 'W-1');
-    assert.equal(claimed.result.merged.delegated_by, 'W-159');
-    assert.match(git(remote, 'log', '-1', '--format=%B', 'main'), /^Work-Item: W-1$/m);
+    // That yes recorded the owner's sign-off, so the recorded choice now merges under the
+    // delegation: the file the rights flow wrote is the one it writes again.
+    const delegated = await hitld(['merge', '--tracker-only', String(choice)]);
+    assert.equal(delegated.exit, 0, JSON.stringify(delegated.result));
+    assert.equal(delegated.result.merged.delegated_by, 'W-159');
+    assert.match(git(remote, 'log', '-1', '--format=%B', 'main'), /^Delegated-by: W-159$/m);
+
+    // A dispatch queued to merge an item from its own branch: a publish branch the owner approved
+    // sets that item done, and the merge records it merged, so the dispatch does not stay
+    // awaiting merge.
+    appendEvent(store, {
+      event: 'verified',
+      item: 'W-3',
+      result: 'pass',
+      branch: 'old/W-3',
+      at: new Date().toISOString(),
+    });
+    assert.ok(awaitingMerge(readLedger(store).events).some((w) => w.item === 'W-3'));
+    git(c.root, 'fetch', '-q', 'origin');
+    git(c.root, 'merge', '-q', '--ff-only', 'origin/main');
+    const closing = push('tracker/close', {
+      'work/items/W-3-after-one.md': item({
+        id: 'W-3',
+        title: 'After one',
+        kind: 'work',
+        state: 'done',
+        needs: ['W-1'],
+        touches: ['src/calc.js'],
+      }),
+    });
+    const closeHead = git(remote, 'rev-parse', 'tracker/close');
+    const ok = await hitld([
+      'merge',
+      'approve',
+      '--only',
+      'tracker/close',
+      '--head',
+      closeHead,
+      '--signoff',
+      OWNER,
+    ]);
+    assert.equal(ok.exit, 0, JSON.stringify(ok.result));
+    const closed = await hitld(['merge', '--tracker-only', String(closing)]);
+    assert.equal(closed.exit, 0, JSON.stringify(closed.result));
+    assert.deepEqual(closed.result.merged.closed, ['W-3']);
+    assert.ok(!awaitingMerge(readLedger(store).events).some((w) => w.item === 'W-3'));
+    assert.ok(
+      readLedger(store).events.some(
+        (e) => e.event === 'merged' && e.item === 'W-3' && e.branch === 'tracker/close',
+      ),
+    );
   } finally {
     rmSync(c.base, { recursive: true, force: true });
   }

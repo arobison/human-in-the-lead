@@ -190,7 +190,8 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `foreign-head`: The pull request's head branch is in another repository, or the remote's branch is not at the pull request's head. Nothing was merged.
 - `duplicate-id`: Merged into the main branch, the pull request would leave two tracker items with one ID. Nothing was merged.
 - `owner-only-state`: The pull request makes a tracker change only the owner's decision makes, such as promoting an item out of proposed; it merges only with the owner's own yes. Nothing was merged.
-- `waits-for-owner`: The pull request changes the tracker beyond the item its branch claimed and the answers the rights flow recorded, or adds a symbolic link, or changes an owner path; it merges only with the owner's own yes. Nothing was merged.
+- `waits-for-owner`: The pull request changes the tracker beyond the answers and choices the rights flow recorded, or adds a symbolic link, or changes an owner path; it merges only with the owner's own yes. Nothing was merged.
+- `dispatch-branch`: The pull request's branch has a live dispatch: the merge queue serves it (hitld merge), and --tracker-only serves only an item-less publish branch. Nothing was merged.
 - `checks-pending`: The named checks have not all passed on the head yet; run it again once they have. Nothing was merged.
 - `checks-failed`: A named check failed on the head. Nothing was merged.
 - `no-signoff`: No delegation of the owner's or no sign-off of theirs is known for a merge without asking; put it to the owner. Nothing was merged.

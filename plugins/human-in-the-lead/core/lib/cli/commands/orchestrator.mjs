@@ -138,7 +138,7 @@ import {
   validSignoff,
 } from '../../merge/pull-request.mjs';
 import { duplicateIds } from '../../tracker/files/check.mjs';
-import { liveClaim, mergeTrackerOnly } from '../../merge/tracker-only.mjs';
+import { mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
 import { closeByTrailer } from '../../tracker/files/closing.mjs';
 import { parseItem } from '../../tracker/files/frontmatter.mjs';
 import { git, loadWorkTree } from '../../tracker/files/tree.mjs';
@@ -1238,16 +1238,26 @@ function githubFor(p, ctx) {
 }
 
 /**
- * `hitld merge --tracker-only <pull request>` (HITLD-871): one pull request whose every file is in
- * the tracker, checked by the queue's guards and merged under the owner's delegation, or with their
- * own yes as `hitld merge approve` recorded it, by the chief of staff: the right is theirs (design
- * part 4), so any other role is refused. It needs no lease; of the queue's state it changes only the
- * approval it used, which it marks used.
+ * `hitld merge --tracker-only <pull request>` (HITLD-871): one pull request from an item-less work
+ * publish branch, whose every file is in the tracker, checked by the queue's guards and merged under
+ * the owner's delegation, or with their own yes as `hitld merge approve --only <branch> --head
+ * <commit>` recorded it, by the chief of staff: the right is theirs (design part 4), so any other
+ * role is refused. A branch with a live dispatch is the queue's, and refused. It needs no lease; of
+ * the queue's state it changes only the approval it used, which it removes, read again just before
+ * the write so a change made meanwhile stays. The merge is recorded as the queue records one
+ * (recordPullMerges): a `merged` event, for each work item it sets done, and the trust events.
  * @param {any} p @param {any} ctx @param {Record<string, unknown>} input
  * @param {string[]} notes
  */
 function trackerOnlyMerge(p, ctx, input, notes) {
-  const role = String(input.role ?? ctx.env.HITLD_ROLE ?? '');
+  const envRole = typeof ctx.env.HITLD_ROLE === 'string' ? ctx.env.HITLD_ROLE : '';
+  const role = String(input.role ?? envRole);
+  if (envRole && input.role !== undefined && input.role !== envRole) {
+    throw new Refusal(
+      'not-permitted',
+      `--role ${String(input.role)} is not this session's role (HITLD_ROLE ${envRole}); nothing was merged`,
+    );
+  }
   if (role !== 'chief-of-staff') {
     throw new Refusal(
       'not-permitted',
@@ -1282,7 +1292,6 @@ function trackerOnlyMerge(p, ctx, input, notes) {
   const said = {};
   const terms = mergeTerms(p.store, p.policy, ctx.env, notes, said);
   const events = readLedger(p.store).events;
-  const state = readPullState(p.store);
   const r = mergeTrackerOnly({
     repoRoot: p.repoRoot,
     number: Number(raw),
@@ -1309,53 +1318,112 @@ function trackerOnlyMerge(p, ctx, input, notes) {
       },
       answers: recordedAnswers(effectiveEvents(events), readTrustEvents(p.store)),
       delegatedBy: pr.delegated_by ?? null,
-      // A decision's ask record, only when the ledger records it asked.
-      asked: (id) =>
-        events.some((e) => e.event === 'asked' && e.decision === id && e.corrects === undefined)
-          ? readAsked(p.store, id)
-          : null,
+      asked: askedOf(p),
+      layout,
     },
     policy: p.policy,
     // The live dispatch on that branch: from the ledger, never from the branch.
-    claimOf: (branch) => liveClaim(events, branch),
-    state,
+    queueBranch: (branch) => queueBranch(events, branch),
+    state: readPullState(p.store),
   });
   if (r.refused) {
     const { code, message, ...more } = r.refused;
     throw new Refusal(code, message, { ...more, list_found: said.list_found === true });
   }
-  // The owner's yes it merged with is used: it is not kept for another head.
-  const used = r.merged.approval;
+  const m = r.merged;
+  // The owner's yes it merged with is used: removed from the state as it is now, read again just
+  // before the write, and only while it is still the approval used.
+  const used = m.approval;
   if (used) {
-    const branch = r.merged.branch;
-    if (used.source === 'ahead') {
-      const { [branch]: _, ...rest } = state.approved_ahead ?? {};
-      state.approved_ahead = rest;
-    } else if (state.branches[branch]) {
-      const { approval: _, ...kept } = state.branches[branch];
-      state.branches[branch] = kept;
+    const now = readPullState(p.store);
+    const a = now.approved_ahead?.[m.branch];
+    if (a && a.number === used.number && a.head === used.head && a.at === used.at) {
+      const { [m.branch]: _, ...rest } = now.approved_ahead ?? {};
+      now.approved_ahead = rest;
+      p.store.write(PULL_STATE_KEY, JSON.stringify(now));
     }
-    p.store.write(PULL_STATE_KEY, JSON.stringify(state));
-    if (used.source === 'ahead') {
-      appendEvent(p.store, {
-        event: 'merge-approved',
-        branches: [branch],
-        presented_at: new Date().toISOString(),
-        commit: r.merged.head,
-        by: used.by,
-        notes: `from the owner's own message at ${used.at}, applied by hitld merge --tracker-only to pull request #${r.merged.number}; approved head ${used.head}, with the owner's sign-off`,
-      });
-    }
+    appendEvent(p.store, {
+      event: 'merge-approved',
+      branches: [m.branch],
+      presented_at: new Date().toISOString(),
+      commit: m.head,
+      by: used.by,
+      notes: `from the owner's own message at ${used.at}, applied by hitld merge --tracker-only to pull request #${m.number}; approved head ${used.head}, with the owner's sign-off`,
+    });
   }
+  /** @type {MergeRecord} */
+  const record = {
+    item: null,
+    branch: m.branch,
+    number: m.number,
+    commit: m.commit,
+    signed_off: Boolean(m.signed_off_by),
+    changed: m.changed,
+    approval: used ? { at: used.at, presented_at: null, as_presented: true } : null,
+    delegated_by: m.delegated_by,
+  };
+  recordPullMerges(
+    p,
+    (e) => appendEvent(p.store, e),
+    m.closed.length ? m.closed.map((item) => ({ ...record, item })) : [record],
+  );
   return {
     ok: true,
-    merged: r.merged,
+    merged: m,
     // Whether the private term list was read for the commit guard (HITLD-824).
     list_found: said.list_found === true,
-    next: r.merged.delegated_by
-      ? `merged without asking under ${r.merged.delegated_by}; merged.reverse is the command that reverses it`
+    next: m.delegated_by
+      ? `merged without asking under ${m.delegated_by}; merged.reverse is the command that reverses it`
       : "merged with the owner's own yes",
   };
+}
+
+/**
+ * A decision's ask record, only when the ledger records it asked.
+ * @param {any} p @returns {(id: string) => import('../../rights/flow.mjs').AskedRecord | null}
+ */
+const askedOf = (p) => (id) =>
+  readLedger(p.store).events.some(
+    (e) => e.event === 'asked' && e.decision === id && e.corrects === undefined,
+  )
+    ? readAsked(p.store, id)
+    : null;
+
+/**
+ * @typedef {Omit<import('../../merge/pull-request.mjs').PullMerged, 'item' | 'url'> &
+ *   { item: string | null }} MergeRecord a merged pull request as the ledger and the trust record
+ *   take it; item: null for an item-less publish branch's merge that sets no item done
+ */
+
+/**
+ * The ledger's `merged` event for each item a merged pull request merges and the trust events for
+ * them (design 14.2): the one record of a merge, the queue's and `hitld merge --tracker-only`'s
+ * alike, so a dispatch never stays awaiting merge after either (HITLD-871).
+ * @param {any} p @param {(e: Record<string, any>) => unknown} record the run's, or the ledger's
+ * @param {MergeRecord[]} merged
+ */
+function recordPullMerges(p, record, merged) {
+  for (const m of merged) {
+    // A merge that sets no item done has no item to record merged: the trust record has it.
+    if (!m.item) continue;
+    record({
+      id: `merged-${m.item}-${m.commit.slice(0, 12)}`,
+      event: 'merged',
+      item: m.item,
+      commit: m.commit,
+      branch: m.branch,
+      notes: m.delegated_by
+        ? `squash-merged as pull request #${m.number} without asking, under ${m.delegated_by}, with the owner's delegated sign-off`
+        : `squash-merged as pull request #${m.number}${m.signed_off ? ", with the owner's sign-off" : ''}`,
+      // The decision a merge without asking was made under: the digest lists it with its reversal.
+      ...(m.delegated_by ? { decision: m.delegated_by } : {}),
+      ...(m.dispatch ? { dispatch: m.dispatch } : {}),
+    });
+  }
+  // Approvals and delegated merges are trust evidence (design 14.2).
+  const trustAt = new Date().toISOString();
+  const subjects = merged.map((m) => ({ ...m, url: '', item: m.item ?? `#${m.number}` }));
+  for (const ev of pullTrustEvents(subjects, p.policy)) recordTrustEvent(p.store, ev, trustAt);
 }
 
 /**
@@ -1626,12 +1694,8 @@ async function pullRequestMerge(o) {
       delegatedBy: o.owner ? (pr.delegated_by ?? null) : null,
       // A merge without the owner changes only the branch's own item in it (HITLD-871).
       workDir: layout.workDir,
-      asked: (id) =>
-        readLedger(p.store).events.some(
-          (e) => e.event === 'asked' && e.decision === id && e.corrects === undefined,
-        )
-          ? readAsked(p.store, id)
-          : null,
+      asked: askedOf(p),
+      layout,
       generated: p.policy.merge.generated,
       setup: o.settings.setup,
       classification: o.settings.classification,
@@ -1653,6 +1717,8 @@ async function pullRequestMerge(o) {
     policy: p.policy,
     github,
     state: prior,
+    // An approval recorded ahead for an item-less publish branch is --tracker-only's (HITLD-871).
+    owns: (branch) => queueBranch(readLedger(p.store).events, branch) !== null,
     evidence: (item) => {
       try {
         const r = JSON.parse(p.store.read(reportEvidenceKey(item)) ?? 'null');
@@ -1710,20 +1776,9 @@ async function pullRequestMerge(o) {
       notes: `from the owner's own message at ${a.at}, before the queue presented pull request #${a.number}; approved head ${a.approved_head}, with the owner's sign-off`,
     });
   }
+  // The one record of each merge, shared with --tracker-only (HITLD-871).
+  recordPullMerges(p, (e) => run.record(e), result.merged);
   for (const m of result.merged) {
-    run.record({
-      id: `merged-${m.item}-${m.commit.slice(0, 12)}`,
-      event: 'merged',
-      item: m.item,
-      commit: m.commit,
-      branch: m.branch,
-      notes: m.delegated_by
-        ? `squash-merged as pull request #${m.number} without asking, under ${m.delegated_by}, with the owner's delegated sign-off`
-        : `squash-merged as pull request #${m.number}${m.signed_off ? ", with the owner's sign-off" : ''}`,
-      // The decision a merge without asking was made under: the digest lists it with its reversal.
-      ...(m.delegated_by ? { decision: m.delegated_by } : {}),
-      ...(m.dispatch ? { dispatch: m.dispatch } : {}),
-    });
     // The worktrees hitld env made for this branch (tier 3) go; adopted ones are the harness's.
     for (const w of Object.values(o.env.registry().worktrees)) {
       const wt = /** @type {{ branch?: string, adopted?: boolean, holder: string }} */ (w);
@@ -1732,10 +1787,7 @@ async function pullRequestMerge(o) {
       }
     }
   }
-  // Approvals and delegated merges are trust evidence (design 14.2); after a clean run in an area
-  // the queue is proposed there, and the owner decides.
-  const trustAt = new Date().toISOString();
-  for (const ev of pullTrustEvents(result.merged, p.policy)) recordTrustEvent(p.store, ev, trustAt);
+  // After a clean run in an area the queue is proposed there, and the owner decides.
   const proposals = o.owner && result.merged.some((m) => m.approval) ? proposalsNow(p) : [];
   // Then every other finished worktree (env/teardown.mjs): adopted ones of merged branches too.
   const torn = result.merged.length
@@ -3069,7 +3121,7 @@ const table = [
         name: 'tracker-only',
         type: 'string',
         description:
-          "The chief of staff's: a pull request number whose every changed file is in the tracker: run the queue's guards on it (answers, symbolic links, quarantine, duplicate IDs, private terms, the head branch's origin, its checks) and merge it under the owner's delegation when it changes only the item a live dispatch on its branch claimed, recorded answers and recorded choices; anything else waits for the owner's yes, recorded with hitld merge approve --only <branch> --head <commit>. Outside owner mode the merge is not signed. Needs no lease",
+          "The chief of staff's: a pull request number from an item-less work publish branch, every changed file in the tracker (a branch with a live dispatch is the queue's, and refused): run the queue's guards on it (answers, symbolic links, quarantine, duplicate IDs, private terms, the head branch's origin, its checks) and merge it under the owner's delegation when it carries only recorded answers and recorded choices; anything else waits for the owner's yes, recorded with hitld merge approve --only <branch> --head <commit>. Outside owner mode the merge is not signed. Needs no lease",
       },
       {
         name: 'role',

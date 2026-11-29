@@ -136,7 +136,9 @@ export const ERROR_CODES = Object.freeze({
   'owner-only-state':
     "The pull request makes a tracker change only the owner's decision makes, such as promoting an item out of proposed; it merges only with the owner's own yes. Nothing was merged.",
   'waits-for-owner':
-    "The pull request changes the tracker beyond the item its branch claimed and the answers the rights flow recorded, or adds a symbolic link, or changes an owner path; it merges only with the owner's own yes. Nothing was merged.",
+    "The pull request changes the tracker beyond the answers and choices the rights flow recorded, or adds a symbolic link, or changes an owner path; it merges only with the owner's own yes. Nothing was merged.",
+  'dispatch-branch':
+    "The pull request's branch has a live dispatch: the merge queue serves it (hitld merge), and --tracker-only serves only an item-less publish branch. Nothing was merged.",
   'checks-pending':
     'The named checks have not all passed on the head yet; run it again once they have. Nothing was merged.',
   'checks-failed': 'A named check failed on the head. Nothing was merged.',

@@ -23,8 +23,10 @@
 //                it, the squash carries the owner's sign-off (the one their latest approval gave)
 //                and a Delegated-by trailer naming that decision, and with no sign-off known yet
 //                it waits for the owner instead. In the tracker, one merged without the owner may
-//                change only its own item's file and a decision's recorded answer: anything else
-//                there waits, and an item promoted out of proposed sends it back (HITLD-871)
+//                change only its own item's claim and close keys (an allow-list), a decision by
+//                its recorded answer, and a decision the rights flow's writer makes from its ask
+//                record: anything else there waits, and an item promoted out of proposed sends it
+//                back (HITLD-871)
 //   6. update    a green branch behind main is brought up to date: main merged in (never a rebase,
 //                never a force-push), generated files rebuilt and committed, pushed, and checked
 //                again; a conflict goes back to the executor. An approval holds across the queue's
@@ -92,6 +94,8 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *   is held to the branch's own item (delegatedTrackerScope, HITLD-871); 'work' when not given
  * @property {(id: string) => import('../rights/flow.mjs').AskedRecord | null} [asked] a decision's
  *   ask record when the ledger records it asked: an added decision true to it is a recorded choice
+ * @property {import('../tracker/files/config.mjs').Layout | null} [layout] the tracker's layout,
+ *   which an added decision's file is written again with to check it; without it one waits
  *
  * @typedef {{ number: number, head: string, signed_off_by: string, at: string, by: string,
  *   presented_at?: string, as_presented?: boolean, ahead?: string }} Approval the owner's approval
@@ -466,7 +470,9 @@ export function aheadHolds(dir, a, number, head, main) {
  * this clone's main is fast-forwarded to it (bringUpToMain).
  * @param {{ repoRoot: string, entries: Entry[], settings: PullSettings, policy: Record<string, any>,
  *   github: GitHub, state: PullQueueState, evidence?: (item: string) => string[],
- *   exec?: Exec, now?: () => Date }} r
+ *   exec?: Exec, now?: () => Date, owns?: (branch: string) => boolean }} r owns: whether a branch is
+ *   the queue's (a dispatch's, queueBranch); an approval recorded ahead for one that is not (an
+ *   item-less publish branch) is never dropped here. Every branch when not given
  */
 export async function runPullRequestQueue(r) {
   const s = r.settings;
@@ -563,7 +569,10 @@ export async function runPullRequestQueue(r) {
   const presented = [];
   if (!r.entries.length) {
     state.presented = null;
-    for (const b of Object.keys(approvedAhead)) expire(b, 'nothing_waiting');
+    // Only the queue's own branches: an item-less publish branch's approval is hitld merge
+    // --tracker-only's to use, and a pass with nothing waiting does not drop it (HITLD-871).
+    const owns = r.owns ?? (() => true);
+    for (const b of Object.keys(approvedAhead)) if (owns(b)) expire(b, 'nothing_waiting');
     return result;
   }
 
@@ -781,7 +790,10 @@ export async function runPullRequestQueue(r) {
               paths: changed,
               workDir: s.workDir,
               claimed: e.item,
+              dispatch: e.dispatch ?? null,
               unverified: unverified.map((x) => x.path),
+              events: s.answers ?? [],
+              layout: s.layout ?? null,
               ...(s.asked ? { asked: s.asked } : {}),
             })
           : { waits: [], refused: [] };

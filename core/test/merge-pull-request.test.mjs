@@ -1400,7 +1400,7 @@ test('bringUpToMain only fast-forwards: the branch ref when main is not checked 
 
 test('hitld merge with owner paths and a delegation: the owner approves code, the queue is proposed, a tracker-only pull request merges without asking and is listed in the digest with its reversal, and its revert starts the run again', async () => {
   const { main } = await import('../lib/cli/main.mjs');
-  const { makeConsumer, item, report, STATUS_INPUT } = await import('./orchestrator-fixture.mjs');
+  const { makeConsumer, report, STATUS_INPUT } = await import('./orchestrator-fixture.mjs');
   const { recordStatusLine } = await import('../harness/claude-code/statusline.mjs');
   const { openStore } = await import('../lib/store/store.mjs');
   const { readLedger } = await import('../lib/ledger/ledger.mjs');
@@ -1448,7 +1448,12 @@ test('hitld merge with owner paths and a delegation: the owner approves code, th
       await hitld(['dispatch', 'handle', '--dispatch', dispatch, '--harness-ref', `agent-${id}`]);
       const branch = start.result.branch;
       git(c.root, 'switch', '-q', '-c', branch, from);
-      put(c.root, { [file]: item({ id, title, kind: 'work', state: 'done' }), ...files });
+      // Closed as hitld work close closes it: only the state line changes (HITLD-871).
+      const closed = readFileSync(join(c.root, file), 'utf8').replace(
+        /^state: .*$/m,
+        'state: done',
+      );
+      put(c.root, { [file]: closed, ...files });
       git(c.root, 'add', '-A');
       git(
         c.root,
