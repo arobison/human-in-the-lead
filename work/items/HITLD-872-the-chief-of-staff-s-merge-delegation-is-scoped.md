@@ -2,10 +2,11 @@
 id: HITLD-872
 title: The chief of staff's merge delegation is scoped, expires, is recorded as delegated, and needs an independent reviewer
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M8JW875PP2NQHQ
 ---
 
 ## Why
