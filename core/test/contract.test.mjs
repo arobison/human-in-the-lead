@@ -453,8 +453,11 @@ test('the brief, the contract and the execute skill give the same claim command'
   const shape = ['--dispatch', '--branch', '--budget-tokens'];
   assert.deepEqual(claim(brief), shape, 'brief');
   assert.match(brief, /--budget-tokens 150000\./);
+  // staleFiles() in the orchestrator test already holds the plugin copies to the build (the
+  // template byte for byte); this reads them too, so a drifted copy fails with its own name.
   for (const [name, text] of [
     ['contract', renderBlock()],
+    ['plugin contract template', read('plugins/human-in-the-lead/templates/AGENTS.contract.md')],
     ['execute skill', read('skills/execute/SKILL.md')],
     ['plugin execute skill', read('plugins/human-in-the-lead/skills/execute/SKILL.md')],
   ]) {

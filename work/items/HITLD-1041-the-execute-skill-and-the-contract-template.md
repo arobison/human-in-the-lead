@@ -25,3 +25,5 @@ HITLD-841 (a cloud executor's token cap travels in its claim commit) made the br
 rc.2 candidate (the owner decides): it closes the gap HITLD-841 leaves. A skill and contract-template change: the owner's own yes at merge. Follows HITLD-841.
 
 The close commit e6ccdbec lacks the `Agent-Model` and `Agent-Effort` trailers, since `hitld work close` does not write them; the claim commit 8a84802d and the code commit 3e3af9a2 carry all five.
+
+Every commit up to 8cc223c3 that carries `Agent-Effort` says `low`, but the session ran at effort high; the commit that extends the claim-command test to the plugin copy of the contract template carries the right value.
