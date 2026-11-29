@@ -32,3 +32,7 @@ Seen again 2026-11-29: at the hand-over to orch-19 the store attach and every me
 Scope for rc.2 is the probe (HITLD-1114) plus the committed merge and sync rules (HITLD-1115) and the skill change (HITLD-1116); the store-attach hook is HITLD-1117 (rc.3). The build depends on the probe showing the harness reads the committed rules in a cloud session (probe B1). The first bullet's "at run start" wording is replaced because hitld cannot grant the orchestrator a permission; only committed settings the harness reads can.
 
 Checked: searched work/items for preauthorized and settings.json; the new build items HITLD-1114 to 1117 split this item's work and are linked here rather than duplicated.
+
+## Probe result and docs finding (2026-11-29, HITLD-1114, decision HITLD-1133)
+
+Observed: committed `permissions.allow` and `permissions.deny` rules are read in a one-repository cloud session and applied (accept or reject by rule, source config). Observed: `add_repo` still asks (`server_policy_ask_only`) despite a committed allow rule. Inferred, supported by the permissions documentation: a hook allow does not override ask rules or an organization-forced ask, so the store attach stays owner-typed; whether a PermissionRequest hook can answer it is parked in HITLD-1117. Inferred, not observed: the rules keep applying after a second repository is attached, and the cloud documentation says only a session with one repository reads the committed file.

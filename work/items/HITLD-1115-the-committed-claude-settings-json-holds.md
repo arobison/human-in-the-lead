@@ -14,7 +14,8 @@ constraint_of: [HITLD-67 c1]
 - `hitld` renders `.claude/settings.json` `permissions.allow` from `rights.preauthorized`: the merge commands and `store pull`, `store push` and `store status`. Store attach is not on the list.
 - A command runs on the list only when a recorded owner decision of the command's kind exists from another writer, is not a default and has not been reversed. A test shows a default-answered decision does not authorize. Proof of the answer gets stronger when HITLD-36 and HITLD-564 land.
 - Taking a command off the list is a policy pull request, not a run-start rewrite.
-- The probe result (the item above) is cited. `npm run check` and `hitld work check` pass.
+- The first orchestrator session started after this lands records whether the committed rules still applied after the owner-typed store attach (the second-repository case HITLD-1114 could not observe). If they do not, that is filed as a finding before any claim is made.
+- The probe result (HITLD-1114) is cited. `npm run check` and `hitld work check` pass.
 
 ## Why
 
