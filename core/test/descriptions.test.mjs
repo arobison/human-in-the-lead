@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  FULL_CHECK_SINCE,
   RULES,
   descriptionWarnings,
   lintEntity,
@@ -204,6 +205,57 @@ test('hitld work check gives description findings as warnings, never problems', 
     checked.warnings?.includes(
       'work/items/W-30-vague.md: W-30 description (unobservable-done-when): a Done-when line with nothing to run, see or count: name the command, file, state or number that shows it, body line 8',
     ),
+    JSON.stringify(checked.warnings),
+  );
+});
+
+// HITLD-1086: a Done-when that names the full check sends the executor to run it, and CI and the
+// merge run it again. New items name the merge checks; older items are history and keep theirs.
+test('a Done-when line in a new item that names npm run check warns; older items and check:fast do not', () => {
+  const body = (/** @type {string} */ line) =>
+    `\n## Why\n\nSomething people need.\n\n## Done when\n\n- A refusal names the key.\n- ${line}\n`;
+  const work = (/** @type {string} */ created) => ({ kind: 'work', title: 'T', created });
+  assert.equal(FULL_CHECK_SINCE, '2026-11-30');
+  assert.deepEqual(rules(work('2026-11-30'), body('`npm run check` passes.')), [
+    'full-check-done-when',
+  ]);
+  assert.deepEqual(rules(work('2027-01-02'), body('npm run check and the evals pass.')), [
+    'full-check-done-when',
+  ]);
+  const found = lintEntity({ data: work('2026-12-01'), body: body('`npm run check` passes.') });
+  assert.equal(found[0].line, 9, 'the line of the Done-when bullet in the body');
+  assert.match(found[0].message, /name the merge checks/);
+  // History, the fast check, another check script, and the merge checks themselves.
+  assert.deepEqual(rules(work('2026-11-29'), body('`npm run check` passes.')), []);
+  assert.deepEqual(rules({ kind: 'work', title: 'T' }, body('`npm run check` passes.')), []);
+  assert.deepEqual(rules(work('2026-12-01'), body('`npm run check:fast` passes.')), []);
+  assert.deepEqual(rules(work('2026-12-01'), body('`npm run check:ui` passes.')), []);
+  assert.deepEqual(rules(work('2026-12-01'), body('The merge checks pass.')), []);
+  // Outside the Done when, naming it is fine.
+  const notes = `${body('The merge checks pass.')}\n## Notes\n\nRun \`npm run check\` once.\n`;
+  assert.deepEqual(rules(work('2026-12-01'), notes), []);
+});
+
+test('the work check warns on a new item whose Done when names the full check', () => {
+  const done = '\n## Why\n\nSomething.\n\n## Done when\n\n- `npm run check` passes.\n';
+  const item = (/** @type {string} */ id, /** @type {string} */ created) =>
+    itemText({ id, title: 'T', kind: 'work', state: 'proposed', project: 'W-2', created }, done);
+  const root = makeRepo({
+    commit: false,
+    files: {
+      'work/items/W-31-new.md': item('W-31', '2026-12-01'),
+      'work/items/W-32-old.md': item('W-32', '2026-11-01'),
+    },
+  });
+  const t = openTracker({ repoRoot: root, policy: policyFor(), env: { HOME: root } });
+  const checked = t.check({});
+  assert.deepEqual(checked.problems, []);
+  const full = (checked.warnings ?? []).filter((w) => w.includes('(full-check-done-when)'));
+  assert.deepEqual(
+    full,
+    [
+      'work/items/W-31-new.md: W-31 description (full-check-done-when): a Done-when line names `npm run check`, which CI and the merge run: name the merge checks, and the tests or checks this change adds, body line 8',
+    ],
     JSON.stringify(checked.warnings),
   );
 });

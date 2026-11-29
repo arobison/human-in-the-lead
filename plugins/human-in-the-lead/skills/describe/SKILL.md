@@ -30,7 +30,7 @@ Every description you write is read many times: by executors through their brief
 | Part | What it is for | How to write it |
 |---|---|---|
 | **Why** | The outcome and who it serves | One to three sentences: the problem in the user's terms, who has it, what is different once the item is done. Rule: `missing-why` |
-| **Done when** | The acceptance criterion; the executor stops when it holds, the reviewer checks it | One bullet per check a reader can run, see or count: a command and its result, a file, a state, a number, a refusal. Rules: `missing-done-when`, `unobservable-done-when` |
+| **Done when** | The acceptance criterion; the executor stops when it holds, the reviewer checks it | One bullet per check a reader can run, see or count: a command and its result, a file, a state, a number, a refusal. Name the merge checks ("the merge checks pass") and the tests the change adds, not the full suite's command (`npm run check`): CI and the merge run it, and a Done-when that names it has the executor run it too. Rules: `missing-done-when`, `unobservable-done-when`, `full-check-done-when` (items created from 2026-11-30; older ones keep their wording) |
 | **Plan** | Where the approach is decided | A pointer to a design section, or the plan in a few bullets. Not a diary |
 | **Notes** | Anything else a reader needs | Constraints, related items by ID, known traps. Not the conversation that produced the item |
 
