@@ -142,3 +142,112 @@ test('work close refuses while a branch commit has no Dispatch or Agent-Role tra
   assert.equal(close.exit, 0, JSON.stringify(close.result));
   assert.deepEqual(checkCommits(readCommits(c.root, base, 'HEAD'), 'pr').findings, []);
 });
+
+/**
+ * Claim W-9 as the executor, then commit one file with the extra commit arguments given.
+ * @param {ReturnType<typeof setup>} c @param {string} name @param {...string} args
+ */
+async function claimAndCommit(c, name, ...args) {
+  assert.equal(
+    (await c.hitld(['work', 'claim', 'W-9', '--dispatch', DISPATCH], { env: EXECUTOR })).exit,
+    0,
+  );
+  writeFileSync(join(c.root, `${name}.txt`), `${name}\n`);
+  git(c.root, 'add', `${name}.txt`);
+  git(c.root, 'commit', '-q', '--no-verify', '-m', `Change ${name}`, ...args);
+}
+
+test('the refusal names a sign-off as the other way a commit passes (HITLD-1001)', async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one');
+  const refused = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.notEqual(refused.exit, 0);
+  assert.match(JSON.stringify(refused.result), /Signed-off-by matching its author/);
+});
+
+test('a close under another role is not refused over an untrailered commit (HITLD-1001)', async () => {
+  for (const role of ['orchestrator', 'chief-of-staff']) {
+    const c = setup();
+    await claimAndCommit(c, 'one');
+    const close = await c.hitld(['work', 'close', 'W-9'], { env: { HITLD_ROLE: role } });
+    assert.equal(close.exit, 0, `${role}: ${JSON.stringify(close.result)}`);
+  }
+});
+
+test("a person's signed-off commit on the branch passes the executor's close (HITLD-1001)", async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one', '--signoff');
+  const close = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+});
+
+test("main merged into the branch passes: the merge commit is exempt and main's commits are not the branch's (HITLD-1001)", async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one', '--trailer', `Dispatch: ${DISPATCH}`);
+  git(c.root, 'checkout', '-q', 'main');
+  writeFileSync(join(c.root, 'main.txt'), 'on main\n');
+  git(c.root, 'add', 'main.txt');
+  git(c.root, 'commit', '-q', '--no-verify', '-m', 'An untrailered commit on main');
+  git(c.root, 'checkout', '-q', 'hitld/W-9-change');
+  git(c.root, 'merge', '-q', '--no-ff', '--no-edit', 'main');
+  assert.equal(git(c.root, 'rev-list', '--count', '--merges', 'main..HEAD'), '1');
+  const close = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+});
+
+test('with no main ref there is nothing to read the branch against: the close passes, silently (HITLD-1001)', async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one');
+  git(c.root, 'branch', '-q', '-m', 'main', 'trunk');
+  const close = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+  assert.equal(/** @type {any} */ (close.result).trailers_unchecked, undefined);
+});
+
+test('only a remote ref named exactly <remote>/main counts as main, not one like x/main (HITLD-1001)', async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one');
+  // A remote-tracking ref under another branch's path: with no main of its own, the close has
+  // nothing to read the branch against, and a ref that only ends in /main must not stand in for it.
+  git(c.root, 'remote', 'add', 'origin', c.root);
+  git(c.root, 'update-ref', 'refs/remotes/origin/x/main', 'HEAD~1');
+  git(c.root, 'branch', '-q', '-m', 'main', 'trunk');
+  const close = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+});
+
+test("a shallow clone whose fork point is not fetched: main's commits are not refused, and the output says the trailers were not checked (HITLD-1001)", async () => {
+  const c = setup();
+  await claimAndCommit(c, 'one', '--trailer', `Dispatch: ${DISPATCH}`);
+  // main moves on by more than the clone's depth, so neither history reaches the fork point.
+  git(c.root, 'checkout', '-q', 'main');
+  for (const n of [1, 2, 3, 4]) {
+    writeFileSync(join(c.root, `main-${n}.txt`), `${n}\n`);
+    git(c.root, 'add', `main-${n}.txt`);
+    git(c.root, 'commit', '-q', '--no-verify', '-m', `Main ${n}`);
+  }
+  git(c.root, 'checkout', '-q', 'hitld/W-9-change');
+  const shallow = join(c.base, 'shallow');
+  git(
+    c.base,
+    'clone',
+    '-q',
+    '--depth',
+    '3',
+    '--no-single-branch',
+    '--branch',
+    'hitld/W-9-change',
+    `file://${c.root}`,
+    shallow,
+  );
+  assert.equal(git(shallow, 'rev-parse', '--is-shallow-repository'), 'true');
+  git(shallow, 'config', 'user.name', 'Fixture');
+  git(shallow, 'config', 'user.email', 'fixture@example.invalid');
+  assert.equal(git(shallow, 'merge-base', 'HEAD', 'origin/main'), '');
+  const close = await c.hitld(['work', 'close', 'W-9'], { cwd: shallow, env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+  assert.match(
+    String(/** @type {any} */ (close.result).trailers_unchecked),
+    /not checked for the Dispatch and Agent-Role trailers/,
+  );
+});

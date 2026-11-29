@@ -337,29 +337,40 @@ export function claimItem(
 
 /**
  * Refuse an executor's close while a commit of its branch would fail the dco check in pull-request
- * mode: an agent commit with no `Dispatch:` or `Agent-Role:` trailer (HITLD-1001). The branch's
- * commits are those on no main-branch ref, local or remote-tracking; with no such ref there is
- * nothing to read them against, and nothing is refused. The executor finds it here, before its
- * report, rather than the merge queue after the push.
+ * mode: an agent commit with no `Dispatch:` or `Agent-Role:` trailer, and no `Signed-off-by` from
+ * its author either (HITLD-1001). The branch's commits are those on no main-branch ref: the local
+ * one or a remote's, matched by exact name. With no such ref there is nothing to read them against,
+ * and nothing is refused. When no main ref shares a commit with HEAD (a shallow clone whose fork
+ * point is not fetched), the walk would list main's own commits, so nothing is refused and the
+ * returned reason says the trailers were not checked. The executor finds an untrailered commit
+ * here, before its report, rather than the merge queue after the push.
  * @param {string} root @param {Layout} layout @param {string} id
+ * @returns {string | null} why the trailers were not checked, or null when they were (or there is
+ *   no main ref)
  */
 function refuseUntrailered(root, layout, id) {
   const main = layout.mainBranch;
-  const refs = git(root, [
-    'for-each-ref',
-    '--format=%(refname)',
+  const remotes = git(root, ['remote']).split('\n').filter(Boolean);
+  const wanted = new Set([
     `refs/heads/${main}`,
-    `refs/remotes/*/${main}`,
-  ])
+    ...remotes.map((r) => `refs/remotes/${r}/${main}`),
+  ]);
+  const refs = git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'])
     .split('\n')
-    .filter(Boolean);
-  if (!refs.length) return;
+    .filter((r) => wanted.has(r));
+  if (!refs.length) return null;
+  const forked = refs.some(
+    (r) => git(root, ['merge-base', 'HEAD', r], { allowFail: true }).trim() !== '',
+  );
+  if (!forked) {
+    return `the branch's commits were not checked for the Dispatch and Agent-Role trailers: no commit of HEAD is on ${refs.join(' or ')} here (a shallow clone?), so where the branch starts is not known`;
+  }
   const { findings } = checkCommits(readBranchCommits(root, 'HEAD', refs), 'pr');
-  if (!findings.length) return;
+  if (!findings.length) return null;
   throw new CodedError(
     'not-permitted',
     [
-      `${id} is not closed: ${findings.length} commit(s) on this branch carry no Dispatch or Agent-Role trailer, and the dco check refuses the pull request:`,
+      `${id} is not closed: the dco check refuses the pull request over ${findings.length} commit(s) on this branch. An agent's commit passes with a Dispatch or Agent-Role trailer and a person's with a Signed-off-by matching its author; these have neither:`,
       ...findings.map((f) => `  ${f.sha.slice(0, 12)} ${f.subject}`),
       'Every commit an executor makes carries the Work-Item, Dispatch and Agent-Role trailers. Before the branch is pushed, add them to those commits and close again; a commit already pushed cannot be fixed by a later commit, so report that under questions.',
     ].join('\n'),
@@ -372,7 +383,8 @@ function refuseUntrailered(root, layout, id) {
  * @param {{ commit?: boolean, report?: string, env?: NodeJS.ProcessEnv }} [options] report: the
  *   executor's report in the fixed shape, written into the closing commit's message body; env:
  *   where HITLD_ROLE is read for the Agent-Role trailer (default process.env)
- * @returns {{ commit: string | null, branch: string | null, path: string, version: string }}
+ *   trailers_unchecked: why an executor's branch commits were not checked for the dco trailers
+ * @returns {{ commit: string | null, branch: string | null, path: string, version: string, trailers_unchecked?: string }}
  */
 export function closeItem(root, layout, id, { commit = true, report, env = process.env } = {}) {
   const entry = findEntry(root, layout, id);
@@ -398,7 +410,8 @@ export function closeItem(root, layout, id, { commit = true, report, env = proce
       `close ${id} in the branch that does the work, not on ${layout.mainBranch}`,
     );
   }
-  if (commit && !solo && env.HITLD_ROLE === 'executor') refuseUntrailered(root, layout, id);
+  const unchecked =
+    commit && !solo && env.HITLD_ROLE === 'executor' ? refuseUntrailered(root, layout, id) : null;
   // Only the state line changes; the other keys stay where the file has them (HITLD-261).
   const stored = applyPatch(entry.data, { state: 'done' }, layout);
   const version = writeKeys(root, layout, entry.path, stored, ['state']);
@@ -412,7 +425,13 @@ export function closeItem(root, layout, id, { commit = true, report, env = proce
         body: told ? `${told}\n\n${trailers(id, claimant, env)}` : trailers(id, claimant, env),
       })
     : null;
-  return { commit: sha, branch: here, path: entry.path, version };
+  return {
+    commit: sha,
+    branch: here,
+    path: entry.path,
+    version,
+    ...(unchecked ? { trailers_unchecked: unchecked } : {}),
+  };
 }
 
 /**
