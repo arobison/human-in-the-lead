@@ -10,10 +10,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ownerStamps } from '../lib/digest/parts.mjs';
-import { delegationRefusal, NEVER_DELEGATED } from '../lib/merge/delegation.mjs';
+import { delegationLapsed, delegationRefusal, NEVER_DELEGATED } from '../lib/merge/delegation.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import { approvalSummary } from '../lib/merge/owner.mjs';
-import { PULL_STATE_KEY, pullTrustEvents, readPullState } from '../lib/merge/pull-request.mjs';
+import {
+  approvePulls,
+  PULL_STATE_KEY,
+  pullTrustEvents,
+  readPullState,
+} from '../lib/merge/pull-request.mjs';
 
 const POLICY = {
   rights: {
@@ -26,7 +31,12 @@ const POLICY = {
   merge: {
     pull_request: {
       delegated_approvals: [
-        { decision: 'HITLD-855', areas: ['src', 'tracker'], until: '2026-12-31' },
+        {
+          decision: 'HITLD-855',
+          areas: ['src', 'tracker'],
+          subareas: ['src', 'work/items'],
+          until: '2026-12-31',
+        },
       ],
     },
   },
@@ -70,6 +80,7 @@ test('no delegation covers guard, policy, rights, skill or design-rule files, wh
           {
             decision: 'HITLD-855',
             areas: ['src', 'skills', 'tracker', 'unassigned'],
+            subareas: ['**'],
             until: '2026-12-31',
           },
         ],
@@ -158,7 +169,12 @@ test('no delegation covers what decides whether the checks pass, or the installe
     merge: {
       pull_request: {
         delegated_approvals: [
-          { decision: 'HITLD-855', areas: ['src', 'tracker', 'all'], until: '2026-12-31' },
+          {
+            decision: 'HITLD-855',
+            areas: ['src', 'tracker', 'all'],
+            subareas: ['**'],
+            until: '2026-12-31',
+          },
         ],
       },
     },
@@ -212,6 +228,141 @@ test('no delegation covers what decides whether the checks pass, or the installe
   ]) {
     assert.equal(refusal({ policy: everywhere, changed: ['src/calc.js', f] }), null, f);
   }
+});
+
+test('a delegated approval clears only files under the subareas its entry names (HITLD-1143)', () => {
+  // A wide area: everything is in it, so only the subareas bound the delegation.
+  /** @param {string[] | undefined} subareas */
+  const policyWith = (subareas) => ({
+    rights: { areas: [{ name: 'all', paths: ['**'] }] },
+    merge: {
+      public_globs: [],
+      pull_request: {
+        delegated_approvals: [
+          {
+            decision: 'HITLD-855',
+            areas: ['all'],
+            ...(subareas ? { subareas } : {}),
+            until: '2026-12-31',
+          },
+        ],
+      },
+    },
+  });
+  const named = policyWith([
+    'core/lib/report',
+    'evals/**',
+    'work/items/*.md',
+    '**/core/lib/kb/**',
+    '**/core/lib/digest',
+  ]);
+  /** @param {string[]} changed @param {Record<string, any>} [policy] */
+  const files = (changed, policy = named) => refusal({ policy, changed })?.files ?? null;
+  // Under a folder, a glob or a glob that takes in the built plugin's copy: cleared.
+  assert.equal(
+    files([
+      'core/lib/report/summary.mjs',
+      'core/lib/report/deep/x.mjs',
+      'evals/README.md',
+      'work/items/W-1.md',
+      'core/lib/kb/index.mjs',
+      'plugins/human-in-the-lead/core/lib/kb/index.mjs',
+      'core/lib/digest/parts.mjs',
+      'plugins/human-in-the-lead/core/lib/digest/parts.mjs',
+    ]),
+    null,
+  );
+  // A new file in a core folder the entry does not name is refused, with no list to update.
+  assert.deepEqual(files(['core/lib/report/a.mjs', 'core/lib/brand-new/tool.mjs']), [
+    'core/lib/brand-new/tool.mjs',
+  ]);
+  assert.deepEqual(files(['core/new-script.mjs']), ['core/new-script.mjs']);
+  const r = refusal({ policy: named, changed: ['core/new-script.mjs'] });
+  assert.equal(r?.code, 'waits-for-owner');
+  assert.match(r?.message ?? '', /under none of HITLD-855's subareas/);
+  // A folder named as written covers itself, not a sibling that shares its prefix, and not the
+  // plugin's copy unless a glob takes it in.
+  assert.deepEqual(files(['core/lib/reporter.mjs']), ['core/lib/reporter.mjs']);
+  assert.deepEqual(files(['plugins/human-in-the-lead/core/lib/report/a.mjs']), [
+    'plugins/human-in-the-lead/core/lib/report/a.mjs',
+  ]);
+  // A rename counts under both names (git diff --no-renames lists the old and the new path): a
+  // file moved into a subarea from outside it is refused for its old name.
+  assert.deepEqual(files(['core/lib/other/a.mjs', 'core/lib/report/a.mjs']), [
+    'core/lib/other/a.mjs',
+  ]);
+  // The eval scenarios and .gitattributes only under a subarea that names them: evals/** and **
+  // leave them out.
+  assert.deepEqual(files(['evals/scenarios/s1.json', 'evals/README.md']), [
+    'evals/scenarios/s1.json',
+  ]);
+  const everything = policyWith(['**']);
+  assert.deepEqual(files(['src/a.js', '.gitattributes', 'evals/scenarios/s1.json'], everything), [
+    '.gitattributes',
+    'evals/scenarios/s1.json',
+  ]);
+  assert.equal(
+    files(
+      ['.gitattributes', 'evals/scenarios/s1.json'],
+      policyWith(['.gitattributes', 'evals/scenarios']),
+    ),
+    null,
+  );
+  // The never-delegated list wins over any subarea.
+  assert.deepEqual(files(['core/lib/guard/classification.mjs'], policyWith(['core/lib/guard'])), [
+    'core/lib/guard/classification.mjs',
+  ]);
+  // An entry that names no subareas (one written before HITLD-1143) clears no file.
+  const none = refusal({ policy: policyWith(undefined), changed: ['src/a.js'] });
+  assert.equal(none?.code, 'waits-for-owner');
+  assert.deepEqual(none?.files, ['src/a.js']);
+  assert.match(none?.message ?? '', /names no subareas, so it clears no file/);
+  // Narrowed past a file after the approval, the queue finds it lapsed when it would merge.
+  const at = new Date('2026-12-01T12:00:00Z');
+  assert.equal(delegationLapsed(named, 'HITLD-855', ['core/lib/report/a.mjs'], at), null);
+  const narrowed = policyWith(['evals/**']);
+  assert.deepEqual(delegationLapsed(narrowed, 'HITLD-855', ['core/lib/report/a.mjs'], at)?.files, [
+    'core/lib/report/a.mjs',
+  ]);
+});
+
+test('a delegated approval reads the owner sign-off from the state it changes, not an earlier read', () => {
+  const delegated = {
+    approved_by: 'chief-of-staff',
+    delegated_by: 'HITLD-855',
+    reviewed_by: 'r-1',
+    review_verdict: 'approve',
+  };
+  /** @param {string | null} recorded */
+  const state = (recorded) => ({
+    presented: {
+      at: '2026-12-01T00:00:00Z',
+      branches: [{ item: 'W-1', branch: 'b/W-1', number: 1, url: '', head: 'h1', changed: [] }],
+    },
+    branches: { 'b/W-1': { item: 'W-1' } },
+    owner_signoff: recorded,
+  });
+  /** @param {any} st @param {string} signedOffBy */
+  const approve = (st, signedOffBy) =>
+    approvePulls({
+      state: st,
+      all: true,
+      signedOffBy,
+      by: 'cos',
+      at: '2026-12-01T00:01:00Z',
+      heads: () => 'h1',
+      delegated,
+    });
+  const OWNER = 'Owner <owner@example.com>';
+  const same = state(OWNER);
+  assert.equal(approve(same, OWNER).refused, null);
+  assert.equal(/** @type {any} */ (same.branches['b/W-1']).approval.signed_off_by, OWNER);
+  // The owner approved with another sign-off between the earlier read and this one.
+  const changed = state('Owner <new@example.com>');
+  const r = approve(changed, OWNER);
+  assert.equal(r.refused?.delegation?.[0].refusal.code, 'signoff-mismatch');
+  assert.equal(/** @type {any} */ (changed.branches['b/W-1']).approval, undefined);
+  assert.equal(approve(state(null), OWNER).refused?.delegation?.[0].refusal.code, 'no-signoff');
 });
 
 test("the owner's approval figures count only the owner's own approvals (HITLD-1096)", () => {
@@ -309,7 +460,12 @@ test('the chief of staff approves a presented pull request under the delegation;
         pull_request: {
           checks: ['test'],
           delegated_approvals: [
-            { decision: 'HITLD-855', areas: ['src', 'tracker'], until: '2999-12-31' },
+            {
+              decision: 'HITLD-855',
+              areas: ['src', 'tracker'],
+              subareas: ['src', 'work'],
+              until: '2999-12-31',
+            },
           ],
         },
         full_suite: ['node --test "test/*.test.js"'],

@@ -3802,7 +3802,7 @@ const table = [
         name: 'delegated-by',
         type: 'string',
         description:
-          "The chief of staff's, with merge.via pull-request: approve presented pull requests under this owner's decision instead of the owner's own yes (HITLD-872), within the scope merge.pull_request.delegated_approvals gives it (its areas, until its end date, never a guard, policy, rights, skill or design-rule file), with an independent reviewer's verdict. The squash keeps --signoff as the owner's standing certification of origin and adds Approved-by, Delegated-by and Reviewed-by; the approval counts in none of the owner's approval figures",
+          "The chief of staff's, with merge.via pull-request: approve presented pull requests under this owner's decision instead of the owner's own yes (HITLD-872), within the scope merge.pull_request.delegated_approvals gives it (its areas and the subareas it names, until its end date, never a guard, policy, rights, skill or design-rule file), with an independent reviewer's verdict. The squash keeps --signoff as the owner's standing certification of origin and adds Approved-by, Delegated-by and Reviewed-by; the approval counts in none of the owner's approval figures",
       },
       {
         name: 'reviewed-by',

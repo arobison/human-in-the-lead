@@ -1238,6 +1238,26 @@ export function approvePulls(o) {
       })
     : [];
   if (outside.length) return { approved: [], refused: { unknown, moved, delegation: outside } };
+  // A delegated approval carries the sign-off the owner's own latest approval recorded, read from
+  // the state as it is here (under the short lock, HITLD-1077), not from a read made before it: an
+  // owner's approval since then may have recorded another (HITLD-1143 follow-up).
+  const recorded = o.state.owner_signoff ?? null;
+  if (o.delegated && recorded !== o.signedOffBy) {
+    const refusal = recorded
+      ? {
+          code: 'signoff-mismatch',
+          message: `the owner's recorded sign-off is now ${recorded}, not ${o.signedOffBy}: a delegated approval carries only the one their latest approval recorded; run it again. Nothing was approved`,
+        }
+      : {
+          code: 'no-signoff',
+          message:
+            "no sign-off of the owner's is recorded: a delegated approval carries only the one the owner's own latest approval recorded; put the pull request to the owner. Nothing was approved",
+        };
+    return {
+      approved: [],
+      refused: { unknown, moved, delegation: chosen.map((b) => ({ branch: b.branch, refusal })) },
+    };
+  }
   const asPresented = chosen.length === shown.length;
   for (const b of chosen) {
     const ps = o.state.branches[b.branch];

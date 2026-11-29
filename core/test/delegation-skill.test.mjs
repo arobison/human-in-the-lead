@@ -15,6 +15,7 @@ test('the chief-of-staff skill states the scoped delegation of code approvals', 
   for (const said of [
     '`Delegated-by: HITLD-159` trailer',
     'merge.pull_request.delegated_approvals',
+    'A changed file under none of its subareas waits for the owner',
     `Never ${NEVER_DELEGATED_TEXT}, whatever the areas say`,
     '--delegated-by HITLD-855 --reviewed-by',
     'neither the executor that built the branch nor you',

@@ -2274,7 +2274,12 @@ test('a delegated approval is dropped when its delegation ends or is removed bef
   const t = setup();
   try {
     const a = t.branch('W-1', { 'a.txt': 'a\n' });
-    const entry = { decision: 'HITLD-855', areas: ['unassigned'], until: '2026-12-31' };
+    const entry = {
+      decision: 'HITLD-855',
+      areas: ['unassigned'],
+      subareas: ['a.txt', 'work/items'],
+      until: '2026-12-31',
+    };
     const merge = { pull_request: { delegated_approvals: [entry] } };
     const delegated = {
       approved_by: 'chief-of-staff',
@@ -2282,10 +2287,11 @@ test('a delegated approval is dropped when its delegation ends or is removed bef
       reviewed_by: 'r-1',
       review_verdict: 'approve',
     };
+    // The owner's own earlier approval recorded their sign-off, the one a delegated approval carries.
     /** @param {any} state */
     const approve = (state) =>
       approvePulls({
-        state,
+        state: Object.assign(state, { owner_signoff: OWNER }),
         all: true,
         signedOffBy: OWNER,
         by: 'cos',
