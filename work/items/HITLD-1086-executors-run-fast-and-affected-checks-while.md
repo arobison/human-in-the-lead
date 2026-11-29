@@ -2,7 +2,7 @@
 id: HITLD-1086
 title: "Executors run fast and affected checks while working and the full suite at most once per round: the brief, the execute skill, the contract and Done-when wording say so"
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-189 c?]
