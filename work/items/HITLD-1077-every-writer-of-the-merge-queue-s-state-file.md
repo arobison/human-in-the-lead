@@ -7,6 +7,7 @@ created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M8JW71G3J9X6YE
+release_note: "With `merge.via` pull-request, an approval recorded while a queue pass runs (`hitld merge approve`, or one ahead with `--only --head`) is no longer lost when the pass finishes: every write of the queue's state takes a short lock, reads the state again and applies only its own change, and that lock is never the long-held `merge-queue` one."
 ---
 
 ## Done when
