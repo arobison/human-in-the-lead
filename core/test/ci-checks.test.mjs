@@ -225,8 +225,11 @@ test('check:fast --list prints all, and its last line says what the selection as
   );
   const narrow = summaryLine(true, 'c'.repeat(40), false);
   assert.match(narrow, /CI runs the full `npm run check` on the pull request/);
-  assert.match(narrow, /only when the selection is unknown or a Done-when line names it\n$/);
-  assert.doesNotMatch(narrow, /before you report/);
+  assert.match(
+    narrow,
+    /run it yourself only when a Done-when line names it, once, after your last code change\n$/,
+  );
+  assert.doesNotMatch(narrow, /before you report|unknown/, 'a run that got here has a selection');
   assert.equal(
     summaryLine(false, 'c'.repeat(40), true),
     `\ncheck:fast failed (base ${'c'.repeat(12)})\n`,

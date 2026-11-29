@@ -146,7 +146,7 @@ export const summaryLine = (ok, base, all) =>
       ? ''
       : all
         ? '; the selection is all, so this was your one full test run: run `npm run format:check` too, not `npm run check` on top'
-        : '; CI runs the full `npm run check` on the pull request: run it once, after your last code change, only when the selection is unknown or a Done-when line names it'
+        : '; CI runs the full `npm run check` on the pull request: run it yourself only when a Done-when line names it, once, after your last code change'
   }\n`;
 
 /** @param {string[]} args @returns {{ status: number | null, stdout: string }} */

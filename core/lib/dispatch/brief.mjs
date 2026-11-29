@@ -59,17 +59,18 @@ export const hasReportBlock = (brief, session) =>
  * The test cadence (HITLD-1086): what an executor runs while it works and how often it runs the
  * full check. The executor contract (rule 8), the execute skill and CONTRIBUTING.md carry these
  * words exactly: CI and the merge run the full check again, so an executor that runs it after
- * each change pays for it several times. A Done-when that names the full check is met by the one
- * run at the end (the owner's decision in the HITLD-1086 review).
+ * each change pays for it several times. Item writers never name the full check in a Done when;
+ * one that does is met by the one run at the end (the owner's decisions in the HITLD-1086 review).
  */
 export const TEST_CADENCE =
   'While you work, run the fast checks and the tests your diff touches. Run the full check at ' +
   "most once per dispatch round, after your last code change, and only when the fast check's " +
   'selection says all or unknown or a Done-when line names the full check; CI and the merge ' +
   'run it again. A passing fast check whose selection is all already ran every test: with the ' +
-  'whole format check, it is that one full run, and you do not run the full check on top. A ' +
-  'Done-when line that names the full check is met by your one full run at the end; it is not ' +
-  'a reason to run it more often. Under evidence, give each check you ran and its wall clock.';
+  'whole format check, it is that one full run, and you do not run the full check on top. ' +
+  'Item writers never name the full check in a Done when; a Done-when line that names it is ' +
+  'met by your one full run at the end, and it is not a reason to run it more often. Under ' +
+  'evidence, give each check you ran and its wall clock.';
 
 /** At most this many paths per line of the overlap lines; the rest are counted. */
 const PATHS_SHOWN = 6;

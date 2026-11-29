@@ -407,7 +407,7 @@ test('the brief, the contract and the execute skill give the test cadence', () =
   for (const words of [
     'at most once per dispatch round, after your last code change',
     'says all or unknown',
-    'A Done-when line that names the full check is met by your one full run at the end; it is not a reason to run it more often.',
+    'Item writers never name the full check in a Done when; a Done-when line that names it is met by your one full run at the end, and it is not a reason to run it more often.',
     'you do not run the full check on top',
     'wall clock',
   ]) {

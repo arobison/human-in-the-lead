@@ -7,7 +7,7 @@ created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-189 c?]
 claimed_by: D-01M8JVNDR7KP406X
-release_note: "The executor contract, the brief and the execute skill give a test cadence: the fast checks and the tests the diff touches while working, and the full suite at most once per dispatch round, only when the selection says all or unknown. `hitld work check` warns on an item created from 2026-11-30 whose Done when names `npm run check` (rule `full-check-done-when`)."
+release_note: "The executor contract, the brief, the execute skill and CONTRIBUTING give one test cadence: the fast checks and the tests the diff touches while working, and the full check at most once per dispatch round, after the last code change, only when the fast check's selection says all or unknown or a Done-when line names it. A passing `npm run check:fast` whose selection is all counts as that one full run, with `npm run format:check`; a Done-when line that names the full check is met by that one run. `check:fast --list` prints `all`. `hitld work check` warns on an item created from 2026-11-30 whose Done when names `npm run check` (rule `full-check-done-when`)."
 ---
 
 ## Done when
