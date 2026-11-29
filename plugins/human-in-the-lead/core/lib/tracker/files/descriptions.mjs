@@ -23,6 +23,8 @@ export const RULES = Object.freeze({
   'missing-done-when': 'a work item with no Done when, or an empty one',
   'unobservable-done-when':
     'a Done-when line, or a milestone clause, with nothing a reader could run, see or count',
+  'full-check-done-when':
+    'a Done-when line, in an item created from 2026-11-30, that names `npm run check`; name the merge checks',
   'missing-summary': 'a project with no Summary, or an empty one',
   'missing-outcome': 'a milestone with no outcome',
   'missing-clauses': 'a milestone with no done-when clauses',
@@ -34,6 +36,17 @@ export const RULES = Object.freeze({
 });
 
 const OPEN = new Set(['proposed', 'planned', 'in-progress']);
+
+/**
+ * The first `created` date the `full-check-done-when` rule reads (HITLD-1086). The full check is
+ * the gate before a merge, which CI and the merge queue run; a Done-when that names it sends the
+ * executor to run it too, often more than once. Items created before this date are history and
+ * keep their wording.
+ */
+export const FULL_CHECK_SINCE = '2026-11-30';
+
+/** The full check by name, not `check:fast` or another `check:` script. */
+const FULL_CHECK = /\bnpm run check(?![\w:-])/;
 
 /**
  * The body's `## ` sections, by lowercased heading, each with its text and the line its text
@@ -197,6 +210,13 @@ export function lintEntity({ data, body }, o = {}) {
           say(
             'unobservable-done-when',
             'a Done-when line with nothing to run, see or count: name the command, file, state or number that shows it',
+            dw.line + i,
+          );
+        }
+        if (String(data.created ?? '') >= FULL_CHECK_SINCE && FULL_CHECK.test(l)) {
+          say(
+            'full-check-done-when',
+            'a Done-when line names `npm run check`, which CI and the merge run: name the merge checks, and the tests or checks this change adds',
             dw.line + i,
           );
         }

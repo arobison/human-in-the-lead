@@ -55,6 +55,23 @@ export const reportBlock = (session) =>
 export const hasReportBlock = (brief, session) =>
   brief.split('\n').some((l) => l.startsWith(`${REPORT_TO}${session}. `));
 
+/**
+ * The test cadence (HITLD-1086): what an executor runs while it works and how often it runs the
+ * full check. The executor contract (rule 8), the execute skill and CONTRIBUTING.md carry these
+ * words exactly: CI and the merge run the full check again, so an executor that runs it after
+ * each change pays for it several times. Item writers never name the full check in a Done when;
+ * one that does is met by the one run at the end (the owner's decisions in the HITLD-1086 review).
+ */
+export const TEST_CADENCE =
+  'While you work, run the fast checks and the tests your diff touches. Run the full check at ' +
+  "most once per dispatch round, after your last code change, and only when the fast check's " +
+  'selection says all or unknown or a Done-when line names the full check; CI and the merge ' +
+  'run it again. A passing fast check whose selection is all already ran every test: with the ' +
+  'whole format check, it is that one full run, and you do not run the full check on top. ' +
+  'Item writers never name the full check in a Done when; a Done-when line that names it is ' +
+  'met by your one full run at the end, and it is not a reason to run it more often. Under ' +
+  'evidence, give each check you ran and its wall clock.';
+
 /** At most this many paths per line of the overlap lines; the rest are counted. */
 const PATHS_SHOWN = 6;
 
@@ -139,6 +156,7 @@ export function renderBrief({
     '',
     'Follow the executor contract in AGENTS.md and the execute skill: claim first, close in the same',
     'change, measure through the benchmark tool, report in the fixed shape.',
+    `Test cadence. ${TEST_CADENCE}`,
     // The cap rides in the claim commit, so the budget hook enforces it with no store (HITLD-841).
     // An item with no estimate has no cap: the claim refuses a cap of 0.
     `Claim with ${prefix} hitld work claim ${id} --dispatch ${dispatch} --branch ${branch}${reportAt > 0 ? ` --budget-tokens ${reportAt}` : ''}.`,
