@@ -554,8 +554,12 @@ test('a correction takes the parts and computes the total, and refuses a total t
   ];
 
   // A total beside its parts that disagrees with them is refused, with the sum; nothing recorded.
+  const before = ledger().length;
   const disagree = await correct([...parts, '--tokens', '150000']);
+  assert.notEqual(disagree.exit, 0, 'a refusal exits nonzero');
+  assert.equal(disagree.result.ok, false);
   assert.equal(disagree.result.error, 'tokens-disagree', JSON.stringify(disagree.result));
+  assert.equal(ledger().length, before, 'nothing was appended to the ledger');
   assert.equal(disagree.result.sum, 120_030);
   assert.match(
     disagree.result.message,
