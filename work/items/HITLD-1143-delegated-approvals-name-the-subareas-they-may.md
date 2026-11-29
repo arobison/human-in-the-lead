@@ -27,3 +27,22 @@ Owner-held: merge path and policy. Decision HITLD-1145 (the owner's own call, ag
 From the fourth independent read of PR 719 (non-blocking there, in scope here): `signoffFor` reads `owner_signoff` before the lock, so a delegated approval can carry a previous sign-off or wrongly refuse a new one as `signoff-mismatch`; re-check it inside the `updatePullState` callback. Also `.gitattributes` and `evals/scenarios/**` can change gate results; the allowlist leaves both out of any delegable subarea unless the entry names them.
 
 Checked: searched work/items for allowlist and delegat; HITLD-871 allowlists tracker paths for its own merges, HITLD-872 builds the denylist, none bounds delegation by named subareas.
+
+## Built under HITLD-872 (2026-11-29, decision HITLD-1145)
+
+A policy entry names its subareas next to its areas. Each is a folder, a file or a glob and covers what it matches and everything under it. A built plugin's copy counts only when a glob takes it in. For example:
+
+```json
+{
+  "decision": "HITLD-1140",
+  "areas": ["core", "evals", "tracker"],
+  "subareas": ["**/core/lib/digest", "**/core/lib/report", "core/test/*.test.mjs", "evals/README.md", "work/items"],
+  "until": "2026-12-06"
+}
+```
+
+A changed file under none of the subareas is refused with the out-of-scope refusal (`waits-for-owner`). A rename counts under its old and its new name, because the queue lists changes with `git diff --no-renames`. `.gitattributes` and `evals/scenarios/**` are covered only by a subarea that names them, so `evals/**` or `**` leaves them out. The fixed never-delegated list still wins over any subarea. An entry written before this, with areas and no subareas, still loads but clears no file, and the refusal says the entry names no subareas.
+
+Migration for the first entry (HITLD-1141): the areas `core`, `evals` and the tracker stay as areas, and the entry adds subareas as narrow as the example: the core folders the owner chooses by name (each with `**/` so the plugin copy counts), ordinary test files, the evals README, and `work/items`. Everything else in those areas, including any new top-level folder or script, waits for the owner until they name it.
+
+The delegated approval now reads the owner's recorded sign-off from the queue state it changes, under the short lock, so an owner approval made after the first read cannot leave it carrying a stale sign-off (`signoff-mismatch`).

@@ -60,7 +60,7 @@
       "$ref": "common#/$defs/text"
     },
     "role": {
-      "description": "executor, acceptance, adversary, reviewer, triager, and so on.",
+      "description": "executor, acceptance, adversary, reviewer, triager, and so on. On merge-approved: the acting role of an approval given under the owner's delegation (chief-of-staff, HITLD-872); absent on the owner's own approval.",
       "$ref": "common#/$defs/name"
     },
     "worktree": {
@@ -212,7 +212,7 @@
       "enum": ["item", "derived"]
     },
     "decision": {
-      "description": "The decision item a question, its showing or its answer is about. On dispatched: the owner's run-scope decision the chief of staff started it under (HITLD-877).",
+      "description": "The decision item a question, its showing or its answer is about. On dispatched: the owner's run-scope decision the chief of staff started it under (HITLD-877). On merge-approved: the owner's decision a delegated approval was given under (HITLD-872), with role naming the acting role; absent on the owner's own approval.",
       "$ref": "common#/$defs/id"
     },
     "delivery": {
