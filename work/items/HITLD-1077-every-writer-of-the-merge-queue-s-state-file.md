@@ -2,7 +2,7 @@
 id: HITLD-1077
 title: Every writer of the merge queue's state file takes a short lock, re-reads, and applies only its own change
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
