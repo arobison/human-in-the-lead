@@ -7,7 +7,7 @@ created: 2026-11-25
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M8JSWKYE7FB0GD
-release_note: A `merge.owner_paths` entry that names a folder (`core/` or `core`) now holds everything under it, as `core/**` does, and `hitld check policy` warns about each entry that matches no file in the repository, with what to write instead.
+release_note: A `merge.owner_paths` entry that names a folder (`core/` or `core`) now holds everything under it, as `core/**` does, and `hitld check policy` warns about each entry that matches no file in the repository, with what to write instead. An existing take-back entry written as a folder name (`!docs` or `!docs/`), which used to release nothing, now releases everything under that folder, so a project with such an entry should check it.
 ---
 
 ## Done when

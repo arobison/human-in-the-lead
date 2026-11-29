@@ -61,6 +61,18 @@ test('a branch that changes only core/lib/x.mjs waits for the owner under each s
   assert.equal(waitsForOwner(['core/x.mjs'], back), true);
 });
 
+// The owner's ruling at review: a take-back entry written as a folder name means the whole
+// folder, as a positive one does. An existing "!docs" or "!docs/" used to release nothing.
+test('a take-back entry written as a folder name releases everything under it, and a file elsewhere still waits', () => {
+  for (const out of ['!docs', '!docs/']) {
+    const policy = { merge: { mode: 'owner', owner_paths: ['**', out] } };
+    assert.equal(waitsForOwner(['docs/a.md'], policy), false, out);
+    assert.equal(waitsForOwner(['docs/a/b.md'], policy), false, out);
+    assert.equal(waitsForOwner(['core/lib/x.mjs'], policy), true, out);
+    assert.equal(waitsForOwner(['docs/a.md', 'core/lib/x.mjs'], policy), true, out);
+  }
+});
+
 test('a queue proposal reads a folder entry as the glob it stands for', () => {
   const summary = {
     core: {
