@@ -2,11 +2,12 @@
 id: HITLD-1115
 title: The committed .claude/settings.json holds permission rules rendered from rights.preauthorized, covering the merge commands and store pull, push and status
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1114]
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M8M4JEHTYAMV5A
 ---
 
 ## Done when
