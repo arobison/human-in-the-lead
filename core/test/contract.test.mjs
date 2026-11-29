@@ -7,7 +7,7 @@ import { checkContract } from '../lib/contract/check.mjs';
 import { parseReport } from '../lib/contract/report.mjs';
 import { VERSION } from '../lib/version.mjs';
 import { main } from '../lib/cli/main.mjs';
-import { renderBrief } from '../lib/dispatch/brief.mjs';
+import { TEST_CADENCE, renderBrief } from '../lib/dispatch/brief.mjs';
 import { tempDir } from './helpers/tmp.mjs';
 
 const tmp = realpathSync(tempDir('hitld-contract-'));
@@ -378,4 +378,30 @@ test('the contract and the brief say each list line starts with "- ", and a repo
   assert.equal(bare.report, null);
   assert.ok(bare.errors.includes('unexpected line: <command>: <result>'), bare.errors.join('\n'));
   assert.ok(bare.errors.includes('unexpected line: <call> (reversible)'), bare.errors.join('\n'));
+});
+
+// HITLD-1086: no test cadence sent executors to the full suite after each change, and CI and the
+// merge then ran it again. The brief, the contract and the execute skill say the same cadence.
+test('the brief, the contract and the execute skill give the test cadence', () => {
+  const brief = renderBrief({
+    item: { id: 'W-1', title: 'x', path: 'work/items/W-1-x.md' },
+    sizing: /** @type {any} */ ({ areas: [], estimate_tokens: 100_000, owner_review: null }),
+    dispatch: 'D-1',
+    branch: 'feature/W-1-x',
+    policy: { project: { id: 'p' } },
+    isolation: 'none',
+  });
+  assert.ok(brief.includes(TEST_CADENCE.join('\n')), brief);
+  const skill = readFileSync(new URL('../../skills/execute/SKILL.md', import.meta.url), 'utf8');
+  for (const [name, text] of [
+    ['brief', brief],
+    ['contract', renderBlock()],
+    ['execute skill', skill],
+  ]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /run the fast checks and the tests your diff touches/, name);
+    assert.match(flat, /full suite at most once (?:this|per) dispatch round/, name);
+    assert.match(flat, /says all or unknown|says all \(/, name);
+    assert.match(flat, /wall clock/, name);
+  }
 });

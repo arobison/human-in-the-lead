@@ -12,12 +12,14 @@ npm test               # node:test, no test framework
 npm run typecheck      # tsc --noEmit over core/
 npm run format         # Prettier; npm run format:check to check only
 npm run spelling       # lists British spellings in tracked text files
-npm run check          # typecheck, format check and tests: the gate before a report
+npm run check          # typecheck, format check and tests: the gate before a merge, which CI runs
 npm run check:fast     # while you work: typecheck, format check of changed files, tests of touched areas
 node core/bin/hitld.mjs --help
 ```
 
-`npm test` gives each test file a fresh home and an isolated environment (`core/test/helpers/isolated-home.mjs`): a person file, a machine file, a git config or an `HITLD_*` variable on your machine cannot change a result, and a test that reaches your real home fails. It ends with the slowest test files. `npm run check:fast -- --list` prints which tests it would run and why.
+`npm test` gives each test file a fresh home and an isolated environment (`core/test/helpers/isolated-home.mjs`): a person file, a machine file, a git config or an `HITLD_*` variable on your machine cannot change a result, and a test that reaches your real home fails. It ends with the slowest test files. `npm run check:fast -- --list` prints which tests it would run and why, and `all` when it cannot narrow them.
+
+`npm run check` is the gate before a merge, not before every push or report: CI runs it on each pull request and the merge queue runs the merge checks again. While you work, run `npm run check:fast`. Run the full check at most once per round of work, after your last code change, and only when the selection is all or cannot be worked out. Report what you ran and its wall clock. An item's Done when names the merge checks (for example "the merge checks pass"), not `npm run check`; `hitld work check` warns on an item filed from 2026-11-30 whose Done when names it (rule `full-check-done-when`).
 
 ## CI
 

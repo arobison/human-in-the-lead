@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // `npm run check:fast` (HITLD-131): what an executor runs while it works. The full `npm run check`
-// stays the gate before a report, and CI runs that.
+// is the gate before a merge, and CI runs it on the pull request; an executor runs it at most once
+// per dispatch round, and only when the selection here is all (HITLD-1086).
 //
 //   1. the typecheck, whole (it takes about a second)
 //   2. the format check on the files the branch changes
@@ -184,7 +185,7 @@ function main(argv) {
   const format = changed.filter((p) => existsSync(join(ROOT, p)));
   if (argv.includes('--list')) {
     process.stdout.write(
-      `${JSON.stringify({ base, changed, format, tests: plan.tests, reasons: plan.reasons }, null, 2)}\n`,
+      `${JSON.stringify({ base, changed, format, all: plan.all, tests: plan.tests, reasons: plan.reasons }, null, 2)}\n`,
     );
     return 0;
   }
@@ -211,7 +212,7 @@ function main(argv) {
     ok = step('tracker check', process.execPath, ['core/bin/hitld.mjs', 'work', 'check']) && ok;
   }
   process.stdout.write(
-    `\ncheck:fast ${ok ? 'passed' : 'failed'} (base ${base.slice(0, 12)}); run the full \`npm run check\` before you report\n`,
+    `\ncheck:fast ${ok ? 'passed' : 'failed'} (base ${base.slice(0, 12)}); ${plan.all ? 'the selection is all: run the full `npm run check` once, after your last code change' : 'CI runs the full `npm run check` on the pull request'}\n`,
   );
   return ok ? 0 : 1;
 }

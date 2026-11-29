@@ -55,6 +55,18 @@ export const reportBlock = (session) =>
 export const hasReportBlock = (brief, session) =>
   brief.split('\n').some((l) => l.startsWith(`${REPORT_TO}${session}. `));
 
+/**
+ * The test cadence (HITLD-1086): what an executor runs while it works and how often it runs the
+ * full suite. It says the same as the execute skill and the contract: CI and the merge run the
+ * full suite again, so an executor that runs it after each change pays for it several times.
+ */
+export const TEST_CADENCE = [
+  'Test cadence: while you work, run the fast checks and the tests your diff touches (the',
+  "project's fast check selects them). Run the full suite at most once this dispatch round, and",
+  'only when that selection says all or unknown; CI and the merge run it again. Under evidence,',
+  'give each check you ran and its wall clock.',
+];
+
 /** At most this many paths per line of the overlap lines; the rest are counted. */
 const PATHS_SHOWN = 6;
 
@@ -139,6 +151,7 @@ export function renderBrief({
     '',
     'Follow the executor contract in AGENTS.md and the execute skill: claim first, close in the same',
     'change, measure through the benchmark tool, report in the fixed shape.',
+    ...TEST_CADENCE,
     // The cap rides in the claim commit, so the budget hook enforces it with no store (HITLD-841).
     // An item with no estimate has no cap: the claim refuses a cap of 0.
     `Claim with ${prefix} hitld work claim ${id} --dispatch ${dispatch} --branch ${branch}${reportAt > 0 ? ` --budget-tokens ${reportAt}` : ''}.`,
