@@ -28,7 +28,7 @@ questions: none | <what>
 
 The commit line is exactly `commit: <full sha> (branch <name>)`, with nothing after the closing bracket; a note about the branch goes under `deviations`. Each list item is its own line under its heading, indented two spaces and starting with "- ", as `  - <command>: <result>` above; a line without the dash is refused.
 
-Commit trailers: `Work-Item:`, `Dispatch:`, `Agent-Role:`, `Agent-Model:` (your model ID) and `Agent-Effort:`.
+Commit trailers: `Work-Item:`, `Dispatch:`, `Agent-Role:`, `Agent-Model:` (your model ID) and `Agent-Effort:`. Never add a `Signed-off-by`: you name yourself with `Agent-Role`, and the owner's sign-off on the squash is their certification of origin, not yours (decision HITLD-1095).
 
 Write American English in reports, commit messages, comments, docs and names: enroll, judgment, license, behavior, labeled.
 

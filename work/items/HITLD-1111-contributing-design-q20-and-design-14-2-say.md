@@ -2,10 +2,12 @@
 id: HITLD-1111
 title: CONTRIBUTING, design Q20 and design 14.2 say that the owner's sign-off on an agent squash is a standing certification of origin, not a review
 kind: work
-state: planned
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M8M4JNA5AJDQ2D
+release_note: "The executor contract says an agent never adds a `Signed-off-by` and names itself with `Agent-Role`. CONTRIBUTING and the design (9.6, Q20, 14.2) say the owner's `Signed-off-by` on an agent squash, and on any squash made by delegation, is their standing certification that the output of their sessions is submitted under the project license (decision HITLD-1095), not a review; approval is in separate trailers (`Approved-by`, `Delegated-by`, `Reviewed-by`), and outside contributors keep their own sign-offs. A history note under Q20 says what the line meant on chief-of-staff squashes from 2026-11-22 until HITLD-872 landed."
 ---
 
 ## Done when
