@@ -2,10 +2,11 @@
 id: HITLD-1114
 title: A cloud probe shows whether a committed .claude/settings.json is read in a session, and whether a hook can allow the store attach
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M8JW8CTB7G9AT7
 ---
 
 ## Done when
