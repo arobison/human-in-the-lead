@@ -66,10 +66,38 @@
       "type": "array",
       "items": { "$ref": "area" },
       "default": []
+    },
+    "preauthorized": {
+      "description": "Commands the harness runs without a prompt, by kind, each set backed by the owner decision that put it on the list (decisions HITLD-1102, 1104, 1105). `hitld rights settings` renders them into the committed .claude/settings.json permissions.allow, and only those whose decision is a recorded owner answer, not a default, not a precedent's and not reversed. Taking a command off is a change to this list and the rendered file together: a policy pull request.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/preauthorized" },
+      "default": []
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "preauthorized": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What the commands are for, such as merge or store-sync.",
+          "$ref": "common#/$defs/name"
+        },
+        "decision": {
+          "description": "The owner decision of this kind that authorizes the commands.",
+          "$ref": "common#/$defs/id"
+        },
+        "allow": {
+          "description": "The commands, each exactly as the harness matches it: a rule with no wildcard matches that command alone, with no arguments added and no environment assignment before it.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^hitld( [a-z][a-z-]*)+$" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": ["kind", "decision", "allow"],
+      "additionalProperties": false
+    },
     "rule": {
       "type": "object",
       "properties": {
