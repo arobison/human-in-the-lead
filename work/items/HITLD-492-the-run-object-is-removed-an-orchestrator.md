@@ -29,3 +29,5 @@ Needs HITLD-74 (unique-by-construction IDs and per-writer files) and HITLD-323 (
 ## Affected by a decision (reconciliation, HITLD-578)
 
 The audit of 2026-11-19 found that an open design touches this item (HITLD-492): part of the ledger design: removes the run object. The decisions since then are the ledger and no-run decisions (HITLD-484 to 490). The item stays `planned`; a builder reads those decisions first, and the item is reworded if they change what it builds.
+
+Hand-over friction in the 2026-11 run (all by hand today): lease lapse while idle, a hand-over text relayed through the chief of staff and a brief with a garbled reporting line (HITLD-1079), an accidental archive of the live orchestrator, and a new orchestrator that could not attach the store (HITLD-674).

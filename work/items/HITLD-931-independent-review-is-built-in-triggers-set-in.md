@@ -25,3 +25,5 @@ On 2026-11-22 independent model reviews (the Fable reviews) found a reproduced s
 ## Notes
 
 The rc.3 part of decision HITLD-929. Reviews do not replace forge enforcement or tests: a review finds a hole, only the forge or a test keeps it shut.
+
+Finding from HITLD-871 (2026-11-29): the first independent read of an owner-held merge-path or guard item should be an architecture and threat-model read before any line review (does it duplicate an existing path, what can the author reach, what are the load-bearing checks). Three line-review rounds missed what the architecture read found in minutes. See HITLD-1081.
