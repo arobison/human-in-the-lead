@@ -25,3 +25,7 @@ The owner is moving to a standing certification: their `Signed-off-by` on agent 
 Design item; owner-held (policy text and the merge path). The owner asked for it on 2026-11-29 ("i like the idea of a provenance scan, file a design item for us to think about that"). Raised by the HITLD-1075 design read. Not a legal opinion: the legal weight of the certification is untested. Related: HITLD-950 (signed commits), HITLD-22 (confidentiality pass), HITLD-982 and HITLD-138 (release provenance, a different meaning of the word). Target: after rc.2.
 
 Checked: searched work/items and docs/design for provenance, licence scan, copied code, SBOM and dependency licence; only the design promise in parts 06 and 09 and unrelated release-provenance items turned up. Milestone line is HITLD-64 c? because no milestone covers inbound licence checks; the curator may move it.
+
+## Links 2026-11-29
+
+The standing certification this scan backs up is decision HITLD-1095; the text change is HITLD-1111.

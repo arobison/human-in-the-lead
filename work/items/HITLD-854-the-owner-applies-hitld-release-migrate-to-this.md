@@ -16,6 +16,6 @@ The HITLD-759 build (pull request 527) leaves this repository unmigrated: until 
 
 ## Done when
 
-- `hitld release migrate --dry-run` is read by the owner, then applied through a pull request the chief of staff opens, which the owner approves.
+- The owner runs `npm run surface` and commits `release/surface.txt` first, then reads `hitld release migrate --surface release/surface.txt` (the dry run) and applies it with `--apply` from their own terminal in the primary checkout; the chief of staff opens the pull request for the owner's yes. Without `--surface` the package has no surface and propose and make fail (HITLD-901 row 10; HITLD-1118 would add a warning).
 - `hitld release propose` on main then reports this repository's main package with its tag template v{version} and no `no-packages` error; `v0.1.0-rc.1` still resolves.
 - A release change reaches main only with the owner's own yes. `npm run check`, the offline eval gate and `hitld work check` pass.

@@ -38,3 +38,7 @@ The owner chose standing allow rules plus a signed decision check. The build is 
 Moved from rc.2 to rc.3 by the owner's cut-line decision HITLD-972 (2026-11-23).
 
 Moved from rc.3 back into rc.2 at the owner's word (2026-11-25): the owner types an allow in the orchestrator's session for every merge pass (two per pull request: the pass that merges main in, then the pass after checks re-run), and asked why. HITLD-803 already settled the fix; this puts its three pieces (this item, HITLD-804, HITLD-805) in rc.2. Owner-held: a permission and guard surface.
+
+## Settled on 2026-11-29 (decisions HITLD-1102 to HITLD-1106)
+
+The design walk-through is done: committed settings rules, a store-attach hook only if a probe shows it works, the merge and store pull, push and status commands on the list, and recorded owner decisions as the check with signed answers as the hardening. This item closes when the HITLD-805 design PR merges.
