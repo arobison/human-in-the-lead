@@ -2,10 +2,11 @@
 id: HITLD-1073
 title: Show by test that an executor cannot merge, approve, enable auto-merge or write the ledger or a decision's answer through any tool other than the shell
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-28
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8M3KXFEX3PJA5
 ---
 
 ## Done when
