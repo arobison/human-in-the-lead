@@ -57,15 +57,19 @@ export const hasReportBlock = (brief, session) =>
 
 /**
  * The test cadence (HITLD-1086): what an executor runs while it works and how often it runs the
- * full suite. It says the same as the execute skill and the contract: CI and the merge run the
- * full suite again, so an executor that runs it after each change pays for it several times.
+ * full check. The executor contract (rule 8), the execute skill and CONTRIBUTING.md carry these
+ * words exactly: CI and the merge run the full check again, so an executor that runs it after
+ * each change pays for it several times. A Done-when that names the full check is met by the one
+ * run at the end (the owner's decision in the HITLD-1086 review).
  */
-export const TEST_CADENCE = [
-  'Test cadence: while you work, run the fast checks and the tests your diff touches (the',
-  "project's fast check selects them). Run the full suite at most once this dispatch round, and",
-  'only when that selection says all or unknown; CI and the merge run it again. Under evidence,',
-  'give each check you ran and its wall clock.',
-];
+export const TEST_CADENCE =
+  'While you work, run the fast checks and the tests your diff touches. Run the full check at ' +
+  "most once per dispatch round, after your last code change, and only when the fast check's " +
+  'selection says all or unknown or a Done-when line names the full check; CI and the merge ' +
+  'run it again. A passing fast check whose selection is all already ran every test: with the ' +
+  'whole format check, it is that one full run, and you do not run the full check on top. A ' +
+  'Done-when line that names the full check is met by your one full run at the end; it is not ' +
+  'a reason to run it more often. Under evidence, give each check you ran and its wall clock.';
 
 /** At most this many paths per line of the overlap lines; the rest are counted. */
 const PATHS_SHOWN = 6;
@@ -151,7 +155,7 @@ export function renderBrief({
     '',
     'Follow the executor contract in AGENTS.md and the execute skill: claim first, close in the same',
     'change, measure through the benchmark tool, report in the fixed shape.',
-    ...TEST_CADENCE,
+    `Test cadence. ${TEST_CADENCE}`,
     // The cap rides in the claim commit, so the budget hook enforces it with no store (HITLD-841).
     // An item with no estimate has no cap: the claim refuses a cap of 0.
     `Claim with ${prefix} hitld work claim ${id} --dispatch ${dispatch} --branch ${branch}${reportAt > 0 ? ` --budget-tokens ${reportAt}` : ''}.`,

@@ -9,7 +9,13 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classify } from '../../scripts/ci-changes.mjs';
-import { TEST_RUNNER, nearImports, selectTests } from '../../scripts/check-fast.mjs';
+import {
+  TEST_RUNNER,
+  listOutput,
+  nearImports,
+  selectTests,
+  summaryLine,
+} from '../../scripts/check-fast.mjs';
 import { isolatedEnv, isolateProcessEnv } from '../lib/isolated-env.mjs';
 import { ISOLATED_HOME, REAL_HOME_DIRS, reached } from './helpers/isolated-home.mjs';
 import { slowestTable } from './helpers/slowest-reporter.mjs';
@@ -191,4 +197,38 @@ test('the slowest-files report lists files by time, slowest first, with paths fr
   const rows = text.trim().split('\n').slice(1);
   assert.deepEqual(rows, ['    25.3 s  core/test/b.test.mjs', '     1.5 s  core/test/a.test.mjs']);
   assert.equal(slowestTable(totals, 0, ROOT), '');
+});
+
+// HITLD-1086: --list says whether the selection is all, and a passing run with an all selection is
+// the executor's one full test run, so it does not send them to `npm run check` on top.
+test('check:fast --list prints all, and its last line says what the selection asks of the executor', () => {
+  const plan = {
+    tests: ['core/test/a.test.mjs'],
+    all: true,
+    reasons: ['package.json is at the top'],
+  };
+  const listed = JSON.parse(
+    listOutput({ base: 'b'.repeat(40), changed: ['package.json'], format: [], plan }),
+  );
+  assert.equal(listed.all, true);
+  assert.deepEqual(listed.tests, plan.tests);
+  assert.equal(
+    JSON.parse(listOutput({ base: 'b', changed: [], format: [], plan: { ...plan, all: false } }))
+      .all,
+    false,
+  );
+  const all = summaryLine(true, 'c'.repeat(40), true);
+  assert.match(all, /^\ncheck:fast passed \(base c{12}\); the selection is all/);
+  assert.match(
+    all,
+    /one full test run: run `npm run format:check` too, not `npm run check` on top\n$/,
+  );
+  const narrow = summaryLine(true, 'c'.repeat(40), false);
+  assert.match(narrow, /CI runs the full `npm run check` on the pull request/);
+  assert.match(narrow, /only when the selection is unknown or a Done-when line names it\n$/);
+  assert.doesNotMatch(narrow, /before you report/);
+  assert.equal(
+    summaryLine(false, 'c'.repeat(40), true),
+    `\ncheck:fast failed (base ${'c'.repeat(12)})\n`,
+  );
 });

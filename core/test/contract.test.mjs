@@ -391,17 +391,26 @@ test('the brief, the contract and the execute skill give the test cadence', () =
     policy: { project: { id: 'p' } },
     isolation: 'none',
   });
-  assert.ok(brief.includes(TEST_CADENCE.join('\n')), brief);
-  const skill = readFileSync(new URL('../../skills/execute/SKILL.md', import.meta.url), 'utf8');
+  assert.ok(brief.includes(`Test cadence. ${TEST_CADENCE}`), brief);
+  // The same words in each place an executor or a contributor reads them.
+  const read = (/** @type {string} */ path) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  const flat = (/** @type {string} */ text) => text.replace(/\s+/g, ' ');
   for (const [name, text] of [
     ['brief', brief],
     ['contract', renderBlock()],
-    ['execute skill', skill],
+    ['execute skill', read('skills/execute/SKILL.md')],
+    ['CONTRIBUTING.md', read('CONTRIBUTING.md')],
   ]) {
-    const flat = text.replace(/\s+/g, ' ');
-    assert.match(flat, /run the fast checks and the tests your diff touches/, name);
-    assert.match(flat, /full suite at most once (?:this|per) dispatch round/, name);
-    assert.match(flat, /says all or unknown|says all \(/, name);
-    assert.match(flat, /wall clock/, name);
+    assert.ok(flat(text).includes(TEST_CADENCE), name);
+  }
+  for (const words of [
+    'at most once per dispatch round, after your last code change',
+    'says all or unknown',
+    'A Done-when line that names the full check is met by your one full run at the end; it is not a reason to run it more often.',
+    'you do not run the full check on top',
+    'wall clock',
+  ]) {
+    assert.ok(TEST_CADENCE.includes(words), words);
   }
 });
