@@ -144,6 +144,16 @@ export const ERROR_CODES = Object.freeze({
   'checks-failed': 'A named check failed on the head. Nothing was merged.',
   'no-signoff':
     "No delegation of the owner's or no sign-off of theirs is known for a merge without asking; put it to the owner. Nothing was merged.",
+  'no-delegation':
+    "No entry of merge.pull_request.delegated_approvals names that decision: the owner sets a delegation's areas and end date; put the pull request to the owner. Nothing was approved.",
+  'delegation-expired':
+    "The delegation's last day (merge.pull_request.delegated_approvals) has passed: only the owner extends it; put the pull request to the owner. Nothing was approved.",
+  'needs-review':
+    "A delegated approval needs an independent read-only reviewer's verdict (--reviewed-by, --review-verdict): stop and ask the owner. Nothing was approved.",
+  'review-not-independent':
+    'The reviewer named is the agent that built the branch or the one approving it: a delegated approval needs a different agent. Nothing was approved.',
+  'review-not-approved':
+    "The reviewer's verdict is not approve: put the pull request to the owner with the review. Nothing was approved.",
   ambiguous:
     'The name matches more than one presented branch, or a branch other than the item was dispatched on.',
   'no-github-remote':
