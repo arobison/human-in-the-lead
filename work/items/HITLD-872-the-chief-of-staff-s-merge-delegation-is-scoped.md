@@ -16,7 +16,8 @@ Decision HITLD-855 let the chief of staff approve merge-queue pull requests on i
 
 - HITLD-855's delegation is rewritten as a scoped unlock: named areas, an end date set by the owner, and never guard, policy, rights, skill or design-rule changes.
 - A delegated code merge needs an independent read-only reviewer's verdict (a different agent from the one that built it) recorded with the approval; without one the chief of staff stops and asks.
-- Delegated approvals are recorded as `approved_by: chief-of-staff` with a `Delegated-by` trailer on the squash commit, not the owner's `Signed-off-by`.
+- A delegated squash keeps the owner's `Signed-off-by` as the standing certification of origin (decision HITLD-1095; the DCO main check needs a person's sign-off), and adds `Approved-by: chief-of-staff`, `Delegated-by` naming the delegating decision and, when a reviewer gave a verdict, `Reviewed-by`. The approval is recorded with the acting role as decider (`approved_by: chief-of-staff`), and the merge owner's `clean_run` and latency count only owner approvals (decision HITLD-1096).
+- The chief-of-staff skill's tracker-merge step adds `Delegated-by: HITLD-159`, and delegated code approvals use `--delegated-by HITLD-855`.
 - The chief-of-staff skill states all of the above, and a digest line reports the share of owner answers that took the recommended option in under a minute.
 - A skill or rights change reaches main only with the owner's own yes. `hitld work check` passes.
 
@@ -27,3 +28,9 @@ Operating-model review O1; decision HITLD-865. Until this lands, the chief of st
 ## Built on the review skill (2026-11-22)
 
 The independent reviewer's read is the review skill's independent-read brief (HITLD-930); the owner chose to build review into the system (HITLD-929).
+
+## Amended 2026-11-29 (decisions HITLD-1095 and HITLD-1096)
+
+The third bullet said the squash carries no owner `Signed-off-by`; that would fail the DCO main check. The owner chose a standing certification instead, so the sign-off stays and means origin, not review. The ledger fields are the follow-up item HITLD-1112, the text change HITLD-1111 and the reclassification HITLD-1113.
+
+Checked: searched work/items for Signed-off-by and Delegated-by; HITLD-159, 655 and 1075 are the neighbours; no other item carries this build.
