@@ -25,6 +25,7 @@ import { findEntry, writeKeys, writeStored } from './edit.mjs';
 import { git, idNumber, loadPlaces, refPlaces } from './tree.mjs';
 import { CodedError } from '../../cli/errors.mjs';
 import { DISPATCH_ID } from '../../ledger/ids.mjs';
+import { checkCommits, readBranchCommits } from '../../dco/check.mjs';
 
 /**
  * @typedef {import('./config.mjs').Layout} Layout
@@ -335,6 +336,37 @@ export function claimItem(
 }
 
 /**
+ * Refuse an executor's close while a commit of its branch would fail the dco check in pull-request
+ * mode: an agent commit with no `Dispatch:` or `Agent-Role:` trailer (HITLD-1001). The branch's
+ * commits are those on no main-branch ref, local or remote-tracking; with no such ref there is
+ * nothing to read them against, and nothing is refused. The executor finds it here, before its
+ * report, rather than the merge queue after the push.
+ * @param {string} root @param {Layout} layout @param {string} id
+ */
+function refuseUntrailered(root, layout, id) {
+  const main = layout.mainBranch;
+  const refs = git(root, [
+    'for-each-ref',
+    '--format=%(refname)',
+    `refs/heads/${main}`,
+    `refs/remotes/*/${main}`,
+  ])
+    .split('\n')
+    .filter(Boolean);
+  if (!refs.length) return;
+  const { findings } = checkCommits(readBranchCommits(root, 'HEAD', refs), 'pr');
+  if (!findings.length) return;
+  throw new CodedError(
+    'not-permitted',
+    [
+      `${id} is not closed: ${findings.length} commit(s) on this branch carry no Dispatch or Agent-Role trailer, and the dco check refuses the pull request:`,
+      ...findings.map((f) => `  ${f.sha.slice(0, 12)} ${f.subject}`),
+      'Every commit an executor makes carries the Work-Item, Dispatch and Agent-Role trailers. Before the branch is pushed, add them to those commits and close again; a commit already pushed cannot be fixed by a later commit, so report that under questions.',
+    ].join('\n'),
+  );
+}
+
+/**
  * Set an item to done in the working tree, and commit that one file unless told not to.
  * @param {string} root @param {Layout} layout @param {string} id
  * @param {{ commit?: boolean, report?: string, env?: NodeJS.ProcessEnv }} [options] report: the
@@ -366,6 +398,7 @@ export function closeItem(root, layout, id, { commit = true, report, env = proce
       `close ${id} in the branch that does the work, not on ${layout.mainBranch}`,
     );
   }
+  if (commit && !solo && env.HITLD_ROLE === 'executor') refuseUntrailered(root, layout, id);
   // Only the state line changes; the other keys stay where the file has them (HITLD-261).
   const stored = applyPatch(entry.data, { state: 'done' }, layout);
   const version = writeKeys(root, layout, entry.path, stored, ['state']);
