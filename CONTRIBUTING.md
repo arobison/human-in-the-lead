@@ -62,13 +62,15 @@ Details: [design 18.4](docs/design/0001-human-in-the-lead/18-self-improvement.md
 
 ## Sign-off
 
-Contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/) (design [part 22, Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-m7-also-applies-to-this-repository)).
+Contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/) (design [part 22, Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-outside-contributors-also-applies-to-this-repository)).
 
 **How to sign off.** Add the line with `git commit -s`, which appends `Signed-off-by: Your Name <you@example.com>` using your git name and email. Sign off every commit in a pull request. To fix commits already made, run `git commit --amend -s` for the last one, or `git rebase --signoff <base>` for several, and push the branch again.
 
-**Squash merges only.** The repository allows squash merges and nothing else, so each pull request lands on main as one commit. The person who merges signs off that squash commit by putting their `Signed-off-by:` line in its message on GitHub.
+**Squash merges only.** The repository allows squash merges and nothing else, so each pull request lands on main as one commit, and that commit needs a person's `Signed-off-by` (the main check below).
 
-**Agent pull requests.** A commit an agent made carries `Agent-Role:` or `Dispatch:` trailers and no sign-off. The person who approves the merge signs off the squash commit. That is how the owner signs off agent work.
+**Outside contributors** keep their own sign-offs: each of their commits carries its author's line, and the person who merges signs off the squash commit by putting their `Signed-off-by:` line in its message on GitHub.
+
+**Agent pull requests.** A commit an agent made carries `Agent-Role:` or `Dispatch:` trailers and no sign-off: an agent never adds a `Signed-off-by`. The squash commit carries the owner's `Signed-off-by`. On an agent squash, and on every squash made by delegation, that line is the owner's standing certification that the output of their sessions is submitted under the project license (decision HITLD-1095). It certifies origin; it does not say the owner reviewed the change. Approval is recorded apart from it, in its own trailers. When the owner approved the merge themselves, their approval is the merge. A squash made by delegation adds `Delegated-by:` naming the owner's decision that delegated it (HITLD-159 for tracker-only pull requests, HITLD-855 for code the chief of staff approves) and, when an agent approved it in the owner's place, `Approved-by:` naming the acting role and `Reviewed-by:` naming the independent reviewer whose verdict it rests on. What the line meant on earlier squashes: [the history note under Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-outside-contributors-also-applies-to-this-repository).
 
 **The CI check** (`core/bin/dco-check.mjs`):
 
