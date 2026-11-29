@@ -13,11 +13,12 @@ constraint_of: [HITLD-67 c?]
 
 
 
-- When an executor reaches its dispatch's token budget, the guard leaves it enough room to send its final report to the orchestrator, and the dispatch is then completed as partial and its slot freed; a test runs a dispatch past its budget and shows the report is sent, the dispatch is not left running, and the slot is free.
-- `dispatch reconcile` detects a dispatch whose executor stopped at its budget (quiet, no closing commit, guard-stopped) and reports it as stalled instead of leaving it running; a test covers it.
-- When an owner's or an independent reviewer's send-back reaches an executor for a branch that has a dispatch, the budget for the next round is set from the findings and not left at the original estimate; a test covers it.
-- A decision, with the owner: whether the token unit counts cache creation, which grows with a long executor's context and not with the work, or counts input and output only or another measure. The result is written down with the figures from the HITLD-871 dispatch (757,838 on the executor's own count; 1,048,073 for its whole session) and from at least two other finished dispatches.
-- `npm run check`, the offline eval gate and `hitld work check` pass.
+- `hitld work wrap` exists and is idempotent. At the dispatch's cap (and at a tripwire, the quota STOP or the relay share) a PostToolUse hook runs it: it commits any dirty work as `wip: <ID>`, writes a `close: <ID>` commit with `result: partial` and a hand-over packet (reason, the meter's figures, HEAD, the last test command, the files changed), runs the pinned private-term check (HITLD-873) and pushes the own branch, at no model cost. The hook also pushes the claim branch at 50% and 80% of the cap when HEAD is ahead of the remote.
+- The model then gets `dispatch.closing_calls` (default 4) calls, all closing steps: the send to the brief's reporting address only, a `ToolSearch select:` naming only a message tool, read-only git status, log and diff, and one `hitld work wrap --note-file`. After the last the guard denies every tool and the hook ends the turn (`continue: false`). No single operation runs more than twice; a failed hook push adds two own-branch pushes.
+- `dispatch reconcile` has three new states: `wrapped` (a wrap close is on the remote and the session is idle: complete as partial, free the slot, queue a successor), `guard-stopped` (the record shows the cap reached, no wrap, the session idle: stop it as `interrupted`, free the slot, tell the owner in the digest that the work may exist only in the container) and `quiet` (no event for `stall_after`: print the record-fetch command; time only triggers reading the record).
+- A follow-up round gets its own budget: the figure given, else the 90th percentile of past follow-ups, recorded with source `follow-up` (decision HITLD-1123).
+- Tests run against a bare remote with a fake transcript that crosses the cap: the commits, the push and the packet; a fifth call, a wrong recipient and a non-message select are refused; `continue: false`; an idempotent re-run; no marker leak; a failed push adds the push calls; reconcile records `wrapped` as partial and `guard-stopped`.
+- `npm run check`, the offline eval gate and `hitld work check` pass. The plugin's copy of the hook and the guard stays in step.
 
 ## Why
 
@@ -30,3 +31,11 @@ rc.2. Changes the executor guard and the dispatch lifecycle, so it is owner-held
 The owner asked that Opus does the design work on the budget unit and the guard change when this item is started.
 
 Found in HITLD-871 round 3: a follow-up dispatch in the same session does not inherit a new budget (the guard reads the session's start state), and `dispatch follow-up` prints no budget.
+
+## Decided 2026-11-29 (decisions HITLD-1121 to HITLD-1124)
+
+The owner chose, after a second Opus design pass: the unit is cost (cache reads included; HITLD-1121), closing by hook wrap plus a call count (HITLD-1122), a follow-up's budget from history (HITLD-1123), and reconcile stops a guard-stopped idle executor and says so (HITLD-1124). The unit change itself (rules for cost, the 90th-percentile cap, tripwires that only shorten, the quota link and the relay) is split into the later items below; rc.2 keeps the current unit and builds the wrap, the call limit and the reconcile states above. The first pass's open question (does the unit count cache creation) is answered by the cost unit: the 871 turn's cache reads were about 79% of its cost, output 13%.
+
+Data fixes, not owner-held and done by the curator or chief of staff: HITLD-1054 reads 210,997 (its parts sum to that, not 330,997); HITLD-871's figures are taken from its session records; `ledger correct-tokens` refuses a total that disagrees with its parts (HITLD-1125).
+
+Checked: searched work/items for wrap, closing calls, guard-stopped and cost unit; HITLD-786 (hook plus backstop), 532 and 581 are done and kept; the amended items are HITLD-1082, 846, 560, 561, 1079, 497, 848, 558, 1078 and 873, linked below.

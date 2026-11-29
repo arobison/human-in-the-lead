@@ -35,3 +35,9 @@ The narrow part, a relayed follow-up to an interactive executor recorded as a di
 ## Promoted on 2026-11-22
 
 Promoted to planned by the owner's decision HITLD-779: re-briefing an executor from durable state (the branch, the report, the queue's evidence) becomes the normal path. It keeps its place in milestone HITLD-404.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+Later: a long job relays to a fresh successor briefed from the wrap packet and the branch when the context passes `dispatch.relay_context_share` (0.4, measured) or a follow-up arrives after a cache-cold pause.
+
+Checked: searched work/items for the same change before amending; no duplicate.

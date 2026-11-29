@@ -19,3 +19,9 @@ This run's relay errors all came from hand-written text on the way from the orch
 ## Notes
 
 A hand-over without prose and replacement on measured context pressure are already designed in HITLD-492; this item is only the spec of one dispatch. Related: HITLD-804, 805, 254 (permission rules and signed owner decisions for the orchestrator's commands).
+
+## Amended 2026-11-29 (HITLD-1076 design, decision HITLD-1123)
+
+rc.3: the cloud follow-up spec starts with `hitld work resume <ID> --dispatch <new> --budget <N>`, which writes a `resume:` claim commit that reconcile reads, so round 2 counts against its own cap. Note from orch-19: it could not read an executor session's token usage; the session record is the source.
+
+Checked: searched work/items for the same change before amending; no duplicate.

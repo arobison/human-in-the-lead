@@ -19,3 +19,9 @@ The HITLD-871 executor sat budget-stopped and idle about 22 hours while its disp
 ## Notes
 
 HITLD-1076 covers detecting a guard-stopped dispatch and freeing its slot; HITLD-1039 covers classifying failures. This item is only the read-out of age and state. Fits the sensor of HITLD-596 if that lands.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+The status read-out shows the three reconcile states `wrapped`, `guard-stopped` and `quiet` from HITLD-1076, and how long since the last event. Decisions HITLD-1122 and HITLD-1124.
+
+Checked: searched work/items for the same change before amending; no duplicate.
