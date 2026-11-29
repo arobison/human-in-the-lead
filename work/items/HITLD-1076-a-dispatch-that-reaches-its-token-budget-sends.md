@@ -28,3 +28,5 @@ The HITLD-871 executor reached its dispatch budget (757,838 of 600,000) and its 
 rc.2. Changes the executor guard and the dispatch lifecycle, so it is owner-held (the owner's own yes at merge). The unit question needs the owner's choice; the first three lines do not depend on it. Filed after the HITLD-871 stall.
 
 The owner asked that Opus does the design work on the budget unit and the guard change when this item is started.
+
+Found in HITLD-871 round 3: a follow-up dispatch in the same session does not inherit a new budget (the guard reads the session's start state), and `dispatch follow-up` prints no budget.
