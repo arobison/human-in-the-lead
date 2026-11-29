@@ -56,6 +56,7 @@ import { findTerms, matchMessage } from '../guard/private-terms.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
 import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
+import { delegationLapsed } from './delegation.mjs';
 import { withShortLock } from '../env/locks.mjs';
 import { dependencyChanges, dependencySetupMessage, worktreeSetup } from '../env/setup-gap.mjs';
 import { areasOf, dependencyFileNames, waitsForOwner } from './owner.mjs';
@@ -99,11 +100,17 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *   which an added decision's file is written again with to check it; without it one waits
  *
  * @typedef {{ number: number, head: string, signed_off_by: string, at: string, by: string,
- *   presented_at?: string, as_presented?: boolean, ahead?: string }} Approval the owner's approval
- *   of one pull request's head: presented_at is when it was put to them, and as_presented whether
- *   they took everything presented then or named a list that left some out; ahead, on one given
- *   before the queue presented the pull request, is the head the owner approved (head is then
- *   the one the queue applied it to)
+ *   presented_at?: string, as_presented?: boolean, ahead?: string } & DelegatedApproval} Approval
+ *   the owner's approval of one pull request's head, or one the chief of staff gave under their
+ *   delegation: presented_at is when it was put to them, and as_presented whether they took
+ *   everything presented then or named a list that left some out; ahead, on one given before the
+ *   queue presented the pull request, is the head the owner approved (head is then the one the
+ *   queue applied it to)
+ * @typedef {{ approved_by?: string, delegated_by?: string, reviewed_by?: string,
+ *   review_verdict?: string }} DelegatedApproval on an approval the chief of staff gave under the
+ *   owner's delegation (HITLD-872): approved_by the acting role, delegated_by the owner's decision,
+ *   reviewed_by the independent reviewer and review_verdict its verdict; all absent on the owner's
+ *   own approval. signed_off_by stays the owner's standing certification of origin (HITLD-1095)
  *
  * @typedef {object} PullState what the queue remembers about one branch's pull request
  * @property {string} item
@@ -134,9 +141,11 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *   answers it changes that no recorded answer matches, which make it wait; outside_claim: the
  *   tracker files it changes beyond its own item and recorded answers (HITLD-871), which make it wait
  * @typedef {{ item: string, branch: string, number: number, url: string, commit: string, signed_off: boolean,
- *   changed: string[], approval: { at: string, presented_at: string | null, as_presented: boolean } | null,
- *   delegated_by: string | null, dispatch?: string }} PullMerged approval: the owner's, when they
- *   approved it; delegated_by: the decision it was merged under without asking, with the owner's sign-off
+ *   changed: string[], approval: ({ at: string, presented_at: string | null, as_presented: boolean }
+ *   & DelegatedApproval) | null, delegated_by: string | null, dispatch?: string }} PullMerged
+ *   approval: the owner's, when they approved it, or the chief of staff's under their delegation
+ *   (approval.delegated_by); delegated_by: the decision it was merged under without asking, with
+ *   the owner's sign-off
  * @typedef {{ item: string, branch: string, reason: 'conflict' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine'
  *   | 'not_closed' | 'publish' | 'setup' | 'checks' | 'missing' | 'needs_rejected' | 'owner_state', files?: string[], checks?: Check[],
  *   output?: string, message?: string, number?: number, url?: string, dispatch?: string }} PullRejected
@@ -491,10 +500,13 @@ export function classificationRejection(item, refused, terms) {
 /**
  * The squash commit's message: the trailers the branch's own commits carry (the queue's updates
  * aside), the item's at least, and the owner's sign-off when they approved it or when the merge
- * was delegated; a delegated one adds a Delegated-by trailer naming the owner's decision.
+ * was delegated; a delegated one adds a Delegated-by trailer naming the owner's decision. An
+ * approval the chief of staff gave under the owner's delegation (HITLD-872) keeps the owner's
+ * sign-off as their standing certification of origin (HITLD-1095) and adds Approved-by naming the
+ * acting role, Delegated-by naming the decision and Reviewed-by naming the independent reviewer.
  * @param {{ dir: string, base: string, head: string, item: string | null, signedOffBy?: string | null,
- *   delegatedBy?: string | null }} o item: null for a branch no dispatch claimed (a tracker-only
- *   pull request), which then gets no Work-Item of its own
+ *   delegatedBy?: string | null, approval?: DelegatedApproval | null }} o item: null for a branch no
+ *   dispatch claimed (a tracker-only pull request), which then gets no Work-Item of its own
  */
 export function squashMessage(o) {
   const raw = git(o.dir, [
@@ -516,7 +528,11 @@ export function squashMessage(o) {
   if (!found.get('Work-Item')?.length && o.item) found.set('Work-Item', [o.item]);
   const lines = [...found].flatMap(([k, vs]) => vs.map((v) => `${k}: ${v}`));
   if (o.signedOffBy) lines.push(`Signed-off-by: ${o.signedOffBy}`);
-  if (o.signedOffBy && o.delegatedBy) lines.push(`Delegated-by: ${o.delegatedBy}`);
+  const a = o.approval;
+  if (o.signedOffBy && a?.delegated_by) {
+    lines.push(`Approved-by: ${a.approved_by}`, `Delegated-by: ${a.delegated_by}`);
+    if (a.reviewed_by) lines.push(`Reviewed-by: ${a.reviewed_by}`);
+  } else if (o.signedOffBy && o.delegatedBy) lines.push(`Delegated-by: ${o.delegatedBy}`);
   return lines.join('\n');
 }
 
@@ -915,6 +931,16 @@ export async function runPullRequestQueue(r) {
       const noSignoff = Boolean(delegatedBy) && !state.owner_signoff;
       const holds = waits || noSignoff || unverified.length > 0 || scope.waits.length > 0;
       let approved = holds && approvalHolds(dir, ps, pr.number, head);
+      // A delegated approval holds only while its delegation covers the pull request (HITLD-872):
+      // one whose entry was removed, narrowed past these files or let end since it was given is
+      // dropped, and the pull request waits for the owner's own yes.
+      const lapsed = ps.approval?.delegated_by
+        ? delegationLapsed(r.policy, ps.approval.delegated_by, changed, now())
+        : null;
+      if (approved && lapsed) {
+        delete ps.approval;
+        approved = false;
+      }
       // An approval given before this point (HITLD-821) is used here, where the queue would put
       // the pull request to the owner, once: applied to this head, or dropped.
       const ahead = holds ? approvedAhead[e.branch] : undefined;
@@ -1085,6 +1111,7 @@ export async function runPullRequestQueue(r) {
           item: e.item,
           signedOffBy,
           delegatedBy: delegated,
+          approval: approved ? ps.approval : null,
         }),
       });
       if (!done.merged) {
@@ -1122,6 +1149,7 @@ export async function runPullRequestQueue(r) {
               at: a.at,
               presented_at: a.presented_at ?? null,
               as_presented: a.as_presented ?? true,
+              ...delegatedOf(a),
             }
           : null,
         delegated_by: delegated,
@@ -1174,10 +1202,15 @@ export function bringUpToMain(repoRoot, mainBranch, mainRef) {
  * Record the owner's approval of presented pull requests in the state: `all`, or the names given
  * (branch or item). Each must be presented, with its head unmoved since. Returns the approvals made,
  * or what refused them; the state is changed only when nothing is refused. The sign-off given is
- * kept as the owner's latest (owner_signoff), for merges under their delegation.
+ * kept as the owner's latest (owner_signoff), for merges under their delegation. With `delegated`,
+ * the approval is the chief of staff's under the owner's delegation (HITLD-872): `refuse` says why a
+ * chosen pull request falls outside it, which refuses them all, and the sign-off given is not kept
+ * as the owner's latest, since the owner gave no approval here.
  * @param {{ state: PullQueueState, all?: boolean, names?: string[], signedOffBy: string, by: string, at: string,
- *   heads: (branch: string) => string | null }} o
- * @returns {{ approved: Presented[], refused: { unknown: string[], moved: string[] } | null }}
+ *   heads: (branch: string) => string | null, delegated?: DelegatedApproval,
+ *   refuse?: (b: Presented) => import('./delegation.mjs').DelegationRefusal | null }} o
+ * @returns {{ approved: Presented[], refused: { unknown: string[], moved: string[],
+ *   delegation?: { branch: string, refusal: import('./delegation.mjs').DelegationRefusal }[] } | null }}
  */
 export function approvePulls(o) {
   const shown = o.state.presented?.branches ?? [];
@@ -1198,6 +1231,33 @@ export function approvePulls(o) {
   if (!chosen.length && !unknown.length) unknown.push('(nothing presented)');
   const moved = chosen.filter((b) => o.heads(b.branch) !== b.head).map((b) => b.branch);
   if (unknown.length || moved.length) return { approved: [], refused: { unknown, moved } };
+  const outside = o.refuse
+    ? chosen.flatMap((b) => {
+        const refusal = /** @type {NonNullable<typeof o.refuse>} */ (o.refuse)(b);
+        return refusal ? [{ branch: b.branch, refusal }] : [];
+      })
+    : [];
+  if (outside.length) return { approved: [], refused: { unknown, moved, delegation: outside } };
+  // A delegated approval carries the sign-off the owner's own latest approval recorded, read from
+  // the state as it is here (under the short lock, HITLD-1077), not from a read made before it: an
+  // owner's approval since then may have recorded another (HITLD-1143 follow-up).
+  const recorded = o.state.owner_signoff ?? null;
+  if (o.delegated && recorded !== o.signedOffBy) {
+    const refusal = recorded
+      ? {
+          code: 'signoff-mismatch',
+          message: `the owner's recorded sign-off is now ${recorded}, not ${o.signedOffBy}: a delegated approval carries only the one their latest approval recorded; run it again. Nothing was approved`,
+        }
+      : {
+          code: 'no-signoff',
+          message:
+            "no sign-off of the owner's is recorded: a delegated approval carries only the one the owner's own latest approval recorded; put the pull request to the owner. Nothing was approved",
+        };
+    return {
+      approved: [],
+      refused: { unknown, moved, delegation: chosen.map((b) => ({ branch: b.branch, refusal })) },
+    };
+  }
   const asPresented = chosen.length === shown.length;
   for (const b of chosen) {
     const ps = o.state.branches[b.branch];
@@ -1210,10 +1270,11 @@ export function approvePulls(o) {
       by: o.by,
       ...(o.state.presented?.at ? { presented_at: o.state.presented.at } : {}),
       as_presented: asPresented,
+      ...(o.delegated ? delegatedOf(o.delegated) : {}),
     };
   }
   // The sign-off the owner gave here is the one a merge under their delegation carries.
-  if (chosen.length) o.state.owner_signoff = o.signedOffBy;
+  if (chosen.length && !o.delegated) o.state.owner_signoff = o.signedOffBy;
   return { approved: chosen, refused: null };
 }
 
@@ -1249,8 +1310,10 @@ export function approveAhead(o) {
 /**
  * The trust events for merged pull requests (design 14.2): for each the owner approved, a
  * merge-approval per area it changes, with the latency from its presentation to the approval and
- * whether the owner took what was presented; for each merged under their delegation, a
- * merge-delegated per area, which a later revert counts against.
+ * whether the owner took what was presented; for one the chief of staff approved under their
+ * delegation (HITLD-872), the same with the acting role as decider, which approvalSummary leaves out
+ * of the owner's counts (HITLD-1096); for each merged under their delegation, a merge-delegated per
+ * area, which a later revert counts against.
  * @param {PullMerged[]} merged @param {Record<string, any>} policy
  * @returns {Record<string, any>[]} events for recordTrustEvent, without schema_version and at
  */
@@ -1269,10 +1332,15 @@ function trustEventsOf(m, policy) {
       kind: 'merge-approval',
       area,
       subject: m.item,
-      decider: 'owner',
+      decider: a.delegated_by ? (a.approved_by ?? 'chief-of-staff') : 'owner',
       commit: m.commit,
       ...(Number.isFinite(latency) ? { latency_ms: Math.max(0, latency) } : {}),
       as_presented: a.as_presented,
+      ...(a.delegated_by
+        ? {
+            note: `approved under ${a.delegated_by}${a.reviewed_by ? `, reviewed by ${a.reviewed_by}` : ''}`,
+          }
+        : {}),
     }));
   }
   if (m.delegated_by) {
@@ -1294,6 +1362,20 @@ function trustEventsOf(m, policy) {
  */
 export const revertCommand = (m) =>
   `git revert --no-edit ${m.commit} on a branch of its own, merged through a pull request; then hitld ledger append '${JSON.stringify({ event: 'reverted', item: m.item })}'`;
+
+/**
+ * The delegation fields of an approval, only those it has.
+ * @param {DelegatedApproval} a @returns {DelegatedApproval}
+ */
+function delegatedOf(a) {
+  if (!a.delegated_by) return {};
+  return {
+    approved_by: a.approved_by ?? 'chief-of-staff',
+    delegated_by: a.delegated_by,
+    ...(a.reviewed_by ? { reviewed_by: a.reviewed_by } : {}),
+    ...(a.review_verdict ? { review_verdict: a.review_verdict } : {}),
+  };
+}
 
 /** A sign-off line's value: `Name <email>`. @param {string} s */
 export const validSignoff = (s) => /^[^<>\n]+\S <[^<>\s@]+@[^<>\s@]+>$/.test(s.trim());

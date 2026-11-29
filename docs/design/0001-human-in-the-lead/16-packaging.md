@@ -194,7 +194,13 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `dispatch-branch`: The pull request's branch has a live dispatch: the merge queue serves it (hitld merge), and --tracker-only serves only an item-less publish branch. Nothing was merged.
 - `checks-pending`: The named checks have not all passed on the head yet; run it again once they have. Nothing was merged.
 - `checks-failed`: A named check failed on the head. Nothing was merged.
-- `no-signoff`: No delegation of the owner's or no sign-off of theirs is known for a merge without asking; put it to the owner. Nothing was merged.
+- `no-signoff`: No delegation of the owner's or no sign-off of theirs is known for a merge without asking, or no sign-off of theirs is recorded for a delegated approval to carry (it carries only the one the owner's own latest approval recorded); put it to the owner. Nothing was merged or approved.
+- `no-delegation`: No entry of merge.pull_request.delegated_approvals names that decision: the owner sets a delegation's areas and end date; put the pull request to the owner. Nothing was approved.
+- `delegation-expired`: The delegation's last day (merge.pull_request.delegated_approvals) has passed: only the owner extends it; put the pull request to the owner. Nothing was approved.
+- `needs-review`: A delegated approval needs an independent read-only reviewer's verdict (--reviewed-by, --review-verdict): stop and ask the owner. Nothing was approved.
+- `review-not-independent`: The reviewer named is the agent that built the branch or the one approving it: a delegated approval needs a different agent. Nothing was approved.
+- `signoff-mismatch`: The --signoff given is not the owner's recorded sign-off: a delegated approval carries only the one the owner's own latest approval recorded. Nothing was approved.
+- `review-not-approved`: The reviewer's verdict is not approve: put the pull request to the owner with the review. Nothing was approved.
 - `ambiguous`: The name matches more than one presented branch, or a branch other than the item was dispatched on.
 - `no-github-remote`: merge.via is pull-request, and the git remote merge.pull_request.remote names no GitHub repository.
 - `no-forge-token`: hitld check forge found no read-only token in the environment variable it reads; nothing was read.
