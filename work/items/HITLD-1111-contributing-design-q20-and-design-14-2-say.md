@@ -2,7 +2,7 @@
 id: HITLD-1111
 title: CONTRIBUTING, design Q20 and design 14.2 say that the owner's sign-off on an agent squash is a standing certification of origin, not a review
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
