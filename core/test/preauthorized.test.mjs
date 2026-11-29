@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,7 +17,8 @@ import { loadPolicy, resolvePolicy } from '../lib/policy/policy.mjs';
 import { openTracker } from '../lib/tracker/files/tracker.mjs';
 import { makeCommands } from '../lib/cli/commands/rights.mjs';
 import { recordReversal } from '../lib/rights/flow.mjs';
-import { TRUST_KEY } from '../lib/rights/trust.mjs';
+import { TRUST_KEY, recordTrustEvent } from '../lib/rights/trust.mjs';
+import { recordPull } from '../lib/store/last-pull.mjs';
 import { CodedError } from '../lib/cli/errors.mjs';
 import { POLICY_PATH } from '../lib/policy/policy.mjs';
 import { makeProject } from './helpers/project.mjs';
@@ -142,7 +143,8 @@ test('the policy takes a list of exact hitld commands only', () => {
 /**
  * A project whose tracker holds the items; a missing one is not found, as the files tracker says
  * it. With `broken`, every read throws another error.
- * @param {Record<string, Record<string, unknown>>} items @param {{ broken?: boolean }} [o]
+ * @param {Record<string, Record<string, unknown>>} items
+ * @param {{ broken?: boolean, env?: NodeJS.ProcessEnv }} [o] env: added to the project's
  */
 function setup(items, o = {}) {
   const project = makeProject({ rights: { preauthorized: LIST } });
@@ -156,7 +158,7 @@ function setup(items, o = {}) {
   const commands = makeCommands({ openTracker: () => tracker });
   const c = commands.find((x) => x.name === 'rights settings');
   assert.ok(c?.run);
-  const ctx = /** @type {any} */ ({ cwd: project.root, env: project.env });
+  const ctx = /** @type {any} */ ({ cwd: project.root, env: { ...project.env, ...o.env } });
   const run = async (/** @type {Record<string, unknown>} */ input = {}) =>
     /** @type {Record<string, any>} */ (await c.run?.(input, ctx));
   const path = join(project.root, '.claude', 'settings.json');
@@ -296,4 +298,87 @@ test("this repository's committed settings are what its policy renders: the merg
     'Bash(hitld store status)',
   ]);
   assert.ok(!r.allow.some((rule) => /attach|add_repo/.test(rule)));
+});
+
+test('a decision file the tracker keeps unread refuses as unreadable, never as absent, and nothing is written', async () => {
+  for (const make of [
+    // Front matter that does not parse.
+    (/** @type {string} */ dir) =>
+      writeFileSync(join(dir, 'W-2-store-sync.md'), 'no front matter\n'),
+    // A symbolic link, which item files never are.
+    (/** @type {string} */ dir) => {
+      writeFileSync(join(dir, '..', 'elsewhere.md'), '---\nid: W-2\nkind: decision\n---\n');
+      symlinkSync(join(dir, '..', 'elsewhere.md'), join(dir, 'W-2-store-sync.md'));
+    },
+  ]) {
+    const { project, run, path } = setup({ 'W-1': answered() });
+    const dir = join(project.root, 'work', 'items');
+    mkdirSync(dir, { recursive: true });
+    make(dir);
+    const same = untouched(path);
+    for (const input of [{}, { write: true }]) {
+      const r = await run(input);
+      assert.equal(r.ok, false, JSON.stringify(r));
+      assert.equal(r.error, 'settings');
+      assert.match(r.message, /W-2 has an item file that is unreadable/);
+      assert.doesNotMatch(r.message, /not in the tracker/);
+    }
+    same();
+  }
+});
+
+/** A cloud session whose store has an address: the trust record counts only after a pull. */
+const ATTACHED = { HITLD_STORE_REMOTE: '/nowhere/the-store.git' };
+
+test('with a store address and no pull here, an absent trust record refuses: it is not "no reversals"', async () => {
+  const { run, path } = setup(
+    { 'W-1': answered(), 'W-2': answered({ id: 'W-2' }) },
+    { env: ATTACHED },
+  );
+  const same = untouched(path);
+  for (const input of [{}, { write: true }]) {
+    const r = await run(input);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.error, 'settings');
+    assert.match(r.message, /trust record is not known to be up to date.*not been pulled/);
+  }
+  same();
+});
+
+test('with a store address, a pull that failed or is stale refuses; a fresh pull with no events renders', async () => {
+  const { project, run, path } = setup(
+    { 'W-1': answered(), 'W-2': answered({ id: 'W-2' }) },
+    { env: ATTACHED },
+  );
+  const same = untouched(path);
+  recordPull(project.store.root, { status: 'unreachable', code: 'remote-unreachable' });
+  assert.match((await run({ write: true })).message, /could not reach the remote/);
+  recordPull(
+    project.store.root,
+    { status: 'done', url: ATTACHED.HITLD_STORE_REMOTE },
+    () => new Date(Date.now() - 25 * 3600_000),
+  );
+  assert.match((await run({ write: true })).message, /more than 24 hours old/);
+  same();
+  // Pulled now from the address in use, and the store simply has no trust events yet.
+  recordPull(project.store.root, { status: 'done', url: ATTACHED.HITLD_STORE_REMOTE });
+  assert.equal(project.store.read(TRUST_KEY), null);
+  const r = await run({ write: true });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).permissions.allow.length, 3);
+});
+
+test('a trust record that is present and holds no reversal renders every authorized command', async () => {
+  const { project, run, path } = setup({ 'W-1': answered(), 'W-2': answered({ id: 'W-2' }) });
+  untouched(path);
+  recordTrustEvent(
+    project.store,
+    { kind: 'answered', area: 'docs', subject: 'W-9' },
+    '2026-11-29T05:00:00.000Z',
+  );
+  assert.notEqual(project.store.read(TRUST_KEY), null);
+  const r = await run({ write: true });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.refused, []);
+  assert.equal(r.allow.length, 3);
 });

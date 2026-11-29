@@ -12,6 +12,9 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { executorSignal } from '../executor.mjs';
 import { canonicalJson, loadPolicy, findRepoRoot } from '../../policy/policy.mjs';
 import { renderAllow, settingsText, settingsWith } from '../../rights/preauthorized.mjs';
+import { freshness } from '../../settings/store-copy.mjs';
+import { loadTrackerConfig, resolveLayout } from '../../tracker/files/config.mjs';
+import { loadWorkTree } from '../../tracker/files/tree.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { diskCheck } from '../../machine/disk.mjs';
@@ -132,6 +135,26 @@ const FILE_ARG = {
  * are the owner's; asking creates a decision item in the primary checkout's tracker, which only
  * the orchestrator does (design part 3.4, ID allocation).
  */
+/**
+ * Whether the owner's checkout holds an item file named for the ID although the tracker found no
+ * item by it: a file it keeps unread (front matter that does not parse, a symbolic link) or whose
+ * front matter names no such ID. True also when the work tree cannot be read, so the answer is
+ * the cautious one. The tracker's loading rules are not changed; only file names are compared.
+ * @param {string} root @param {Record<string, any>} policy @param {string} id
+ */
+function unreadableFile(root, policy, id) {
+  try {
+    const loaded = loadTrackerConfig({ repoRoot: root });
+    if (!loaded.config) return true;
+    const layout = resolveLayout(loaded.config, policy);
+    return loadWorkTree(root, layout).some(
+      (e) => e.file === `${id}.md` || e.file.startsWith(`${id}-`),
+    );
+  } catch {
+    return true;
+  }
+}
+
 const EXECUTOR_REFUSED = new Map([
   ['rights ask', "the orchestrator's"],
   ['rights show', "the orchestrator's"],
@@ -848,8 +871,25 @@ export function makeCommands({ openTracker }) {
           return { ok: false, error: 'policy', path: here.path, errors: here.errors };
         const o = await open(ctx, { tracker: true });
         if (o.failure) return o.failure;
+        const trackerRoot = ownerCheckoutOf(ctx.cwd) ?? ctx.cwd;
         // Fail closed: a reversal that cannot be read, or a decision the tracker cannot read for
         // any reason but its absence, refuses the whole command, and nothing is written.
+        // With a store address set, the trust record counts only after a pull that reached that
+        // address within the settings' window: an absent or stale record is not "no reversals".
+        // With no address, the store is this machine's own, and an absent record is no events yet.
+        const fresh = freshness(
+          o.deps.store.root,
+          o.deps.policy.project.id,
+          ctx.env,
+          ctx.now ?? (() => new Date()),
+        );
+        if (fresh.problem) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the owner's trust record is not known to be up to date here (${fresh.problem}), so a reversed decision cannot be ruled out; nothing was rendered or written`,
+          };
+        }
         /** @type {Set<string>} */
         let reversed;
         try {
@@ -872,6 +912,11 @@ export function makeCommands({ openTracker }) {
             return /** @type {Record<string, unknown> | null} */ (o.deps.tracker.get(id) ?? null);
           } catch (e) {
             if (/** @type {{ code?: unknown }} */ (e)?.code !== 'not-found') unread ??= e;
+            // Not found is absence only when no item file for the ID is there: one the tracker
+            // keeps unread (front matter that does not parse, a symbolic link) is unreadable.
+            else if (unreadableFile(trackerRoot, o.deps.policy, id)) {
+              unread ??= new Error(`${id} has an item file that is unreadable`);
+            }
             return null;
           }
         };
