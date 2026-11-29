@@ -5,23 +5,32 @@
 // the areas (policy rights.areas) it covers and the last day it holds, both set by the owner. A
 // pull request falls under it only when every file it changes is in one of those areas, none is a
 // file of the kinds that never merge without the owner's yes (NEVER_DELEGATED and the project's
-// merge.public_globs, which no entry can take back), and an independent read-only reviewer, neither the agent that built it nor the one approving it,
-// gave the verdict approve for the head approved. Anything else waits for the owner's own yes.
+// merge.public_globs, which no entry can take back), and an independent read-only reviewer,
+// neither the agent that built it nor the one approving it, gave the verdict approve for the head
+// approved. Anything else waits for the owner's own yes. The queue checks the scope again when it
+// merges (delegationLapsed), so an entry the owner removed, narrowed or let end since the approval
+// no longer covers it.
 
 import { matchesAny } from '../precedent/glob.mjs';
 import { areasOf } from './owner.mjs';
 
 /**
- * The files no delegated approval covers, in any project, whatever the delegation's areas: the
- * guard, policy, decision rights, skills (and the agents and hooks beside them), the design's
- * rules, the public schemas, the merge path (this check included) and the release path, and the
- * code that holds credentials, secrets and the private store. Each also matches its copy in a
- * built plugin. The project's merge.public_globs are never delegated either (delegationRefusal).
+ * What no delegated approval covers, in the words the refusal, the skill and the release note use.
+ */
+export const NEVER_DELEGATED_TEXT =
+  "guard, policy, rights, skill or design-rule changes, and the merge path, the command line, schemas, the release path and plugin build, plugin manifests and launcher, CI and package scripts, credentials, secrets, the store, the send gate, the DCO and security checks, the harness adapter and the project's merge.public_globs";
+
+/**
+ * The files no delegated approval covers, in any project, whatever the delegation's areas
+ * (NEVER_DELEGATED_TEXT). A pattern that starts with any folders (two stars and a slash) matches
+ * at the root and in a built plugin's copy alike. The project's merge.public_globs are never delegated either, at the root
+ * and in plugin copies (neverDelegated).
  */
 export const NEVER_DELEGATED = Object.freeze([
-  // The guard and the hooks that run it.
+  // The guard, the hooks that run it and the settings that install them.
   '**/core/lib/guard/**',
   '**/hooks/**',
+  '**/.claude/settings*.json',
   // Policy: the policy file, its schemas and the code that reads it.
   '.human-in-the-lead/**',
   '**/schemas/policy/**',
@@ -41,21 +50,31 @@ export const NEVER_DELEGATED = Object.freeze([
   '**/schemas/**',
   '**/core/lib/cli/**',
   '**/core/lib/contract/**',
-  // The merge path: the queue and this check, the sign-off check, the security scan and CI.
+  // The merge path: the queue and this check, the sign-off check, the security scan, CI and the
+  // package scripts CI runs, and the dependencies they install.
   '**/core/lib/merge/**',
   '**/core/lib/dco/**',
   '**/core/lib/security/**',
   '.github/**',
   'scripts/**',
-  // The release path.
+  '**/package.json',
+  '**/package-lock.json',
+  // The release path: the plugin build, its manifests and launcher, and the release code.
   '**/core/lib/release/**',
+  '**/core/lib/packaging/**',
   '**/core/bin/**',
+  '**/.claude-plugin/**',
+  'plugins/*/bin/**',
   'packaging/**',
-  // Credentials, secrets and the private store.
+  // Credentials, secrets, the private store, the harness adapter that holds the harness's
+  // credential and launches sessions, and the send gate, the only code that sends anything off
+  // the machine.
   '**/core/lib/env/keychain.mjs',
   '**/core/lib/env/secrets.mjs',
   '**/core/lib/forge/**',
   '**/core/lib/store/**',
+  '**/core/harness/claude-code/**',
+  '**/core/lib/sendgate/**',
 ]);
 
 /** The verdict a reviewer gives that lets a delegated approval stand. */
@@ -100,6 +119,63 @@ export function delegationUnusable(policy, decision, now) {
 }
 
 /**
+ * The changed files no delegation covers: NEVER_DELEGATED, and the project's merge.public_globs
+ * both as written and under any folder, so a built plugin's copy of a public file counts too.
+ * @param {Record<string, any>} policy @param {string[]} changed
+ */
+export function neverDelegated(policy, changed) {
+  const own = /** @type {string[]} */ (policy.merge?.public_globs ?? []).filter(
+    (g) => !g.startsWith('!'),
+  );
+  const globs = [
+    ...NEVER_DELEGATED,
+    ...own.flatMap((g) => (g.startsWith('**/') ? [g] : [g, `**/${g}`])),
+  ];
+  return changed.filter((f) => matchesAny(globs, f));
+}
+
+/**
+ * Why a pull request's files fall outside a usable delegation, or null: a file no delegation
+ * covers, a file outside its areas, or no file at all.
+ * @param {Record<string, any>} policy @param {Delegation} d @param {string[]} changed
+ * @returns {DelegationRefusal | null}
+ */
+function scopeRefusal(policy, d, changed) {
+  const never = neverDelegated(policy, changed);
+  if (never.length) {
+    return {
+      code: 'waits-for-owner',
+      message: `it changes files no delegation covers (${NEVER_DELEGATED_TEXT}): ${never.join(', ')}; put it to the owner. Nothing was approved`,
+      files: never,
+    };
+  }
+  const outside = changed.filter((f) => !areasOf([f], policy).every((a) => d.areas.includes(a)));
+  if (outside.length || !changed.length) {
+    return {
+      code: 'waits-for-owner',
+      message: outside.length
+        ? `it changes files outside ${d.decision}'s areas (${d.areas.join(', ')}): ${outside.join(', ')}; put it to the owner. Nothing was approved`
+        : 'it changes no file git can name; put it to the owner. Nothing was approved',
+      files: outside,
+    };
+  }
+  return null;
+}
+
+/**
+ * Why a delegated approval no longer covers the pull request when the queue would merge it, or
+ * null while it does: the entry is gone or past its last day, or the files it changes fall outside
+ * the entry as it is now (the owner narrowed it, say).
+ * @param {Record<string, any>} policy @param {string} decision @param {string[]} changed
+ * @param {Date} now @returns {DelegationRefusal | null}
+ */
+export function delegationLapsed(policy, decision, changed, now) {
+  const unusable = delegationUnusable(policy, decision, now);
+  if (unusable) return unusable;
+  return scopeRefusal(policy, /** @type {Delegation} */ (delegationOf(policy, decision)), changed);
+}
+
+/**
  * Why one presented pull request cannot be approved under a delegation, or null when it can.
  * @param {{ policy: Record<string, any>, decision: string, changed: string[], builtBy: string | null,
  *   approvedBy: string, reviewedBy: string, verdict: string, now: Date }} o builtBy: the dispatch that
@@ -129,26 +205,5 @@ export function delegationRefusal(o) {
       message: `the reviewer's verdict is ${o.verdict || 'not given'}, not ${APPROVING_VERDICT}: put the pull request to the owner with the review. Nothing was approved`,
     };
   }
-  const owner = [...NEVER_DELEGATED, ...(o.policy.merge?.public_globs ?? [])];
-  const never = o.changed.filter((f) => matchesAny(owner, f));
-  if (never.length) {
-    return {
-      code: 'waits-for-owner',
-      message: `it changes files no delegation covers (guard, policy, rights, skills, design rules, public schemas and interfaces, the merge and release paths, credentials, secrets and the store): ${never.join(', ')}; put it to the owner. Nothing was approved`,
-      files: never,
-    };
-  }
-  const outside = o.changed.filter(
-    (f) => !areasOf([f], o.policy).every((a) => d.areas.includes(a)),
-  );
-  if (outside.length || !o.changed.length) {
-    return {
-      code: 'waits-for-owner',
-      message: outside.length
-        ? `it changes files outside ${o.decision}'s areas (${d.areas.join(', ')}): ${outside.join(', ')}; put it to the owner. Nothing was approved`
-        : 'it changes no file git can name; put it to the owner. Nothing was approved',
-      files: outside,
-    };
-  }
-  return null;
+  return scopeRefusal(o.policy, d, o.changed);
 }

@@ -3,7 +3,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { NEVER_DELEGATED_TEXT } from '../lib/merge/delegation.mjs';
 
 const text = readFileSync(
   new URL('../../skills/chief-of-staff/SKILL.md', import.meta.url),
@@ -14,7 +15,7 @@ test('the chief-of-staff skill states the scoped delegation of code approvals', 
   for (const said of [
     '`Delegated-by: HITLD-159` trailer',
     'merge.pull_request.delegated_approvals',
-    'Never a guard, policy, rights, skill or design-rule change',
+    `Never ${NEVER_DELEGATED_TEXT}, whatever the areas say`,
     '--delegated-by HITLD-855 --reviewed-by',
     'neither the executor that built the branch nor you',
     "Without a reviewer's verdict, or with any verdict but approve, stop and ask the owner",
@@ -26,4 +27,13 @@ test('the chief-of-staff skill states the scoped delegation of code approvals', 
   ]) {
     assert.ok(text.includes(said), said);
   }
+});
+
+test("the item's release note names what no delegation covers in the same words", () => {
+  const dir = new URL('../../work/items/', import.meta.url);
+  const name = readdirSync(dir).find((f) => f.startsWith('HITLD-872-'));
+  assert.ok(name);
+  const item = readFileSync(new URL(name, dir), 'utf8');
+  const note = /^release_note: (.*)$/m.exec(item)?.[1] ?? '';
+  assert.ok(note.includes(`never ${NEVER_DELEGATED_TEXT})`), note);
 });

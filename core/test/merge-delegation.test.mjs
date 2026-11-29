@@ -110,6 +110,26 @@ test('no delegation covers guard, policy, rights, skill or design-rule files, wh
     'core/lib/forge/check.mjs',
     'core/lib/store/sealed.mjs',
     'plugins/human-in-the-lead/core/lib/store/store.mjs',
+    // The settings that install the guard hook.
+    '.claude/settings.json',
+    '.claude/settings.local.json',
+    // The package scripts CI runs, and the dependencies they install.
+    'package.json',
+    'package-lock.json',
+    'plugins/human-in-the-lead/package.json',
+    // The plugin build, its manifests and its launcher.
+    'core/lib/packaging/build.mjs',
+    'plugins/human-in-the-lead/core/lib/packaging/build.mjs',
+    '.claude-plugin/marketplace.json',
+    'plugins/human-in-the-lead/.claude-plugin/plugin.json',
+    'plugins/human-in-the-lead/bin/hitld',
+    // The harness adapter, which holds the harness credential and launches sessions.
+    'core/harness/claude-code/credential.mjs',
+    'core/harness/claude-code/launch.mjs',
+    'plugins/human-in-the-lead/core/harness/claude-code/credential.mjs',
+    // The send gate, the only code that sends anything off the machine.
+    'core/lib/sendgate/gate.mjs',
+    'plugins/human-in-the-lead/core/lib/sendgate/gate.mjs',
   ]) {
     const r = refusal({ policy: everywhere, changed: ['src/calc.js', f] });
     assert.equal(r?.code, 'waits-for-owner', f);
@@ -122,6 +142,13 @@ test('no delegation covers guard, policy, rights, skill or design-rule files, wh
   assert.equal(r?.code, 'waits-for-owner');
   assert.deepEqual(r?.files, ['src/api/index.js']);
   assert.equal(refusal({ policy: api }), null, 'the rest of src still is');
+  // A built plugin's copy of a public file counts too.
+  const copy = refusal({
+    policy: api,
+    changed: ['src/calc.js', 'plugins/human-in-the-lead/src/api/index.js'],
+  });
+  assert.equal(copy?.code, 'waits-for-owner');
+  assert.deepEqual(copy?.files, ['plugins/human-in-the-lead/src/api/index.js']);
 });
 
 test("the owner's approval figures count only the owner's own approvals (HITLD-1096)", () => {

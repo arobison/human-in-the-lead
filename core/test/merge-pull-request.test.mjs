@@ -2314,9 +2314,29 @@ test('a delegated approval is dropped when its delegation ends or is removed bef
     const removed = await t.pass([a], { mode: 'owner', state: late.state, now: inside });
     assert.deepEqual(removed.merged, []);
     assert.equal(removed.state.branches[a.branch].approval, undefined);
-    // Approved again with the delegation in place and in date: it merges, with the trailers.
+    // Approved again, then the owner narrows the entry's areas past its files: the same.
     assert.equal(approve(removed.state).refused, null);
-    const ok = await t.pass([a], { mode: 'owner', merge, state: removed.state, now: inside });
+    const narrowed = await t.pass([a], {
+      mode: 'owner',
+      merge: { pull_request: { delegated_approvals: [{ ...entry, areas: ['elsewhere'] }] } },
+      state: removed.state,
+      now: inside,
+    });
+    assert.deepEqual(narrowed.merged, []);
+    assert.equal(narrowed.state.branches[a.branch].approval, undefined);
+    // Approved again, then one of its files becomes public interface: the same.
+    assert.equal(approve(narrowed.state).refused, null);
+    const made = await t.pass([a], {
+      mode: 'owner',
+      merge: { ...merge, public_globs: ['a.txt'] },
+      state: narrowed.state,
+      now: inside,
+    });
+    assert.deepEqual(made.merged, []);
+    assert.equal(made.state.branches[a.branch].approval, undefined);
+    // Approved again with the delegation in place, in date and covering it: it merges.
+    assert.equal(approve(made.state).refused, null);
+    const ok = await t.pass([a], { mode: 'owner', merge, state: made.state, now: inside });
     assert.deepEqual(
       ok.merged.map((x) => x.item),
       ['W-1'],

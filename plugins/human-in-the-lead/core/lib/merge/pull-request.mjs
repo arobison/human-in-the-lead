@@ -56,7 +56,7 @@ import { findTerms, matchMessage } from '../guard/private-terms.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
 import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
-import { delegationUnusable } from './delegation.mjs';
+import { delegationLapsed } from './delegation.mjs';
 import { dependencyChanges, dependencySetupMessage, worktreeSetup } from '../env/setup-gap.mjs';
 import { areasOf, dependencyFileNames, waitsForOwner } from './owner.mjs';
 import { QUARANTINE_PATH } from './quarantine.mjs';
@@ -828,11 +828,11 @@ export async function runPullRequestQueue(r) {
       const noSignoff = Boolean(delegatedBy) && !state.owner_signoff;
       const holds = waits || noSignoff || unverified.length > 0 || scope.waits.length > 0;
       let approved = holds && approvalHolds(dir, ps, pr.number, head);
-      // A delegated approval holds only while its delegation does (HITLD-872): one whose entry
-      // was removed, or whose last day passed, since it was given is dropped, and the pull request
-      // waits for the owner's own yes.
+      // A delegated approval holds only while its delegation covers the pull request (HITLD-872):
+      // one whose entry was removed, narrowed past these files or let end since it was given is
+      // dropped, and the pull request waits for the owner's own yes.
       const lapsed = ps.approval?.delegated_by
-        ? delegationUnusable(r.policy, ps.approval.delegated_by, now())
+        ? delegationLapsed(r.policy, ps.approval.delegated_by, changed, now())
         : null;
       if (approved && lapsed) {
         delete ps.approval;

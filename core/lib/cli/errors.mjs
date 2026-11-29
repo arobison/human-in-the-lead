@@ -143,7 +143,7 @@ export const ERROR_CODES = Object.freeze({
     'The named checks have not all passed on the head yet; run it again once they have. Nothing was merged.',
   'checks-failed': 'A named check failed on the head. Nothing was merged.',
   'no-signoff':
-    "No delegation of the owner's or no sign-off of theirs is known for a merge without asking; put it to the owner. Nothing was merged.",
+    "No delegation of the owner's or no sign-off of theirs is known for a merge without asking, or no sign-off of theirs is recorded for a delegated approval to carry (it carries only the one the owner's own latest approval recorded); put it to the owner. Nothing was merged or approved.",
   'no-delegation':
     "No entry of merge.pull_request.delegated_approvals names that decision: the owner sets a delegation's areas and end date; put the pull request to the owner. Nothing was approved.",
   'delegation-expired':
