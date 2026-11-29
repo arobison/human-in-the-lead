@@ -6,11 +6,12 @@
 // JSON file (--file), because the command-line parser takes only flat options. An MCP tool takes
 // the same text.
 
-import { readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { resolveIdentity } from '../../run/identity.mjs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { executorSignal } from '../executor.mjs';
-import { loadPolicy, findRepoRoot } from '../../policy/policy.mjs';
+import { canonicalJson, loadPolicy, findRepoRoot } from '../../policy/policy.mjs';
+import { renderAllow, settingsText, settingsWith } from '../../rights/preauthorized.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { diskCheck } from '../../machine/disk.mjs';
@@ -823,6 +824,81 @@ export function makeCommands({ openTracker }) {
         ok: true,
         question: conflictQuestion(jsonInput(input, 'conflict', ctx)),
       }),
+    },
+    {
+      name: 'rights settings',
+      summary:
+        'Check the committed .claude/settings.json permissions.allow against policy rights.preauthorized, each command only with its owner decision; --write renders it',
+      built_by: 'e',
+      args: [
+        {
+          name: 'write',
+          type: 'boolean',
+          description:
+            "Write the rendered permissions.allow into this checkout's .claude/settings.json, every other key kept",
+        },
+      ],
+      run: async (input, ctx) => {
+        // The list is this checkout's policy: a branch that changes it is the policy pull request.
+        // The decisions behind it are read from the owner's checkout, with the owner's reversals, so
+        // a branch cannot authorize a command with a decision it writes itself.
+        const root = findRepoRoot(ctx.cwd) ?? ctx.cwd;
+        const here = loadPolicy({ cwd: root });
+        if (!here.policy)
+          return { ok: false, error: 'policy', path: here.path, errors: here.errors };
+        const o = await open(ctx, { tracker: true });
+        if (o.failure) return o.failure;
+        /** @type {Set<string>} */
+        let reversed = new Set();
+        let reversals = 'read';
+        try {
+          reversed = new Set(
+            readTrustEvents(o.deps.store)
+              .filter((e) => e.kind === 'reversal' && typeof e.subject === 'string')
+              .map((e) => String(e.subject)),
+          );
+        } catch {
+          reversals = 'unread';
+        }
+        const decisionOf = (/** @type {string} */ id) => {
+          try {
+            return /** @type {Record<string, unknown> | null} */ (o.deps.tracker.get(id) ?? null);
+          } catch {
+            return null;
+          }
+        };
+        const { allow, authorized, refused } = renderAllow(here.policy, decisionOf, reversed);
+        const path = resolve(root, '.claude', 'settings.json');
+        /** @type {Record<string, any>} */
+        let settings = {};
+        try {
+          settings = JSON.parse(readFileSync(path, 'utf8'));
+        } catch (e) {
+          if (/** @type {NodeJS.ErrnoException} */ (e).code !== 'ENOENT') {
+            return {
+              ok: false,
+              error: 'settings',
+              message: `${path} does not read as JSON: ${/** @type {Error} */ (e).message}`,
+            };
+          }
+        }
+        const rendered = settingsWith(settings, allow);
+        const current = canonicalJson(rendered) === canonicalJson(settings);
+        const found = { path, allow, authorized, refused, reversals };
+        if (current) return { ok: true, current: true, ...found };
+        if (input.write === true) {
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, settingsText(rendered));
+          return { ok: true, current: true, written: true, ...found };
+        }
+        return {
+          ok: false,
+          error: 'settings',
+          message: `${path} permissions.allow is not what policy rights.preauthorized renders (was ${JSON.stringify(settings.permissions?.allow ?? [])}); render it with hitld rights settings --write and commit both in one policy pull request`,
+          current: false,
+          ...found,
+        };
+      },
     },
   ];
   // Decisions are the owner's (Q21, owner 2026-11-14: answers come only from the owner's own turns

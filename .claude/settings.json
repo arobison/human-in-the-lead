@@ -64,5 +64,13 @@
         ]
       }
     ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(hitld merge)",
+      "Bash(hitld store pull)",
+      "Bash(hitld store push)",
+      "Bash(hitld store status)"
+    ]
   }
 }
