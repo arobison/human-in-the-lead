@@ -162,6 +162,8 @@ export function renderBrief({
     `Claim with ${prefix} hitld work claim ${id} --dispatch ${dispatch} --branch ${branch}${reportAt > 0 ? ` --budget-tokens ${reportAt}` : ''}.`,
     `Close last with ${prefix} hitld work close ${id} --report-file <file holding your report>: the`,
     'closing commit is your report, and it is what is recorded; any message you send is only a wake.',
+    // HITLD-1001: the dco check refuses an agent commit with neither trailer.
+    'Every commit you make carries the Work-Item, Dispatch and Agent-Role trailers, or the dco check refuses the pull request, and a pushed commit cannot be fixed by a later one; the Agent-Model and Agent-Effort trailers hold the values you are given even where your own rules bar model names in commits (a model trailer is not a model name in prose).',
     'Pass a question to hitld rights who and hitld precedent match as a JSON file with --file <path>,',
     'never as inline JSON: the guard reads words in inline JSON as commands.',
     'The commit line is exactly `commit: <full sha> (branch <name>)`, with nothing after the closing',

@@ -148,6 +148,15 @@ export const readCommits = (repo, from, to) => {
   return parse(git(repo, args));
 };
 
+/**
+ * The commits reachable from `to` and from none of `not`, oldest first: a branch's own commits,
+ * read against the refs of the main branch it was cut from (HITLD-1001).
+ * @param {string} repo @param {string} to @param {string[]} not
+ * @returns {Commit[]}
+ */
+export const readBranchCommits = (repo, to, not) =>
+  parse(git(repo, ['log', '--reverse', `--format=${FORMAT}`, to, '--not', ...not, '--']));
+
 /** @param {{ findings: Finding[], exempt: string[], checked: number }} r @param {Mode} mode */
 export const formatReport = (r, mode) => {
   const lines = [

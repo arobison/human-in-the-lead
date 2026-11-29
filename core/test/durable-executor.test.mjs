@@ -259,7 +259,7 @@ hitld('work', 'claim', 'W-4', '--dispatch', process.env.HITLD_DISPATCH, '--branc
 mkdirSync('src', { recursive: true });
 writeFileSync('src/w-4.js', 'export const x = 1;\\n');
 run('git', ['add', 'src/w-4.js']);
-run('git', ['commit', '-q', '-m', 'work on W-4']);
+run('git', ['commit', '-q', '-m', 'work on W-4', '-m', 'Work-Item: W-4\\nDispatch: ' + process.env.HITLD_DISPATCH + '\\nAgent-Role: executor']);
 writeFileSync(${JSON.stringify(join(bin, 'report.txt'))}, ${JSON.stringify(
       report({ item: 'W-4', sha: 'pending', branch }),
     )});
