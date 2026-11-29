@@ -252,7 +252,7 @@ function setup(o = {}) {
   const scope = (
     /** @type {string} */ name,
     /** @type {Record<string, string>} */ files,
-    /** @type {{ claimed?: string | null, dispatch?: string | null }} */ c = {},
+    /** @type {{ claimed?: string | null, dispatch?: string | null, events?: Record<string, any>[], asked?: Record<string, any> }} */ c = {},
   ) => {
     branch(name, files);
     const head = git(root, 'rev-parse', name);
@@ -263,9 +263,9 @@ function setup(o = {}) {
       paths: Object.keys(files),
       claimed: c.claimed ?? null,
       dispatch: c.dispatch ?? null,
-      events: ANSWERS,
+      events: c.events ?? ANSWERS,
       layout: LAYOUT,
-      asked: (id) => (id === 'D-2' ? D2_ASKED : null),
+      asked: (id) => (c.asked ?? { 'D-2': D2_ASKED })[id] ?? null,
     });
     return {
       waits: r.waits.map((x) => x.path),
@@ -365,6 +365,34 @@ test('an added decision: a field of any kind beyond the file the rights flow wri
     }
     const ok = t.scope('x/none', { [D2_PATH]: choice });
     assert.deepEqual(ok.waits, []);
+  } finally {
+    t.done();
+  }
+});
+
+test('the answer is written again from the recorded text: an answered event with no text, or a file answer other than the text, waits; an ask record with no deciders waits', () => {
+  const t = setup();
+  try {
+    const noText = [{ event: 'answered', decision: 'D-1', at: AT }];
+    const a = t.scope(
+      'n/no-text',
+      { 'work/items/D-1.md': decision('D-1', answered('A. Yes')) },
+      {
+        events: noText,
+      },
+    );
+    assert.deepEqual(a.waits, ['work/items/D-1.md']);
+    assert.match(a.why[0], /no answer to it with its text is recorded/);
+    const other = t.scope('n/other-text', {
+      'work/items/D-1.md': decision('D-1', answered('B. No')),
+    });
+    assert.deepEqual(other.waits, ['work/items/D-1.md']);
+    assert.match(other.why[0], /its answer is not what answering it writes/);
+    // An ask record from before the deciders were recorded: it waits, saying why, and nothing throws.
+    const { deciders: _, ...old } = D2_ASKED;
+    const r = t.scope('n/old-record', { [D2_PATH]: recordedChoice() }, { asked: { 'D-2': old } });
+    assert.deepEqual(r.waits, [D2_PATH]);
+    assert.match(r.why[0], /the ask record names no deciders/);
   } finally {
     t.done();
   }

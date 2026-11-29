@@ -274,6 +274,9 @@ export function onlyAnswered(before, after, events) {
   const hit = events.find(
     (e) => e.event === 'answered' && e.decision === String(a.id) && e.at === a.answered_at,
   );
+  // The answer is written again from the ledger's text, never taken from the file: an answered
+  // event that holds no text cannot be checked, and waits.
+  if (!hit || typeof hit.text !== 'string') return 'no answer to it with its text is recorded';
   const deciders = String(b.decider ?? '')
     .split(',')
     .map((x) => x.trim())
@@ -283,13 +286,13 @@ export function onlyAnswered(before, after, events) {
   const patch =
     a.answered_via === 'default'
       ? // A default applied (rights sweep): no one answered.
-        { answer: a.answer, answered_at: a.answered_at, answered_via: 'default' }
+        { answer: hit.text, answered_at: a.answered_at, answered_via: 'default' }
       : answeredFields({
-          answer: a.answer,
+          answer: hit.text,
           at: a.answered_at,
           via: typeof a.answered_via === 'string' ? a.answered_via : null,
           by,
-          precedent: hit ? madePrecedent(hit) : null,
+          precedent: madePrecedent(hit),
         });
   const expected = withChanges(withChanges(b, patch), transitionChanges('decision', 'done', null));
   const off = differing(expected, a);
@@ -337,6 +340,10 @@ export function notTheRecordedChoice(o) {
   }
   if (!rec.title || !rec.question || !rec.context || !rec.options || !rec.recommendation) {
     return 'the ask record does not hold the whole question';
+  }
+  // An ask record from before the deciders were recorded cannot be written again.
+  if (!Array.isArray(rec.deciders) || !rec.deciders.every((d) => typeof d === 'string')) {
+    return 'the ask record names no deciders';
   }
   const hit = recordedAnswer(o.events, o.id);
   if (!hit || typeof hit.text !== 'string' || typeof hit.at !== 'string') {
