@@ -6,6 +6,7 @@ state: planned
 created: 2026-11-24
 project: HITLD-15
 constraint_of: [HITLD-404 c?]
+source_issue: 526
 ---
 
 ## Done when
