@@ -22,7 +22,11 @@
 //                when merge.pull_request.delegated_by names the owner's decision that delegated
 //                it, the squash carries the owner's sign-off (the one their latest approval gave)
 //                and a Delegated-by trailer naming that decision, and with no sign-off known yet
-//                it waits for the owner instead
+//                it waits for the owner instead. In the tracker, one merged without the owner may
+//                change only its own item's claim and close keys (an allow-list), a decision by
+//                its recorded answer, and a decision the rights flow's writer makes from its ask
+//                record: anything else there waits, and an item promoted out of proposed sends it
+//                back (HITLD-871)
 //   6. update    a green branch behind main is brought up to date: main merged in (never a rebase,
 //                never a force-push), generated files rebuilt and committed, pushed, and checked
 //                again; a conflict goes back to the executor. An approval holds across the queue's
@@ -51,7 +55,7 @@ import { STRICT, checkCommits, isTermRefusal } from '../guard/classification.mjs
 import { findTerms, matchMessage } from '../guard/private-terms.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
-import { unverifiedAnswers } from './answers.mjs';
+import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
 import { dependencyChanges, dependencySetupMessage, worktreeSetup } from '../env/setup-gap.mjs';
 import { areasOf, dependencyFileNames, waitsForOwner } from './owner.mjs';
 import { QUARANTINE_PATH } from './quarantine.mjs';
@@ -86,6 +90,12 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *   answer merges without asking only when one of them records it (answers.mjs); none, none does
  * @property {string | null} [delegatedBy] merge.pull_request.delegated_by: the owner's decision that
  *   delegated merging, without asking, the pull requests that do not wait for them
+ * @property {string} [workDir] the tracker's folder: what a merge without the owner may change in it
+ *   is held to the branch's own item (delegatedTrackerScope, HITLD-871); 'work' when not given
+ * @property {(id: string) => import('../rights/flow.mjs').AskedRecord | null} [asked] a decision's
+ *   ask record when the ledger records it asked: an added decision true to it is a recorded choice
+ * @property {import('../tracker/files/config.mjs').Layout | null} [layout] the tracker's layout,
+ *   which an added decision's file is written again with to check it; without it one waits
  *
  * @typedef {{ number: number, head: string, signed_off_by: string, at: string, by: string,
  *   presented_at?: string, as_presented?: boolean, ahead?: string }} Approval the owner's approval
@@ -116,16 +126,18 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *
  * @typedef {{ item: string, branch: string, number: number, url: string, head: string, changed: string[],
  *   checks: string[], dispatch?: string, no_signoff?: true, links?: string[],
- *   answer_unverified?: { decision: string, path: string, why: string }[] }} Presented no_signoff: it
+ *   answer_unverified?: { decision: string, path: string, why: string }[],
+ *   outside_claim?: import('./answers.mjs').ScopeFinding[] }} Presented no_signoff: it
  *   would merge under the owner's delegation, but no sign-off of theirs is known yet; links: the
  *   symbolic links it adds, changes or removes, which make it wait; answer_unverified: the decision
- *   answers it changes that no recorded answer matches, which make it wait
+ *   answers it changes that no recorded answer matches, which make it wait; outside_claim: the
+ *   tracker files it changes beyond its own item and recorded answers (HITLD-871), which make it wait
  * @typedef {{ item: string, branch: string, number: number, url: string, commit: string, signed_off: boolean,
  *   changed: string[], approval: { at: string, presented_at: string | null, as_presented: boolean } | null,
  *   delegated_by: string | null, dispatch?: string }} PullMerged approval: the owner's, when they
  *   approved it; delegated_by: the decision it was merged under without asking, with the owner's sign-off
  * @typedef {{ item: string, branch: string, reason: 'conflict' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine'
- *   | 'not_closed' | 'publish' | 'setup' | 'checks' | 'missing' | 'needs_rejected', files?: string[], checks?: Check[],
+ *   | 'not_closed' | 'publish' | 'setup' | 'checks' | 'missing' | 'needs_rejected' | 'owner_state', files?: string[], checks?: Check[],
  *   output?: string, message?: string, number?: number, url?: string, dispatch?: string }} PullRejected
  * @typedef {{ item: string, branch: string, number: number, url: string, head: string, checks: string[],
  *   waited_ms: number, dispatch?: string }} PullWaiting a pull request whose named checks have not all finished
@@ -240,7 +252,8 @@ export function changedFiles(dir, main, head) {
  * conditional check unless every changed file matches its unless_only globs (a check CI reports
  * only for some changes, such as the code scanning result for code CodeQL analyzes). An empty
  * change waits for them all.
- * @param {string[]} paths @param {PullSettings} s @returns {string[]}
+ * @param {string[]} paths @param {Pick<PullSettings, 'checks' | 'conditionalChecks'>} s
+ * @returns {string[]}
  */
 export function checksFor(paths, s) {
   const extra = (s.conditionalChecks ?? [])
@@ -376,8 +389,9 @@ export function classificationRejection(item, refused, terms) {
  * The squash commit's message: the trailers the branch's own commits carry (the queue's updates
  * aside), the item's at least, and the owner's sign-off when they approved it or when the merge
  * was delegated; a delegated one adds a Delegated-by trailer naming the owner's decision.
- * @param {{ dir: string, base: string, head: string, item: string, signedOffBy?: string | null,
- *   delegatedBy?: string | null }} o
+ * @param {{ dir: string, base: string, head: string, item: string | null, signedOffBy?: string | null,
+ *   delegatedBy?: string | null }} o item: null for a branch no dispatch claimed (a tracker-only
+ *   pull request), which then gets no Work-Item of its own
  */
 export function squashMessage(o) {
   const raw = git(o.dir, [
@@ -396,7 +410,7 @@ export function squashMessage(o) {
       if (m && values && !values.includes(m[2])) values.push(m[2]);
     }
   }
-  if (!found.get('Work-Item')?.length) found.set('Work-Item', [o.item]);
+  if (!found.get('Work-Item')?.length && o.item) found.set('Work-Item', [o.item]);
   const lines = [...found].flatMap(([k, vs]) => vs.map((v) => `${k}: ${v}`));
   if (o.signedOffBy) lines.push(`Signed-off-by: ${o.signedOffBy}`);
   if (o.signedOffBy && o.delegatedBy) lines.push(`Delegated-by: ${o.delegatedBy}`);
@@ -456,7 +470,9 @@ export function aheadHolds(dir, a, number, head, main) {
  * this clone's main is fast-forwarded to it (bringUpToMain).
  * @param {{ repoRoot: string, entries: Entry[], settings: PullSettings, policy: Record<string, any>,
  *   github: GitHub, state: PullQueueState, evidence?: (item: string) => string[],
- *   exec?: Exec, now?: () => Date }} r
+ *   exec?: Exec, now?: () => Date, owns?: (branch: string) => boolean }} r owns: whether a branch is
+ *   the queue's (a dispatch's, queueBranch); an approval recorded ahead for one that is not (an
+ *   item-less publish branch) is never dropped here. Every branch when not given
  */
 export async function runPullRequestQueue(r) {
   const s = r.settings;
@@ -553,7 +569,10 @@ export async function runPullRequestQueue(r) {
   const presented = [];
   if (!r.entries.length) {
     state.presented = null;
-    for (const b of Object.keys(approvedAhead)) expire(b, 'nothing_waiting');
+    // Only the queue's own branches: an item-less publish branch's approval is hitld merge
+    // --tracker-only's to use, and a pass with nothing waiting does not drop it (HITLD-871).
+    const owns = r.owns ?? (() => true);
+    for (const b of Object.keys(approvedAhead)) if (owns(b)) expire(b, 'nothing_waiting');
     return result;
   }
 
@@ -759,9 +778,39 @@ export async function runPullRequestQueue(r) {
         !waits && owner
           ? unverifiedAnswers({ dir, base, head, paths: changed, events: s.answers ?? [] })
           : [];
+      // In the tracker, a merge without the owner changes only the branch's own item, and a
+      // decision only by its recorded answer; anything else waits, and a promotion out of
+      // proposed is refused (HITLD-871).
+      const scope =
+        !waits && owner
+          ? delegatedTrackerScope({
+              dir,
+              base,
+              head,
+              paths: changed,
+              workDir: s.workDir,
+              claimed: e.item,
+              dispatch: e.dispatch ?? null,
+              unverified: unverified.map((x) => x.path),
+              events: s.answers ?? [],
+              layout: s.layout ?? null,
+              ...(s.asked ? { asked: s.asked } : {}),
+            })
+          : { waits: [], refused: [] };
+      if (scope.refused.length) {
+        reject(e, {
+          reason: 'owner_state',
+          files: scope.refused.map((x) => x.path),
+          output: scope.refused.map((x) => x.why).join('\n'),
+          number: pr.number,
+          url: pr.url,
+          message: `Your branch makes a change in the tracker that only the owner's decision makes: ${scope.refused.map((x) => x.why).join('; ')}. Take it out of the branch; if the item should be promoted, say so under questions.`,
+        });
+        continue;
+      }
       const delegatedBy = !waits && owner ? (s.delegatedBy ?? null) : null;
       const noSignoff = Boolean(delegatedBy) && !state.owner_signoff;
-      const holds = waits || noSignoff || unverified.length > 0;
+      const holds = waits || noSignoff || unverified.length > 0 || scope.waits.length > 0;
       let approved = holds && approvalHolds(dir, ps, pr.number, head);
       // An approval given before this point (HITLD-821) is used here, where the queue would put
       // the pull request to the owner, once: applied to this head, or dropped.
@@ -791,6 +840,7 @@ export async function runPullRequestQueue(r) {
           ...(diff.links.length ? { links: diff.links } : {}),
           ...(noSignoff ? { no_signoff: /** @type {const} */ (true) } : {}),
           ...(unverified.length ? { answer_unverified: unverified } : {}),
+          ...(scope.waits.length ? { outside_claim: scope.waits } : {}),
         };
         presented.push(shown);
         result.awaiting_owner.push(shown);

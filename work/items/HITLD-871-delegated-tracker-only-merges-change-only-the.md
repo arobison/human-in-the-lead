@@ -2,10 +2,12 @@
 id: HITLD-871
 title: Delegated tracker-only merges serve only item-less publish branches and share the queue's checks, approval and ledger writes
 kind: work
-state: planned
+state: done
 created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M88NC0G604RHSV
+release_note: "`hitld merge --tracker-only <pull request>`, the chief of staff's, merges an item-less `work publish` pull request after the queue's guards and refuses a branch with a live dispatch; under the owner's delegation it merges recorded answers and recorded choices, and anything else waits for the owner's yes, recorded with `hitld merge approve` for that head."
 ---
 
 ## Why
