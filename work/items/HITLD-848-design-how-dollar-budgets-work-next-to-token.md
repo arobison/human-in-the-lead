@@ -22,3 +22,9 @@ Budgets today are tokens (the run scope's `budget_tokens`, the per-dispatch cap 
 ## Moved out of rc.2 on 2026-11-22
 
 Moved from Consumer live (HITLD-67) on the owner's decision HITLD-874, after the plan review found rc.2 could not converge. It keeps its other milestone links.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+Later, needs the cloud probe (HITLD-165): a learned `k` (plan percent per cost unit) from usage readings against the ledger's cost; the gate refuses a start whose cap times `k` is above `dispatch.max_headroom_share` (0.25) of the headroom above the reserve; at quota STOP in-flight executors wrap. Aside: design 12.5 says the reserve is 25% and the schema says 0.1; reconcile that.
+
+Checked: searched work/items for the same change before amending; no duplicate.

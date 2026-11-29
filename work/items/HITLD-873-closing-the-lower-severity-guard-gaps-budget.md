@@ -25,3 +25,9 @@ Lower-severity guard gaps from the trust-boundary review (T7 to T9): the budget 
 Findings T7, T8 and T9. Do after HITLD-867 to 870.
 
 Moved from rc.2 to rc.3 by the owner's cut-line decision HITLD-974 (2026-11-23).
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+The pinned closing reader and the private-term check before a push gate the wrap hook's push (HITLD-1076).
+
+Checked: searched work/items for the same change before amending; no duplicate.

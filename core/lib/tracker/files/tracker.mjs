@@ -170,7 +170,7 @@ const letter = (i) => String.fromCharCode(65 + i);
  * recorded in the front matter.
  * @param {Record<string, any>} d @returns {string}
  */
-function decisionBody(d) {
+export function decisionBody(d) {
   const out = ['', '## Question', ''];
   if (d.question) out.push(String(d.question), '');
   if (d.context) out.push(String(d.context), '');
@@ -206,6 +206,80 @@ function decisionBody(d) {
   }
   out.push('## Answer', '', 'Recorded in the front matter once answered.', '');
   return out.join('\n');
+}
+
+/**
+ * A new entity's file, from its draft, as createEntity writes it before its ID is given: the
+ * stored front matter and the body. Pure: the checks on the draft and the ID are createEntity's.
+ * A merge checks a decision a branch adds against the file this writes from the decision's ask
+ * record (HITLD-871).
+ * @param {Record<string, any>} draft @param {Layout} layout @param {string} created YYYY-MM-DD
+ * @returns {{ data: Record<string, unknown>, body: string }}
+ */
+export function draftStored(draft, layout, created) {
+  const kind = String(draft.kind ?? 'work');
+  const isMilestone = MILESTONE_KINDS.includes(kind);
+  const state = String(draft.state ?? (isMilestone ? 'proposed' : 'planned'));
+  /** @type {Record<string, unknown>} */
+  const fields = {
+    title: String(draft.title).trim(),
+    kind,
+    state,
+    parent: draft.parent,
+    needs: isMilestone ? undefined : list(draft.needs),
+    constraints: isMilestone ? list(draft.constraints ?? draft.needs) : undefined,
+    constraint_of: list(draft.constraint_of),
+    outcome: isMilestone ? draft.outcome : undefined,
+    appetite_tokens:
+      isMilestone || kind === 'project' ? (draft.appetite_tokens ?? undefined) : undefined,
+    waiting_on: kind === 'external' ? draft.waiting_on : undefined,
+    decider: kind === 'decision' ? (draft.decider ?? 'owner') : undefined,
+    // Without an owner key, the owner is accountable: the default is not written.
+    owner: draft.owner,
+    plan: kind === 'project' ? draft.plan : undefined,
+    created,
+  };
+  if (kind === 'project') {
+    for (const k of SHAPING_KEYS) if (draft[k] !== undefined) fields[k] = draft[k];
+  }
+  for (const k of layout.optionalKeys) if (draft[k] !== undefined) fields[k] = draft[k];
+  for (const f of layout.fields) if (draft[f.name] !== undefined) fields[f.name] = draft[f.name];
+  const { stored: data, unsupported } = toStored(
+    Object.fromEntries(
+      Object.entries(fields).filter(
+        ([, v]) => v !== undefined && !(Array.isArray(v) && v.length === 0),
+      ),
+    ),
+    kind,
+    layout,
+  );
+  if (unsupported.length) {
+    throw new Error(
+      `this tracker's file format has no key for ${unsupported.join(', ')} on a ${kind}`,
+    );
+  }
+  const body =
+    typeof draft.body === 'string'
+      ? draft.body
+      : kind === 'decision' && draft.question
+        ? decisionBody(draft)
+        : BODY[kind];
+  return { data, body };
+}
+
+/**
+ * What a state change writes on an item's file (transition): the state, the reason a drop gives
+ * (any other change clears it), and, back to planned, no claimant. The checks are transition's.
+ * @param {string} kind @param {string} to @param {string | null | undefined} reason
+ * @returns {Record<string, unknown>}
+ */
+export function transitionChanges(kind, to, reason) {
+  /** @type {Record<string, unknown>} */
+  const changes = { state: to };
+  if (to === 'dropped') changes.reason = String(reason).trim();
+  else changes.reason = null;
+  if (to === 'planned' && kind === 'work') changes.claimed_by = null;
+  return changes;
 }
 
 /** Today as YYYY-MM-DD in local time. */
@@ -570,11 +644,7 @@ export function openTracker({
           );
         }
       }
-      /** @type {Record<string, unknown>} */
-      const changes = { state: to };
-      if (to === 'dropped') changes.reason = String(reason).trim();
-      else changes.reason = null;
-      if (to === 'planned' && kind === 'work') changes.claimed_by = null;
+      const changes = transitionChanges(kind, to, reason);
       void via; // the file records the state; the commit that carries it is the caller's
       return rewrite(it, changes);
     },
@@ -702,51 +772,7 @@ export function openTracker({
           `this tracker's file format has no "opened_from" link (turn on opened_from in tracker.json optional_keys), so an item opened from ${list(draft.opened_from).join(', ')} cannot be written here`,
         );
       }
-      /** @type {Record<string, unknown>} */
-      const fields = {
-        title: String(draft.title).trim(),
-        kind,
-        state,
-        parent: draft.parent,
-        needs: isMilestone ? undefined : list(draft.needs),
-        constraints: isMilestone ? list(draft.constraints ?? draft.needs) : undefined,
-        constraint_of: list(draft.constraint_of),
-        outcome: isMilestone ? draft.outcome : undefined,
-        appetite_tokens:
-          isMilestone || kind === 'project' ? (draft.appetite_tokens ?? undefined) : undefined,
-        waiting_on: kind === 'external' ? draft.waiting_on : undefined,
-        decider: kind === 'decision' ? (draft.decider ?? 'owner') : undefined,
-        // Without an owner key, the owner is accountable: the default is not written.
-        owner: draft.owner,
-        plan: kind === 'project' ? draft.plan : undefined,
-        created: today(),
-      };
-      if (kind === 'project') {
-        for (const k of SHAPING_KEYS) if (draft[k] !== undefined) fields[k] = draft[k];
-      }
-      for (const k of layout.optionalKeys) if (draft[k] !== undefined) fields[k] = draft[k];
-      for (const f of layout.fields)
-        if (draft[f.name] !== undefined) fields[f.name] = draft[f.name];
-      const { stored: data, unsupported } = toStored(
-        Object.fromEntries(
-          Object.entries(fields).filter(
-            ([, v]) => v !== undefined && !(Array.isArray(v) && v.length === 0),
-          ),
-        ),
-        kind,
-        layout,
-      );
-      if (unsupported.length) {
-        throw new Error(
-          `this tracker's file format has no key for ${unsupported.join(', ')} on a ${kind}`,
-        );
-      }
-      const body =
-        typeof draft.body === 'string'
-          ? draft.body
-          : kind === 'decision' && draft.question
-            ? decisionBody(draft)
-            : BODY[kind];
+      const { data, body } = draftStored(draft, layout, today());
       const slug = slugify(String(draft.title));
       const folder = layout.folders[FOLDER_GROUP[/** @type {keyof typeof FOLDER_GROUP} */ (kind)]];
       const before = checkItems(read(), layout, { root });

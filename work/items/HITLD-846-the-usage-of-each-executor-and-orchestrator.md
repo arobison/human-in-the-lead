@@ -22,3 +22,9 @@ On 2026-11-22 the owner asked whether dollars can be shown beside tokens. The le
 ## Moved out of rc.2 on 2026-11-22
 
 Moved from Consumer live (HITLD-67) on the owner's decision HITLD-874, after the plan review found rc.2 could not converge. It keeps its other milestone links.
+
+## Amended 2026-11-29 (HITLD-1076 design, decision HITLD-1121)
+
+rc.3: the hook and reconcile count cost from `pricing.models` and the record's `cost_usd`, the record wins, and a drift over 10% flags the price table. Interactive `dispatch complete` refuses a typed figure without `--typed-reason`, and the chief of staff passes the session record at every report.
+
+Checked: searched work/items for the same change before amending; no duplicate.
