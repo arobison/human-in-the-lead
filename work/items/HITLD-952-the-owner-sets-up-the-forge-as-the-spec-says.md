@@ -26,9 +26,11 @@ The owner does these in order, each recorded here as done with its date; the way
 9. Ruleset C on all branches except `hitld/**`, `dependabot/**` and `main`: restrict creations, updates and deletions, block force pushes. Ruleset D on `hitld/**`: block force pushes, no bypass.
 10. Tag ruleset on `v*`: restrict creations, updates and deletions, block force pushes; bypass `hitld-release` only. Do this after the release workflow change (HITLD-888) has merged.
 11. `release` environment: required reviewer is the owner, admin bypass off, branch `main` only.
-12. Issue executor credentials from `hitld-executor` and run the proof: a push to main, a tag push, a pull request merge and a workflow change are each refused with an executor credential, and a push to its own `hitld/` branch is accepted; the results are recorded here and in HITLD-867 and 888.
+12. Issue executor credentials from `hitld-executor` and run the proof: a push to main, a tag push, a pull request merge and a workflow change are each refused with an executor credential, and a push to its own `hitld/` branch is accepted; the results are recorded here and in HITLD-867 and 888. The proof also makes a merge, an approval and a file-API commit to `main` through the GitHub MCP tools (`merge_pull_request`, `pull_request_review_write`, `create_or_update_file`, `push_files`) with the credential a cloud executor session actually carries, and each is refused (HITLD-1073 found the guard stops none of these; the forge is the outer wall).
 - `npm run check`, the offline eval gate and `hitld work check` pass.
 
 ## Notes
 
 From the Fable forge-enforcement spec (2026-11-22) and the owner's walk-through decisions HITLD-944 to 951. Several settings are guesses about GitHub behavior on a user-owned repository (push rulesets by path, the bypass picker listing an App, an App's merge counting as an update, signed squash merges): each is confirmed in the UI at its step and the item records which held. The owner-side item; code is HITLD-953 to 956.
+
+Checked: searched work/items for merge_pull_request, enable_pr_auto_merge and tool deny rules; HITLD-1073 (pull request 724) is the source, and the deny rules and guard file-tool rules are filed as HITLD-1146 and HITLD-1147.
