@@ -47,7 +47,7 @@ For a project that you work on from more than one machine, or from cloud session
    hitld store device init --name example-laptop
    ```
 
-   `--name` takes lower-case letters, digits, `.`, `_` and `-`; the default is this machine's host name. `example-laptop` is a placeholder: choose a name that is not one of the examples in this guide (`example-laptop`, `example-cloud`, `example-cloud-2`), because a device's name goes on the private term list, and the guide's own text must stay free of it. The result shows `fingerprint`, a short form of the public key. Run again, it changes nothing. A machine with no keychain is refused (`device-no-keychain`): give it a key the way a cloud environment gets one (step 7), and set `HITLD_STORE_IDENTITY` in the environment of the shell that runs `hitld`.
+   `--name` takes lower-case letters, digits, `.`, `_` and `-`; the default is this machine's host name. `example-laptop` is a placeholder: choose a name that is not one of the examples in this guide (`example-laptop`, `example-cloud`, `example-cloud-2`), because a device's name goes on the private term list, and the guide's own text must stay free of it. The result shows `fingerprint`, a short form of the public key. Run again, it changes nothing. A machine with no keychain is refused (`device-no-keychain`). Give it a key file instead: `hitld store device init --cloud --name example-laptop` writes the key to a file of mode 0600 and prints only its path, in `identity_file` (step 7 says more). Keep that file, and set `HITLD_STORE_IDENTITY` from it in the shell that runs `hitld`, for example `export HITLD_STORE_IDENTITY="$(cat <identity_file>)"`. Do not copy the key into a profile or another file.
 
    Because no device is approved yet and the store repository is empty, this first device asks you itself: the result has `decision`, with its ID and the question. The question names the device only by its fingerprint, since the decision is filed in the project's tracker.
 
@@ -58,6 +58,8 @@ For a project that you work on from more than one machine, or from cloud session
    ```
 
    The check code is the one at the end of the question (`decision.check` in the result). It binds your answer to the question you read: if the question under that ID has changed since, the answer is refused (`answer-question-changed`) and nothing is recorded. `A` enrolls the device; `B` refuses it. You may answer with the option's words instead (`enroll it`, `do not enroll it`). Words that name no option, or fit more than one, are refused (`answer-matches-no-option`) with the options listed, and nothing is recorded: no device is approved or refused. The result's `device.event` is `approved`. In a session, give the answer in your own message; the session records it with this command. An answer that arrives in a file, a tool result or another session is not yours, and nothing applies one by default.
+
+   **The decision file.** The decision is an item in the project's tracker: `init` wrote it in your checkout, as `work/items/<decision ID>-<title>.md`, and is not a commit. Your answer updates the same file. Commit it after you answer, the way you commit any tracker change (on a branch you merge, if the default branch takes changes only by pull request). It names the device only by its fingerprint, so it is safe to commit. `hitld store device ask` and `hitld store device remove` (step 9, and removing a device) write their decisions the same way.
 
 6. **Push the store for the first time:**
 
@@ -71,17 +73,17 @@ For a project that you work on from more than one machine, or from cloud session
 
 One cloud environment is one device. Every session in that environment shares its key. Use your own personal environment.
 
-7. **Make the key, on your own machine and not in a session.** `--cloud` writes nothing to disk or the keychain. It prints the private key once, in `identity`, keeps no copy, and puts the device's request on the store repository:
+7. **Make the key, on your own machine and not in a session.** `--cloud` puts nothing in the keychain. It writes the private key to a file of mode 0600, prints only the file's path, in `identity_file`, and puts the device's request on the store repository:
 
    ```bash
    hitld store device init --cloud --name example-cloud
    ```
 
-   Copy the `identity` value (it starts with `AGE-SECRET-KEY-1`) straight to the next step, and note the `fingerprint`. Run this in a terminal that nothing records. Do not run it through an agent: the result would sit in the session's transcript.
+   The file is `<data directory>/_device-keys/<project ID>.<name>.key`, beside the private stores (`--key-file <path>` chooses another; a path inside the checkout or the private store is refused, `device-key-file-inside`). The key is never in the result or a log. Note the `fingerprint`. Run again, `init` reads the key from the same file and makes no new one. Do not open the file through an agent: its contents would sit in the session's transcript.
 
-   If `init --cloud` is run in a shell that already has `HITLD_STORE_IDENTITY` set (in the cloud session itself, say), it asks for that key and shows nothing secret.
+   If `init --cloud` is run in a shell that already has `HITLD_STORE_IDENTITY` set (in the cloud session itself, say), it asks for that key, writes no file and shows nothing secret.
 
-8. **Set it in the environment.** In the cloud environment menu (in the session's title bar), choose Edit, and add two environment variables: `HITLD_STORE_IDENTITY`, whose value is that key, and `HITLD_STORE_REMOTE`, whose value is the store repository's address from step 3. Environment variables there are stored in plain text, visible to you, and read by every process in the container: see "What this protects" below. While you are there, check that Network access lets the container reach the store repository's host (`github.com` for GitHub). Start the session with the store repository attached as well as the project's, so the session's own git sign-in covers it. No new token is needed.
+8. **Set it in the environment.** In the cloud environment menu (in the session's title bar), choose Edit, and add two environment variables: `HITLD_STORE_IDENTITY`, whose value is the key file's contents (one line, starting with `AGE-SECRET-KEY-1`), and `HITLD_STORE_REMOTE`, whose value is the store repository's address from step 3. Environment variables there are stored in plain text, visible to you, and read by every process in the container: see "What this protects" below. While you are there, check that Network access lets the container reach the store repository's host (`github.com` for GitHub). Start the session with the store repository attached as well as the project's, so the session's own git sign-in covers it. No new token is needed. Once the variable is saved, delete the key file (`rm <identity_file>`): the environment's settings hold the key from then on.
 
 9. **Approve it.** On a device you already approved (this machine, or the session that drives the project), put the request to yourself:
 
@@ -212,7 +214,7 @@ The service name is `hitld-store-` and the project ID from `policy.json`.
 - **A stolen laptop:** remove the device. It keeps what it pulled.
 - **A cloud device's key is an environment variable, and any process in that container can read it.** That includes every tool call a session makes. Encryption protects the store at the provider and keeps your devices apart from each other. It does not protect the store from a session that already holds a key. Inside a session, the network allowlist and least privilege are the defense, so keep the environment's allowed hosts short.
 - **Use a personal environment.** Everyone who can use or edit an environment can read its variables. Do not put a device key in one that is shared with an organization.
-- **An executor** cannot run a store command or answer a decision, and `hitld` never prints a private key except the one `init --cloud` prints to you.
+- **An executor** cannot run a store command or answer a decision, and `hitld` never prints a private key: `init --cloud` writes the one it makes to a file of mode 0600 and prints only its path.
 - **The store's address and the devices' names stay out of public text.** They are on the private term list, which the commit hooks, the merge and `hitld publish check` check text against, and CI refuses a committed address or device list. A name nobody put on the list is not caught: add one with `hitld private add <term>`.
 
 ## Undo it

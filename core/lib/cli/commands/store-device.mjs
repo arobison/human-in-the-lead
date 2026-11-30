@@ -9,7 +9,9 @@
 // owner settles; remove asks the same for a removal. `hitld rights answer`, in the owner's own
 // turn, applies the answer. The first device of an empty store asks for itself (the bootstrap).
 
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { loadPolicy } from '../../policy/policy.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { openStore, privateStorePath } from '../../store/store.mjs';
@@ -45,6 +47,7 @@ import {
   remoteDir,
 } from '../../store/remote-git.mjs';
 import { ensureRepo } from '../../store/git.mjs';
+import { siblingEntry } from '../../store/data-home.mjs';
 import { recordDevice } from '../../store/private-terms.mjs';
 import { executorSignal } from '../executor.mjs';
 
@@ -282,6 +285,63 @@ const firstKey = (text) => {
   );
 };
 
+/** Where `init --cloud` keeps the keys it makes: beside the private stores, never inside one. */
+export const KEY_FILES_ENTRY = '_device-keys';
+
+/**
+ * Where `init --cloud` writes a new private key: the file given with --key-file, or
+ * <data directory>/_device-keys/<project id>.<name>.key. A file inside the project's checkout or
+ * the private store is refused, since a commit or a push would carry it.
+ * @param {ReturnType<typeof project>} p @param {Ctx} ctx @param {string} name
+ * @param {unknown} given
+ */
+function keyFilePath(p, ctx, name, given) {
+  const file =
+    typeof given === 'string' && given
+      ? resolve(ctx.cwd, given)
+      : join(
+          siblingEntry(p.storeRoot, KEY_FILES_ENTRY, { env: ctx.env }),
+          `${p.projectId}.${name}.key`,
+        );
+  for (const root of [p.repoRoot, p.storeRoot]) {
+    const rel = relative(resolve(root), file);
+    if (!rel.startsWith('..') && !isAbsolute(rel)) {
+      throw new DevicesError(
+        'device-key-file-inside',
+        `${file} is inside ${root === p.repoRoot ? "the project's checkout" : 'the private store'}, where a commit or a push would carry it; give a --key-file outside both`,
+      );
+    }
+  }
+  return file;
+}
+
+/**
+ * The private key in the key file, made there first when there is none: written once with mode
+ * 0600, never overwritten, and never put in a result or a log. Run again, init reads the same key.
+ * @param {string} file
+ * @returns {{ identity: string, recipient: string, created: boolean }}
+ */
+function keyFromFile(file) {
+  if (existsSync(file)) {
+    /** @type {string} */
+    let identity;
+    try {
+      identity = firstKey(readFileSync(file, 'utf8'));
+    } catch {
+      throw new DevicesError(
+        'device-key-file-invalid',
+        `${file} holds no private key hitld can read; move it aside, or give another --key-file`,
+      );
+    }
+    return { identity, recipient: recipientOf(identity), created: false };
+  }
+  const made = generateIdentity();
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${made.identity}\n`, { mode: 0o600, flag: 'wx' });
+  chmodSync(file, 0o600);
+  return { identity: made.identity, recipient: made.recipient, created: true };
+}
+
 /**
  * Refuse a name another key uses, approved or asking, before a new key is made, so a refusal
  * leaves no orphan key behind.
@@ -301,7 +361,7 @@ export const deviceCommands = [
   {
     name: 'store device init',
     summary:
-      "Make this device's key pair for the private store: the private key in the OS keychain (or, with --cloud, printed once for the cloud environment's HITLD_STORE_IDENTITY), and the device's request (name and public key) put on the store repository's hitld-devices branch, where it waits for the owner's approval. The first device of an empty store asks the owner itself. The device's name goes on the private term list (owner only)",
+      "Make this device's key pair for the private store: the private key in the OS keychain (or, with --cloud, in a file of mode 0600 whose path is printed, for the cloud environment's HITLD_STORE_IDENTITY; the key itself is never printed), and the device's request (name and public key) put on the store repository's hitld-devices branch, where it waits for the owner's approval. The first device of an empty store asks the owner itself. The device's name goes on the private term list (owner only)",
     built_by: 'consumer-live',
     mcp: false,
     args: [
@@ -314,7 +374,12 @@ export const deviceCommands = [
       {
         name: 'cloud',
         type: 'boolean',
-        description: `The device is a cloud environment: write nothing to disk or the keychain. With ${IDENTITY_ENV} already set, ask for that key and print nothing secret; otherwise print a new private key once for the owner to set as ${IDENTITY_ENV} in that environment's settings (one device per environment)`,
+        description: `The device is a cloud environment, or a machine with no keychain: nothing goes in the keychain. With ${IDENTITY_ENV} already set, ask for that key and print nothing secret; otherwise write a new private key to a file of mode 0600 (--key-file, or one beside the private stores) and print only its path, for the owner to set as ${IDENTITY_ENV} in that environment's settings (one device per environment). Run again, init uses the key already in that file`,
+      },
+      {
+        name: 'key-file',
+        type: 'string',
+        description: `With --cloud: the file to write the new private key to, outside the project's checkout and the private store. Default: <data directory>/${KEY_FILES_ENTRY}/<project id>.<name>.key`,
       },
       PARENT,
     ],
@@ -343,8 +408,8 @@ export const deviceCommands = [
       const approved = approvedDevices(records);
       const taken = [...approved, ...list.requests];
 
-      /** @type {string | null} */
-      let identity = null;
+      /** @type {string | null} the file this run's key is in (--cloud with no key set) */
+      let keyFile = null;
       /** @type {string | null} this device's private key, to open the remote's head with */
       let own = null;
       /** @type {string} */
@@ -359,10 +424,12 @@ export const deviceCommands = [
           own = firstKey(existing);
           recipient = recipientOf(own);
         } else {
-          checkNameFree(taken, name, null);
-          ({ identity, recipient } = generateIdentity());
-          own = identity;
-          created = true;
+          keyFile = keyFilePath(p, ctx, name, input['key-file']);
+          if (!existsSync(keyFile)) checkNameFree(taken, name, null);
+          const k = keyFromFile(keyFile);
+          own = k.identity;
+          recipient = k.recipient;
+          created = k.created;
         }
       } else {
         const kc = deviceKeychain(p.projectId, { env: ctx.env });
@@ -404,12 +471,13 @@ export const deviceCommands = [
       warnings.push(...legacyWarnings(p.repoRoot));
       const fp = fingerprint(recipient);
       const key = cloud
-        ? { where: 'environment', variable: IDENTITY_ENV }
+        ? { where: 'environment', variable: IDENTITY_ENV, ...(keyFile ? { file: keyFile } : {}) }
         : { where: 'keychain', service: keychainService(p.projectId), account: KEYCHAIN_ACCOUNT };
-      const secret = identity
+      // Only the key file's path is shown: the key itself is never in a result or a log.
+      const secret = keyFile
         ? {
-            identity,
-            message: `This is the device's private key. hitld keeps no copy and does not show it again. Set it as ${IDENTITY_ENV} in the cloud environment's settings (the owner's personal environment, one device per environment).`,
+            identity_file: keyFile,
+            message: `The device's private key is in ${keyFile} (mode 0600); hitld does not print it. Set the file's contents as ${IDENTITY_ENV} in the cloud environment's settings (the owner's personal environment, one device per environment), then delete the file. On a machine with no keychain, keep the file and set ${IDENTITY_ENV} from it in the shell that runs hitld.`,
           }
         : {};
 
@@ -480,9 +548,9 @@ export const deviceCommands = [
         private_terms: terms,
         key_created: created,
         key,
-        ...(identity ? { identity: secret.identity, message: secret.message } : {}),
+        ...secret,
         ...(warnings.length ? { warnings } : {}),
-        next: identity ? `set ${IDENTITY_ENV} as above; then ${next}` : next,
+        next: keyFile ? `set ${IDENTITY_ENV} from ${keyFile} as above; then ${next}` : next,
       };
     }),
   },

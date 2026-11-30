@@ -7,6 +7,7 @@ created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
 claimed_by: D-01M8NCBP5W70WVH4
+release_note: "`hitld store device init --cloud` no longer prints the private key: it writes it to a file of mode 0600 (beside the private stores, or `--key-file <path>`, never inside the checkout or the private store) and prints only its path, in `identity_file`; run again, it reads the key from that file. The store guide says to commit the decision file a device decision writes in the tracker after answering it."
 ---
 
 ## Why

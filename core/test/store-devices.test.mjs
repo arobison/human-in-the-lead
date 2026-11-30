@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -730,7 +731,7 @@ test('device init: a name another key uses is refused before any key is made; no
   assert.equal(noAddress.json.error, 'no-remote');
 });
 
-test('device init --cloud: the key is printed once for the environment variable, and written nowhere', async () => {
+test('device init --cloud: the key goes to a file of mode 0600, only its path is printed, and it is never in a result', async () => {
   const p = project();
   const kc = fakeKeychainTools(p.base);
   const env = p.envOf('owner', { PATH: kc.PATH });
@@ -743,12 +744,65 @@ test('device init --cloud: the key is printed once for the environment variable,
     env,
   );
   assert.equal(out.code, EXIT.ok, JSON.stringify(out.json));
-  assert.deepEqual(out.json.key, { where: 'environment', variable: 'HITLD_STORE_IDENTITY' });
-  assert.equal(recipientOf(out.json.identity), out.json.recipient);
-  assert.match(out.json.message, /does not show it again/);
-  assert.match(out.json.next, /^set HITLD_STORE_IDENTITY/);
+  const file = out.json.identity_file;
+  assert.equal(
+    file,
+    join(p.base, 'data', 'owner', 'human-in-the-lead', '_device-keys', 'fixture.example-cloud.key'),
+  );
+  assert.deepEqual(out.json.key, { where: 'environment', variable: 'HITLD_STORE_IDENTITY', file });
+  assert.equal(out.json.identity, undefined, 'the key is not in the result');
+  const identity = readFileSync(file, 'utf8').trim();
+  assert.match(identity, /^AGE-SECRET-KEY-1/);
+  assert.equal(recipientOf(identity), out.json.recipient);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.ok(!JSON.stringify(out.json).includes(identity), 'the key is nowhere in the result');
+  assert.match(out.json.message, /hitld does not print it/);
+  assert.match(out.json.next, /^set HITLD_STORE_IDENTITY from /);
   assert.deepEqual(readdirSync(kc.vault), [], 'nothing in the keychain');
-  assert.deepEqual(filesHolding(p.base, out.json.identity), [], 'nothing on disk');
+  assert.deepEqual(filesHolding(p.base, identity), [file], 'on disk only in the key file');
+  // The first device asked for itself: the decision is a tracker item in the checkout, not
+  // committed (the guide says to commit it after the answer).
+  const untracked = spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], {
+    cwd: p.root,
+    encoding: 'utf8',
+  }).stdout;
+  assert.match(
+    untracked,
+    new RegExp(`^\\?\\? work/items/${out.json.decision.decision}-[^\\n]+\\.md$`, 'm'),
+  );
+
+  // Run again: the same key, read from the file, which is not rewritten.
+  const again = await hitld(
+    ['store', 'device', 'init', '--cloud', '--name', 'example-cloud'],
+    p.root,
+    env,
+  );
+  assert.equal(again.code, EXIT.ok, JSON.stringify(again.json));
+  assert.equal(again.json.recipient, out.json.recipient);
+  assert.equal(again.json.key_created, false);
+  assert.equal(again.json.changed, false);
+  assert.ok(!JSON.stringify(again.json).includes(identity));
+
+  // A key file inside the checkout, where a commit would carry it, is refused.
+  const inside = await hitld(
+    ['store', 'device', 'init', '--cloud', '--name', 'example-cloud-2', '--key-file', 'k.key'],
+    p.root,
+    env,
+  );
+  assert.equal(inside.json.error, 'device-key-file-inside');
+  assert.deepEqual(
+    readdirSync(p.root).filter((f) => f.endsWith('.key')),
+    [],
+  );
+  const given = join(p.base, 'elsewhere', 'cloud-2.key');
+  const chosen = await hitld(
+    ['store', 'device', 'init', '--cloud', '--name', 'example-cloud-2', '--key-file', given],
+    p.root,
+    env,
+  );
+  assert.equal(chosen.code, EXIT.ok, JSON.stringify(chosen.json));
+  assert.equal(chosen.json.identity_file, given);
+  assert.ok(!JSON.stringify(chosen.json).includes(readFileSync(given, 'utf8').trim()));
 
   // In the environment, with the variable set: ask for that key, print nothing secret.
   const q = project();
