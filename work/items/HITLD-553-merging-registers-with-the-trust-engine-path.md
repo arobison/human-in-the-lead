@@ -24,6 +24,7 @@ The owner decided how merging earns self-merge standing (HITLD-472, 473 to 482, 
 
 - The missing information is obtained first (the design is settled in the decisions cited above, so acceptance comes from shaping the build), then a failing test that reproduces the gap (design part 14.7).
 - The behavior in "What it should do" is built and tested, without weakening another test.
+- A kind that has unlocked locks again when the executor's model or harness changes, and earns its standing again on the new one (decision HITLD-1169, from the walk-through of the Fable design implications report on 2026-11-30).
 - `npm run check`, the offline eval gate and `hitld work check` pass.
 
 ## Notes

@@ -2,7 +2,7 @@
 id: HITLD-1074
 title: "Decide how the owner learns whether the merge gate works: record why green branches are rejected, and reopen HITLD-477 as seeded-fault canaries plus a small blind audit"
 kind: work
-state: proposed
+state: done
 created: 2026-11-28
 project: HITLD-15
 constraint_of: [HITLD-405 c?]
@@ -20,3 +20,7 @@ HITLD-477 chose no audit sampling, and HITLD-478 set the unlock bar at 15 merges
 ## Notes
 
 rc.3, proposed: needs the owner's choice. Design-rule and policy text is owner-held (the owner's own yes). Recording rejection reasons (option a) costs almost nothing and can start now.
+
+## Decided on 2026-11-30 (HITLD-1166)
+
+The owner chose reasons plus canaries, with no blind audit. Filed: HITLD-1181 (reason class on a rejected green branch), HITLD-1182 (seeded-fault canaries) and HITLD-1183 (the unlock bar and design 6.6 text). The decision is met by those; this item closes.
