@@ -2,7 +2,7 @@
 id: HITLD-1125
 title: The executor token figures are corrected from their session records, and ledger correct-tokens refuses a total that disagrees with its parts
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
