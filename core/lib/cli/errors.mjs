@@ -324,7 +324,7 @@ export const ERROR_CODES = Object.freeze({
   'device-key-file-invalid': 'The device key file holds no private key hitld can read.',
   'device-key-file-unreadable': 'The device key file is a directory, or cannot be read.',
   'device-key-file-unsafe':
-    'The device key file is a symbolic link or not a regular file, or it or its directory can be read by other users.',
+    'The device key file is a symbolic link or not a regular file, other users can read it, or other users can write the directory that holds it (the default key directory is tightened to 0700 instead).',
   'device-key-file-exists':
     'Another process wrote the device key file while init was making a key; it is never overwritten.',
   'device-key-file-unwritable': 'The device key file could not be written.',

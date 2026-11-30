@@ -81,6 +81,17 @@ One cloud environment is one device. Every session in that environment shares it
 
    The file is `<data directory>/_device-keys/<project ID>.<name>.key`, beside the private stores (`--key-file <path>` chooses another; a path inside the checkout or the private store is refused, `device-key-file-inside`). The key is never in the result or a log. Note the `fingerprint`. Run again, `init` reads the key from the same file and makes no new one. Do not open the file through an agent: its contents would sit in the session's transcript.
 
+   `init` refuses a key file it cannot trust, and writes or reads nothing:
+
+   - `device-key-file-inside`: the path is inside the checkout or the private store, compared by real path and with the case the file system stores.
+   - `device-key-file-unsafe`: the file is a symbolic link or not a regular file, other users can read it, or other users can write the directory that holds it. A sticky directory you own is allowed, and the default `_device-keys` directory is set to 0700 instead.
+   - `device-key-file-unreadable`: the path is a directory, or it cannot be read.
+   - `device-key-file-invalid`: the file holds no private key.
+   - `device-key-file-exists`: another process wrote the file while `init` was making a key. Run `init` again to use that key.
+   - `device-key-file-unwritable`: the file could not be written.
+   - `device-key-file-empty`: `--key-file` was given with no path.
+   - `device-key-file-unused`: `--key-file` was given without `--cloud`, or with `HITLD_STORE_IDENTITY` set.
+
    If `init --cloud` is run in a shell that already has `HITLD_STORE_IDENTITY` set (in the cloud session itself, say), it asks for that key, writes no file and shows nothing secret.
 
 8. **Set it in the environment.** In the cloud environment menu (in the session's title bar), choose Edit, and add two environment variables: `HITLD_STORE_IDENTITY`, whose value is the key file's contents (one line, starting with `AGE-SECRET-KEY-1`), and `HITLD_STORE_REMOTE`, whose value is the store repository's address from step 3. Environment variables there are stored in plain text, visible to you, and read by every process in the container: see "What this protects" below. While you are there, check that Network access lets the container reach the store repository's host (`github.com` for GitHub). Start the session with the store repository attached as well as the project's, so the session's own git sign-in covers it. No new token is needed. Once the variable is saved, delete the key file (`rm <identity_file>`): the environment's settings hold the key from then on.

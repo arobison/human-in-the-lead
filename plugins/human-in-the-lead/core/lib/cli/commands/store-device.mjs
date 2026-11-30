@@ -16,6 +16,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
@@ -332,18 +333,45 @@ function isInside(dir, path) {
 }
 
 /**
- * A path with the symbolic links of its nearest existing ancestor resolved; the parts that do
- * not exist yet are kept as given. @param {string} path
+ * What the key file's containment check reads: whether a path exists, and its canonical real
+ * path. realpathSync.native returns the case the file system stores, so on a case-insensitive
+ * file system (macOS) /x/REPO resolves to /x/repo; the JavaScript realpathSync keeps the case it
+ * was given, which would let a key in the checkout pass as outside it.
  */
-function realExisting(path) {
+export const KEY_PATH_FS = { exists: existsSync, realpath: realpathSync.native };
+
+/**
+ * A path with its nearest existing ancestor resolved to its canonical real path (links followed,
+ * case as stored); the parts that do not exist yet are kept as given.
+ * @param {string} path @param {{ exists: (p: string) => boolean, realpath: (p: string) => string }} [fs]
+ */
+export function realExisting(path, fs = KEY_PATH_FS) {
   let head = resolve(path);
   /** @type {string[]} */
   const rest = [];
-  while (!existsSync(head) && dirname(head) !== head) {
+  while (!fs.exists(head) && dirname(head) !== head) {
     rest.unshift(basename(head));
     head = dirname(head);
   }
-  return join(existsSync(head) ? realpathSync(head) : head, ...rest);
+  return join(fs.exists(head) ? fs.realpath(head) : head, ...rest);
+}
+
+/**
+ * Refuse a directory, holding a key file the owner named, that other users can write: they could
+ * rename or replace the key. A sticky directory the user owns is allowed, since only a file's
+ * owner may rename or remove it there. Windows has no mode bits to check. @param {string} dir
+ */
+function checkKeyParent(dir) {
+  if (process.platform === 'win32') return;
+  const st = statSync(dir);
+  const shared = (st.mode & 0o022) !== 0;
+  const stickyOwn = (st.mode & 0o1000) !== 0 && st.uid === process.getuid?.();
+  if (shared && !stickyOwn) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${dir}, which holds the key file, can be written by other users (mode ${(st.mode & 0o7777).toString(8)}), so they could rename or replace the key; give a --key-file in a directory only you can write, or run chmod go-w on it`,
+    );
+  }
 }
 
 /** Group and other permission bits; Windows has none to check. @param {number} mode */
@@ -448,11 +476,16 @@ export function createKeyFile(file) {
  * @returns {{ identity: string, recipient: string, created: boolean }}
  */
 function keyFromFile(where, beforeMaking) {
-  if (where.own) secureKeyDir(dirname(where.file));
+  const parent = dirname(where.file);
+  if (where.own) secureKeyDir(parent);
+  else if (existsSync(parent)) checkKeyParent(parent);
   const existing = readKeyFile(where.file);
   if (existing) return { identity: existing, recipient: recipientOf(existing), created: false };
   beforeMaking();
-  if (!where.own) mkdirSync(dirname(where.file), { recursive: true, mode: 0o700 });
+  if (!where.own) {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    checkKeyParent(parent);
+  }
   const made = createKeyFile(where.file);
   return { identity: made.identity, recipient: made.recipient, created: true };
 }

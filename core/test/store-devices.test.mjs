@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -17,7 +18,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createKeyFile } from '../lib/cli/commands/store-device.mjs';
+import { KEY_PATH_FS, createKeyFile, realExisting } from '../lib/cli/commands/store-device.mjs';
 import { join } from 'node:path';
 import { main, EXIT } from '../lib/cli/main.mjs';
 import { generateIdentity, recipientOf } from '../lib/store/age.mjs';
@@ -893,6 +894,67 @@ test('device init --cloud: a key file is refused inside the checkout by real pat
   assert.equal(made.code, EXIT.ok, JSON.stringify(made.json));
   assert.equal(statSync(keys).mode & 0o777, 0o700);
   assert.equal(statSync(made.json.identity_file).mode & 0o777, 0o600);
+
+  // A directory the owner names must not be writable by other users, who could replace the key;
+  // one only the owner can write is accepted. Nothing is written into a refused one.
+  const shared = join(p.base, 'shared');
+  mkdirSync(shared);
+  chmodSync(shared, 0o777);
+  const sharedRun = await cloud('example-cloud-3', join(shared, 'k.key'));
+  assert.equal(sharedRun.json.error, 'device-key-file-unsafe', JSON.stringify(sharedRun.json));
+  assert.match(sharedRun.json.message, /can be written by other users \(mode 777\)/);
+  assert.deepEqual(readdirSync(shared), []);
+  const groupOnly = join(p.base, 'group');
+  mkdirSync(groupOnly);
+  chmodSync(groupOnly, 0o770);
+  assert.equal(
+    (await cloud('example-cloud-3', join(groupOnly, 'k.key'))).json.error,
+    'device-key-file-unsafe',
+  );
+  // A new directory under a shared one is made 0700, but the key's own parent is what counts.
+  const mine = join(p.base, 'mine');
+  mkdirSync(mine);
+  chmodSync(mine, 0o700);
+  const mineRun = await cloud('example-cloud-3', join(mine, 'k.key'));
+  assert.equal(mineRun.code, EXIT.ok, JSON.stringify(mineRun.json));
+  assert.equal(statSync(join(mine, 'k.key')).mode & 0o777, 0o600);
+  const fresh = await cloud('example-cloud-4', join(shared, 'new-dir', 'k.key'));
+  assert.equal(fresh.code, EXIT.ok, JSON.stringify(fresh.json));
+  assert.equal(statSync(join(shared, 'new-dir')).mode & 0o777, 0o700);
+});
+
+test('the key file containment check uses the canonical real path, so a case-insensitive file system cannot pass the checkout off as outside', () => {
+  // The default is the native realpath, which returns the case the file system stores; the
+  // JavaScript realpathSync keeps the case it is given.
+  assert.equal(KEY_PATH_FS.realpath, realpathSync.native);
+  assert.equal(KEY_PATH_FS.exists, existsSync);
+
+  // A case-insensitive file system, as macOS has: /x/repo exists, and any spelling of it opens.
+  const stored = ['/', '/x', '/x/repo', '/x/repo/sub'];
+  const fold = (/** @type {string} */ p) => p.toLowerCase();
+  const caseless = {
+    exists: (/** @type {string} */ p) => stored.some((s) => fold(s) === fold(p)),
+    realpath: (/** @type {string} */ p) => {
+      const hit = stored.find((s) => fold(s) === fold(p));
+      if (!hit) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return hit;
+    },
+  };
+  if (process.platform !== 'win32') {
+    assert.equal(realExisting('/x/REPO/k.key', caseless), '/x/repo/k.key');
+    assert.equal(realExisting('/X/Repo/SUB/new/k.key', caseless), '/x/repo/sub/new/k.key');
+    assert.equal(realExisting('/x/other/k.key', caseless), '/x/other/k.key');
+  }
+
+  // On a real case-insensitive file system (a macOS machine), the same through the CLI's code.
+  const base = realpathSync.native(tempDir('hitld-case-'));
+  mkdirSync(join(base, 'repo'));
+  const upper = join(base, 'REPO');
+  if (existsSync(upper)) {
+    assert.equal(realExisting(join(upper, 'k.key')), join(base, 'repo', 'k.key'));
+  } else {
+    assert.equal(realExisting(join(upper, 'k.key')), join(upper, 'k.key'));
+  }
 });
 
 /**
