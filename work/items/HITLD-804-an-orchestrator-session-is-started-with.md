@@ -36,3 +36,8 @@ Checked: searched work/items for preauthorized and settings.json; the new build 
 ## Probe result and docs finding (2026-11-29, HITLD-1114, decision HITLD-1133)
 
 Observed: committed `permissions.allow` and `permissions.deny` rules are read in a one-repository cloud session and applied (accept or reject by rule, source config). Observed: `add_repo` still asks (`server_policy_ask_only`) despite a committed allow rule. Inferred, supported by the permissions documentation: a hook allow does not override ask rules or an organization-forced ask, so the store attach stays owner-typed; whether a PermissionRequest hook can answer it is parked in HITLD-1117. Inferred, not observed: the rules keep applying after a second repository is attached, and the cloud documentation says only a session with one repository reads the committed file.
+
+## Observed 2026-11-30 (HITLD-1151, finding HITLD-1203)
+
+Observed: in orchestrator session orch-22 (two repositories attached), `hitld store pull` and `hitld merge` for pull requests 759 and 760 were denied although `Bash(hitld merge)` and `Bash(hitld store pull)` are in the committed `.claude/settings.json` (HITLD-1115). The go came from the chief of staff as a peer message, not as the owner's own typed message. The owner's approvals were already stored. Not separated yet: whether the rules do not reach a two-repository session, or the classifier denies a peer-sent go. HITLD-1203 holds the probe that separates them; this build waits on it.
+

@@ -1,11 +1,13 @@
 {
   "$id": "trust-event",
   "title": "Trust-calibration event",
-  "description": "One line of trust/events.jsonl in the private store: a fact the trust-calibration loop counts per area (design part 2.15). Append-only. The data is collected from the first run; nothing acts on it until the milestone Trust calibration, and nothing here changes anyone's autonomy.",
-  "x-hitld-schema-version": 1,
+  "description": "One line of trust/events.jsonl in the private store: a fact the trust-calibration loop counts per area (design part 2.15). Append-only. The data is collected from the first run; nothing acts on it until the milestone Trust calibration, and nothing here changes anyone's autonomy. Version 2 (HITLD-1112, design 4.5) adds requested_by, accountable and acted_by, filled by the writer as on the ledger (ledger-entry version 4), and lets basis name the decision an action was delegated under: a merge-approval the chief of staff gave under the owner's delegation has the acting role as decider and the delegating decision as basis. A line written before it reads unchanged: a missing accountable reads as owner, a missing acted_by as unknown.",
+  "x-hitld-schema-version": 2,
   "type": "object",
   "properties": {
-    "schema_version": { "$ref": "common#/$defs/schemaVersion" },
+    "schema_version": {
+      "$ref": "common#/$defs/schemaVersion"
+    },
     "kind": {
       "description": "asked: a question went to a decider. answered: it was answered. worth-asking: the decider rated whether it was worth asking. application: a precedent resolved a question. overrule: the owner reversed an application. reversal: the owner reversed a call the system made without a precedent. default: no one answered and a decision took its default (it is not an answer, so it is not counted as one). precedent-created, precedent-narrowed, precedent-retired: the precedent's life. merge-approval: the owner approved a branch the merge queue had checked and presented (owner merge mode, design 14.2), one event per area it changes. merge-delegated: the merge queue merged a pull request without asking, under the owner's delegation (merge.pull_request.delegated_by), one event per area it changes. merge-reverted: a merge the owner approved, or one made under their delegation, was later reverted.",
       "enum": [
@@ -24,7 +26,9 @@
         "merge-reverted"
       ]
     },
-    "at": { "$ref": "common#/$defs/timestamp" },
+    "at": {
+      "$ref": "common#/$defs/timestamp"
+    },
     "area": {
       "description": "The area it belongs to; \"unassigned\" when none applied.",
       "$ref": "common#/$defs/name"
@@ -33,19 +37,37 @@
       "description": "The decision item, or what was reversed.",
       "$ref": "common#/$defs/text"
     },
-    "decider": { "$ref": "common#/$defs/text" },
-    "basis": { "$ref": "common#/$defs/rightsBasis" },
-    "precedent": { "$ref": "common#/$defs/precedentId" },
+    "decider": {
+      "$ref": "common#/$defs/text"
+    },
+    "basis": {
+      "description": "The decision-rights rule that made a question someone's; or, from version 2, on a merge-approval given under the owner's delegation, the delegating decision.",
+      "anyOf": [
+        {
+          "$ref": "common#/$defs/rightsBasis"
+        },
+        {
+          "$ref": "common#/$defs/id"
+        }
+      ]
+    },
+    "precedent": {
+      "$ref": "common#/$defs/precedentId"
+    },
     "candidates": {
       "description": "asked: the precedents that were candidates when the question was sent.",
       "type": "array",
-      "items": { "$ref": "common#/$defs/precedentId" },
+      "items": {
+        "$ref": "common#/$defs/precedentId"
+      },
       "uniqueItems": true
     },
     "agrees_with": {
       "description": "answered: the candidate precedents the answer is consistent with.",
       "type": "array",
-      "items": { "$ref": "common#/$defs/precedentId" },
+      "items": {
+        "$ref": "common#/$defs/precedentId"
+      },
       "uniqueItems": true
     },
     "generalization": {
@@ -57,7 +79,7 @@
       "type": "boolean"
     },
     "latency_ms": {
-      "description": "answered: how long the decider took, from the question being shown to them (the ledger's sent event) or, when it was never recorded as shown, from its being asked. Absent when neither time is known.",
+      "description": "answered: how long the decider took, from the question being shown to them (the ledger's sent event) or, when it was never recorded as shown, from its being asked. Absent when neither time is known. merge-approval: from the batch being presented to the approval. The key was listed twice in version 1, once for each; the two are one property.",
       "type": "integer",
       "minimum": 0
     },
@@ -77,16 +99,25 @@
       "description": "merge-approval and merge-delegated: the commit the branch merged as.",
       "$ref": "common#/$defs/commit"
     },
-    "latency_ms": {
-      "description": "merge-approval: from the batch being presented to the owner's approval.",
-      "type": "integer",
-      "minimum": 0
-    },
     "as_presented": {
       "description": "merge-approval: true when the owner approved the whole batch as presented, false when they named a list that left some out.",
       "type": "boolean"
     },
-    "note": { "$ref": "common#/$defs/text" }
+    "note": {
+      "$ref": "common#/$defs/text"
+    },
+    "requested_by": {
+      "description": "Version 2 (HITLD-1112): what asked for this, filled by the writer: on a merge-approval, owner for the owner's own and the delegating decision for one given under their delegation. Absent where neither applies.",
+      "$ref": "ledger-entry#/$defs/requestedBy"
+    },
+    "accountable": {
+      "description": "Version 2 (HITLD-1112): the human answerable, by role; the writer fills it on every line. A missing one reads as owner.",
+      "$ref": "ledger-entry#/$defs/accountable"
+    },
+    "acted_by": {
+      "description": "Version 2 (HITLD-1112): the agent that wrote this event, as its session attests it; the writer fills it and discards one the caller gives. A missing one reads as unknown.",
+      "$ref": "ledger-entry#/$defs/actedBy"
+    }
   },
   "required": ["schema_version", "kind", "at", "area", "subject"],
   "additionalProperties": false

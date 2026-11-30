@@ -1311,7 +1311,8 @@ export function approveAhead(o) {
  * The trust events for merged pull requests (design 14.2): for each the owner approved, a
  * merge-approval per area it changes, with the latency from its presentation to the approval and
  * whether the owner took what was presented; for one the chief of staff approved under their
- * delegation (HITLD-872), the same with the acting role as decider, which approvalSummary leaves out
+ * delegation (HITLD-872), the same with the acting role as decider and the delegating decision as
+ * basis (HITLD-1112), which approvalSummary leaves out
  * of the owner's counts (HITLD-1096); for each merged under their delegation, a merge-delegated per
  * area, which a later revert counts against.
  * @param {PullMerged[]} merged @param {Record<string, any>} policy
@@ -1333,6 +1334,8 @@ function trustEventsOf(m, policy) {
       area,
       subject: m.item,
       decider: a.delegated_by ? (a.approved_by ?? 'chief-of-staff') : 'owner',
+      // The delegating decision is the delegated approval's basis (trust-event version 2, HITLD-1112).
+      ...(a.delegated_by ? { basis: a.delegated_by } : {}),
       commit: m.commit,
       ...(Number.isFinite(latency) ? { latency_ms: Math.max(0, latency) } : {}),
       as_presented: a.as_presented,

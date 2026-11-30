@@ -1,6 +1,6 @@
 # The systems thinking behind HITLd
 
-HITLd (human in the lead) is a way to build software in which agents do the work, and people set the direction and make the calls that need judgment. This page explains the ideas it is built on. It is for engineers and engineering leads who know agile, Scrum, Kanban or DevOps, and have not read systems theory.
+HITLd (human in the lead) is a way to build software in which agents do the work, and people set the direction and make the calls that need judgment. This page explains the ideas it is built on. It is for engineers, product managers, designers and their leads who know agile, Scrum, Kanban or DevOps, and have not read systems theory.
 
 None of these ideas is new. Most are already inside the processes you use, with trade-offs chosen for a time when people did the labor. The design itself is [0001: Human in the lead](design/0001-human-in-the-lead.md); this page links into it.
 
@@ -55,7 +55,7 @@ Each section gives the principle, where HITLd uses it, and a practice you know t
 
 **In HITLd.** Work is cut into items. Each declares the files it touches and runs in its own worktree ([part 5.2](design/0001-human-in-the-lead/05-execution.md#52-dispatch)). Loops nested by speed are Simon's hierarchy in time: fast loops settle before slow ones look. A large item can run its own small orchestrator ([part 19.3](design/0001-human-in-the-lead/19-viable-system-model.md#193-recursion)).
 
-**In today's practice.** Service and team boundaries both aim for parts that change independently. But decomposition followed team lines, because the team was the unit of labor. Here the unit is the item, and decomposition follows the code: the files an item touches and the serial resources it needs.
+**In today's practice.** Service and team boundaries both aim for parts that change independently. But decomposition followed team lines, because the team was the unit of labor. Here the unit is the item, and decomposition follows the code: the files an item touches and the serial resources it needs. For the people, the direction is the same idea: small cells of product builders, each owning a product, with strong ties inside the cell and weaker ones between cells ([where this is going](../README.md#where-this-is-going)).
 
 ### The viable system model
 
@@ -63,7 +63,7 @@ Each section gives the principle, where HITLd uses it, and a practice you know t
 
 **In HITLd.** The model is a completeness check ([part 19](design/0001-human-in-the-lead/19-viable-system-model.md)). Executors are operations; claims, locks and the merge queue are coordination; the orchestrator is control; intake and shaping are intelligence; the owner is policy. Independent tests and adversarial agents are the audit channel. A severe incident pages the owner through quiet hours: that is the alarm.
 
-**In today's practice.** A healthy engineering organization has all five, spread across engineers, leads, managers and product. With people, each function needed a person. Here most are agents and scripts, and the owner holds policy.
+**In today's practice.** A healthy engineering organization has all five, spread across engineers, leads, managers and product. With people, each function needed a person. Here most are agents and scripts, and the owner holds policy. Beer's model is recursive, which is why the direction scales: a cell is a viable system with its own people at System 5, and an organization of cells is one level up, with a leadership team as its policy and coordination hub. Today only the single-owner level is built.
 
 ### Leverage points and feedback delays
 

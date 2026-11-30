@@ -61,7 +61,7 @@ test('append fills in the schema version, a unique ID and the time, and writes o
   assert.match(a.event.id, /^E-[0-9A-HJKMNP-TV-Z]{16}$/);
   assert.match(b.event.id, /^E-[0-9A-HJKMNP-TV-Z]{16}$/);
   assert.ok(a.event.id < b.event.id, 'a later ID sorts later');
-  assert.equal(a.event.schema_version, 3);
+  assert.equal(a.event.schema_version, 4);
   assert.match(a.event.at, /^2026-11-14T03:00:01/);
   // One file of this writer's own, never the shared file of before.
   assert.match(String(a.file), /^ledger\/w-[0-9a-f]{16}\.jsonl$/);
