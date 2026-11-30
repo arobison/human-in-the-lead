@@ -319,6 +319,9 @@ export const ERROR_CODES = Object.freeze({
   'device-name-taken': 'The device name is used by another key, approved or asking.',
   'device-unknown': 'No device the owner approved has that name.',
   'device-no-keychain': 'This machine has no OS keychain hitld can store the device key in.',
+  'device-key-file-inside':
+    "The file for a new device key is inside the project's checkout or the private store, where a commit or a push would carry it.",
+  'device-key-file-invalid': 'The device key file holds no private key hitld can read.',
   'device-not-enrolled':
     'This device has no key, or the owner has not approved its key (or removed it), so it may not push.',
 

@@ -60,6 +60,8 @@ export const DEVICE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
  *   device-name-taken         the name is used by another key
  *   device-unknown            no approved device has that name
  *   device-no-keychain        this machine has no keychain hitld can store a key in
+ *   device-key-file-inside    a new key's file would be inside the checkout or the private store
+ *   device-key-file-invalid   the key file holds no private key hitld can read
  *   device-not-enrolled       this device has no key, or the owner has not approved its key
  *   device-ask-refused        a device decision could not be asked
  * A message never carries a private key.
