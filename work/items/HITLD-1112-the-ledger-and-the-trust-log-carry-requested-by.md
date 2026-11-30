@@ -8,6 +8,7 @@ project: HITLD-15
 needs: [HITLD-872]
 constraint_of: [HITLD-67 c1]
 claimed_by: D-01M8NCBEGW8MDT1F
+release_note: "Ledger lines are now schema version 4 and trust events version 2: each carries requested_by (a decision or item ID, or owner), accountable (owner) and acted_by (the acting role, and its session or an executor's dispatch), filled by the writer from the session's environment, never from a caller; a delegated merge approval's trust event names the delegating decision as its basis. Older lines read unchanged; a release before this one refuses the new ledger lines rather than misread them, so upgrade every machine that shares a store together."
 ---
 
 ## Done when
