@@ -86,3 +86,7 @@ On the owner's decisions HITLD-1031 and HITLD-1032 (2026-11-24, the rc.2 triage)
 ## Moved on 2026-11-30 (HITLD-1164)
 
 On the owner's decision HITLD-1164 fifteen proposed items left this milestone for the milestones of the next releases: HITLD-1117 (HITLD-404 c1), HITLD-1134, 1135 and 1160 (HITLD-404 c2), HITLD-1161 (HITLD-404 c3), HITLD-1162 (HITLD-404, clause to be assigned), HITLD-1118, 1119, 1120, 1136 and 1156 to 1159 (HITLD-191, clause to be assigned) and HITLD-1155 (HITLD-405 c2). HITLD-1142 and HITLD-1144 stay.
+
+## Joined on 2026-11-30 (HITLD-1195)
+
+On the owner's decision HITLD-1195 the README fix, HITLD-1193 (clause to be assigned), joins this milestone from HITLD-402. HITLD-1194 (the design revision) stays out.

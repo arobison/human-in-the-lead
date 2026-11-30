@@ -5,7 +5,7 @@ kind: work
 state: planned
 created: 2026-11-30
 project: HITLD-15
-constraint_of: [HITLD-402 c?]
+constraint_of: [HITLD-67 c?]
 ---
 
 ## Done when
@@ -21,6 +21,8 @@ constraint_of: [HITLD-402 c?]
 The owner asked on 2026-11-30 for the GitHub description and README to reflect the broader vision: product builders, cells, and a leadership hub (decision HITLD-1191). The README says today that line 5's release is out and line 247's is not, and it claims area owners already take part. The wording was settled with the owner one paragraph at a time (decision HITLD-1191); the public-docs scope is decision HITLD-1192.
 
 ## Notes
+
+On the owner's decision HITLD-1195 (2026-11-30) this item joins the rc.2 milestone (HITLD-67), clause to be assigned; it was under HITLD-402.
 
 Owner-held: public text. The owner's own yes is needed at the merge. The executor is an Opus agent (the owner's instruction of 2026-11-30). The GitHub repository description and topics are not part of this item; the chief of staff sets them once the README merges (the owner approved the description: "Agents do the work; people set the direction and make the calls. Built today: a pre-release Claude Code plugin for one owner directing many agents. Where it is going: small cells of product builders with a shared agent team, linked across an organization by a leadership hub that helps them work together."). The signal is filed in the same pull request.
 
