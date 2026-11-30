@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-191 c?]
 source_issue: 420
 ---
 
@@ -25,3 +25,5 @@ Issue #420: a view that shows each project as a bet has nowhere to read the bet 
 Owner-held: item and project schema, the shaping step. The owner does not set values by hand, so the field is drafted at shaping and decided, never filled in on a form.
 
 Checked: searched work/items for outcome and project outcome; HITLD-45 gave milestones their outcome field, and no item adds one to a project.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

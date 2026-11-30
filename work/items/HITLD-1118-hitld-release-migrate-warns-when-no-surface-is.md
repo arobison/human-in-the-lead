@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c?]
+constraint_of: [HITLD-191 c?]
 ---
 
 ## Done when
@@ -22,3 +22,5 @@ HITLD-901 row 10: `migrate` adds the package surface only with `--surface`, and 
 Optional, size S. Owner-held: release path. Procedure for HITLD-854 is amended meanwhile.
 
 Checked: searched work/items for migrate and surface; HITLD-854 names the migration, none warns.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

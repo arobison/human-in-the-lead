@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c?]
+constraint_of: [HITLD-404 c2]
 ---
 
 ## Done when
@@ -22,3 +22,5 @@ Found in the HITLD-1053 review (2026-11-29): with the new `!` meaning, a folder 
 Owner-held: rights and merge path. Related: HITLD-311 (areas), HITLD-1053.
 
 Checked: searched work/items for rights.areas and ownerPathsIn; HITLD-311 defined the areas and does not cover this proposal path.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-404 c2 by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

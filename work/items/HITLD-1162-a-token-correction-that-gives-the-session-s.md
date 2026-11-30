@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-404 c?]
 ---
 
 ## Done when
@@ -23,3 +23,5 @@ HITLD-1125 made `ledger correct-tokens` take the session's parts (input, output,
 Owner-held: public schema change. Raised by the HITLD-1125 executor and the independent review of PR 741 (nit: the label undersells the figure). Do not widen the enum without the owner; the version rule for closed schemas applies.
 
 Checked: searched work/items for tokens_source; HITLD-438 added the field and HITLD-846 records usage per executor; neither has a value for a part-based correction.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-404 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

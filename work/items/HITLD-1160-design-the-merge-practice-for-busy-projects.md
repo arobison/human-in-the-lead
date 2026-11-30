@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-404 c2]
 source_issue: 735
 ---
 
@@ -25,3 +25,5 @@ Issue #735: the built-in queue did not fit a project with many branches merging 
 Owner-held: the merge path. Issue #740 (merge trains were slow: flaky tests, late fast checks, small stacks) is a duplicate of this one and is closed with a pointer; its additions are evidence here: flaky tests, fast checks running late and small stacks all raised the cost of a train.
 
 Checked: searched work/items for merge train, replay, batch and train; HITLD-1011, 1051, 1068, 1069 and 814 cover parts, and HITLD-1154 decided core merges stay owner-approved. No item designs the practice as a whole.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-404 c2 by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).
