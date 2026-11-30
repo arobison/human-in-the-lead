@@ -532,6 +532,96 @@ test('an interactive completion with neither: the guess is never recorded as the
   assert.deepEqual([e.tokens, e.tokens_source, e.self_reported_tokens], [null, undefined, 270_000]);
 });
 
+test('a correction takes the parts and computes the total, and refuses a total that disagrees with them (HITLD-1125)', async () => {
+  const { c, d, ledger, reported, text } = await dispatched('interactive');
+  const note = join(c.base, 'report.txt');
+  writeFileSync(note, text);
+  // Typed by hand, wrong: as HITLD-1054 was, a total its parts do not sum to.
+  const typed = ['--report-file', note, '--tokens', '150000'];
+  const out = await c.hitld(['dispatch', 'complete', '--dispatch', d, ...typed]);
+  assert.equal(out.exit, 0, JSON.stringify(out.result));
+  const e = reported();
+  /** @param {string[]} more */
+  const correct = (more) =>
+    c.hitld(['ledger', 'correct-tokens', e.id, '--why', 'taken from the session record', ...more]);
+  const parts = [
+    '--input-tokens',
+    '30',
+    '--output-tokens',
+    '30000',
+    '--cache-write-tokens',
+    '90000',
+  ];
+
+  // A total beside its parts that disagrees with them is refused, with the sum; nothing recorded.
+  const before = ledger().length;
+  const disagree = await correct([...parts, '--tokens', '150000']);
+  assert.notEqual(disagree.exit, 0, 'a refusal exits nonzero');
+  assert.equal(disagree.result.ok, false);
+  assert.equal(disagree.result.error, 'tokens-disagree', JSON.stringify(disagree.result));
+  assert.equal(ledger().length, before, 'nothing was appended to the ledger');
+  assert.equal(disagree.result.sum, 120_030);
+  assert.match(
+    disagree.result.message,
+    /--tokens 150000 disagrees with its parts, which sum to 120030/,
+  );
+  // Some parts are not a total: every part is given, or none.
+  const some = await correct(['--output-tokens', '30000', '--cache-write-tokens', '90000']);
+  assert.equal(some.result.error, 'usage', JSON.stringify(some.result));
+  assert.match(some.result.message, /--input-tokens too/);
+  // Neither parts nor a total: nothing to record.
+  const neither = await correct([]);
+  assert.equal(neither.result.error, 'usage', JSON.stringify(neither.result));
+  assert.match(neither.result.message, /give the parts from the session record/);
+  // Cache reads alone are not parts of the total.
+  const reads = await correct(['--cache-read-tokens', '8000000']);
+  assert.equal(reads.result.error, 'usage', JSON.stringify(reads.result));
+  assert.ok(!ledger().some((x) => x.corrects === e.id), 'no refusal recorded a correction');
+
+  // The parts alone: the total is their sum, and the parts stand beside it, cache reads apart.
+  const fix = await correct([...parts, '--cache-read-tokens', '8000000']);
+  assert.equal(fix.exit, 0, JSON.stringify(fix.result));
+  assert.deepEqual(fix.result.tokens, { before: 150_000, after: 120_030 });
+  assert.equal(fix.result.event.tokens_source, 'typed');
+  assert.deepEqual(fix.result.event.usage, {
+    input_tokens: 30,
+    output_tokens: 30_000,
+    cache_write_tokens: 90_000,
+    cache_read_tokens: 8_000_000,
+  });
+  assert.equal(fix.result.event.self_reported_tokens, 270_000, 'every other field stands');
+  // A total that agrees with its parts is taken: correcting the correction.
+  const again = await correct([
+    '--input-tokens',
+    '0',
+    '--output-tokens',
+    '20000',
+    '--cache-write-tokens',
+    '90000',
+    '--tokens',
+    '110000',
+  ]);
+  assert.equal(again.result.error, 'already-corrected', 'the first correction stands for it');
+  const second = await c.hitld([
+    'ledger',
+    'correct-tokens',
+    fix.result.event.id,
+    '--why',
+    'the record had one turn more',
+    '--input-tokens',
+    '0',
+    '--output-tokens',
+    '20000',
+    '--cache-write-tokens',
+    '90000',
+    '--tokens',
+    '110000',
+  ]);
+  assert.equal(second.exit, 0, JSON.stringify(second.result));
+  assert.equal(second.result.event.tokens, 110_000);
+  assert.equal(second.result.event.usage.cache_read_tokens, undefined);
+});
+
 test('a headless completion with large cache reads records them apart, measured', async () => {
   const { c, d, start, reported, text } = await dispatched('headless');
   const resultFile = start.result.on_complete.split('--result-file ')[1];

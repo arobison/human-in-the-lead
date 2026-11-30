@@ -1199,7 +1199,7 @@ function tokensOut(c, dispatched) {
     };
   }
   if (dispatched?.mode === 'interactive' && c.tokensSource !== 'session-record') {
-    out.warning = `an interactive dispatch's tokens are measured from the harness's record of the executor's session, and none was given: ${recorded === null ? 'no figure is recorded' : 'the figure is recorded as typed by hand'}. Save the session's result events (the event list of kind result) to a file and give it with --session-record; ${recorded === null ? '' : 'once this is recorded, '}hitld ledger correct-tokens can only type a figure`;
+    out.warning = `an interactive dispatch's tokens are measured from the harness's record of the executor's session, and none was given: ${recorded === null ? 'no figure is recorded' : 'the figure is recorded as typed by hand'}. Save the session's result events (the event list of kind result) to a file and give it with --session-record; ${recorded === null ? '' : 'once this is recorded, '}hitld ledger correct-tokens takes the parts from the record (--input-tokens, --output-tokens, --cache-write-tokens) and computes the total, and types a total only when no parts are given`;
   }
   return out;
 }
