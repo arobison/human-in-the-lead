@@ -91,6 +91,7 @@ import {
   unblockCounts,
   weightsOf,
 } from '../../dispatch/queue.mjs';
+import { ownerAnswerLatency, tierRates, wallTimesOf } from '../../dispatch/walltime.mjs';
 import { awaitingMerge, planDispatch, queuedBranches } from '../../dispatch/plan.mjs';
 import {
   backlogHoldText,
@@ -627,7 +628,20 @@ export function readyQueue(p, ctx) {
   // The release chain orders the queue (design part 2.4): every open item on a path weighs its
   // sizing estimate, the ready items' own sizes reused.
   const weight = weightsOf(work.items, p.policy, history, { workDir, sizes });
-  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks });
+  // The wall-time path (HITLD-1045): each tier's rate of tokens to time from the ledger's spans,
+  // and the owner's answer latency on every owner decision; with no rate, tokens alone.
+  const wallTime = wallTimesOf(work.items, {
+    rates: tierRates(history, p.policy.dispatch),
+    ownerLatencyMs: ownerAnswerLatency(events, work.items)?.median_ms ?? null,
+    weight,
+    tierOf: (id) => {
+      const it = byId.get(id);
+      return (
+        sizes.get(id)?.tier ?? (it ? sizeItem(it, p.policy, history, { workDir }).tier : undefined)
+      );
+    },
+  });
+  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks, wallTime });
   const { queue, critical, keys } = ranking;
   // Only the awaiting items the tracker would otherwise call ready are shown: one that merged
   // without a merged event recorded is done on main and needs no mention.

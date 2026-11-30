@@ -152,6 +152,7 @@
       "minimum": 0
     },
     "duration_ms": {
+      "description": "On reported: how long the run took, as the harness's completion notification gives it; null when it gives none. The queue's wall-time path does not read it (HITLD-1045): a dispatch's wall time is the span from its first dispatched event to its first reported one, by their at, corrections left out, read per size tier as milliseconds per token.",
       "type": ["integer", "null"],
       "minimum": 0
     },

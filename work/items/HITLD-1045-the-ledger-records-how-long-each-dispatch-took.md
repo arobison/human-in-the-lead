@@ -8,6 +8,7 @@ project: HITLD-15
 needs: [HITLD-995]
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M8NG91SQ3K7MWD
+release_note: "The ready queue weighs its longest remaining path in wall time once the ledger holds enough dispatched-to-reported spans, each tier at its own rate and each owner decision adding the owner's median answer latency; hitld ready shows longest_path_ms and path_basis, and with no history the path weighs tokens as before."
 ---
 
 ## Done when
