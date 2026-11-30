@@ -2,10 +2,11 @@
 id: HITLD-1149
 title: dispatch reconcile reads a round's report when a fix commit follows the close, and a follow-up round's commits carry its dispatch id
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8NG97CFTT01GM
 ---
 
 ## Done when
