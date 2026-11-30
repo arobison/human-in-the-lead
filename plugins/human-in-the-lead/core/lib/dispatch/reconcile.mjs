@@ -4,9 +4,13 @@
 //
 // For each in-flight dispatch the pass reads two things:
 //
-//   the branch head  whether it is the executor's closing commit (`close: <ID>`, with a
-//                    `Dispatch: D-...` trailer naming this dispatch) and carries a report in the
-//                    fixed shape in its message body
+//   the branch       the newest commit on it that carries this dispatch's report: the executor's
+//                    closing commit (`close: <ID>`, with a `Dispatch: D-...` trailer naming this
+//                    dispatch and a report in the fixed shape in its message body), or, for a
+//                    follow-up round, the round's last commit, whose `Dispatch:` trailer names the
+//                    follow-up and whose body is the report for the item (HITLD-1149). It is read
+//                    back from the head along the branch's own line to its claim commit, so a fix
+//                    commit pushed after the close does not hide the round's report
 //   the harness      whether the executor has ended: a headless run's process has exited, an
 //                    interactive session or a background agent is one the harness shows ended or
 //                    idle (passed in, as only the harness knows), or the process a background agent
@@ -42,6 +46,8 @@ import { git } from '../tracker/files/tree.mjs';
  * @property {string | null} item the item its `close: <ID>` subject names; null when it is not a closing commit
  * @property {string | null} dispatch its `Dispatch:` trailer
  * @property {string | null} report the message body before the trailers, when it holds anything
+ * @property {Closing[]} [behind] the commits behind a head on the branch's own line, newest first,
+ *   to its claim commit: where a round's report is when later commits followed it
  *
  * @typedef {object} Harness what the harness shows of the executor
  * @property {boolean} ended it has ended (or is idle) by the harness's own account
@@ -85,9 +91,15 @@ export function parseClosing(message) {
   };
 }
 
+/** How far back along a branch the pass reads for a report: a round is a handful of commits. */
+const DEPTH = 50;
+const CLAIM = /^claim: \S+\s*$/;
+const REPORT_ITEM = /^item:[ \t]*(\S+)/;
+
 /**
  * The heads of a dispatch's branch, local first, then the remote's copy: where an executor that
- * pushes its claim branch leaves its closing commit.
+ * pushes its claim branch leaves its closing commit. Each carries the commits behind it on the
+ * branch's own line (first parents), newest first, to the claim commit.
  * @param {string} repoRoot @param {string} branch @param {string | null} remote
  * @returns {Closing[]}
  */
@@ -100,18 +112,47 @@ export function branchHeads(repoRoot, branch, remote) {
       allowFail: true,
     }).trim();
     if (!sha || out.some((x) => x.sha === sha)) continue;
-    const message = git(repoRoot, ['log', '-1', '--format=%B', sha], { allowFail: true });
-    out.push({ ref, sha, ...parseClosing(message) });
+    // One record per commit: its hash, then its message, newest first on the branch's own line.
+    const log = git(
+      repoRoot,
+      ['log', '--first-parent', `-n${DEPTH}`, '--format=%x1e%H%x1f%B', sha],
+      { allowFail: true },
+    );
+    /** @type {Closing[]} */
+    const line = [];
+    for (const record of log.split('\x1e').slice(1)) {
+      const [commit, message = ''] = record.split('\x1f');
+      line.push({ ref, sha: commit.trim(), ...parseClosing(message) });
+      if (CLAIM.test(/** @type {Closing} */ (line.at(-1)).subject)) break;
+    }
+    const [head, ...behind] = line.length ? line : [{ ref, sha, ...parseClosing('') }];
+    out.push({ ...head, behind });
   }
   return out;
 }
 
 /**
- * The closing commit for this dispatch among a branch's heads, else null.
+ * Whether a commit carries this dispatch's report: its `Dispatch:` trailer names the dispatch, its
+ * body holds a report, and it is the closing commit for the item or its report names the item.
+ * @param {Closing} c @param {InFlight} entry
+ */
+const carries = (c, entry) =>
+  c.dispatch === entry.dispatch &&
+  Boolean(c.report) &&
+  (c.item === entry.item || REPORT_ITEM.exec(/** @type {string} */ (c.report))?.[1] === entry.item);
+
+/**
+ * The newest commit carrying this dispatch's report among a branch's heads and the commits behind
+ * them, else null.
  * @param {Closing[]} heads @param {InFlight} entry
  */
-export const closingFor = (heads, entry) =>
-  heads.find((h) => h.item === entry.item && h.dispatch === entry.dispatch && h.report) ?? null;
+export const closingFor = (heads, entry) => {
+  for (const h of heads) {
+    const found = [h, ...(h.behind ?? [])].find((c) => carries(c, entry));
+    if (found) return found;
+  }
+  return null;
+};
 
 /**
  * The report as the pass hands it on: its commit line names the head it was read from, since a
@@ -141,7 +182,9 @@ export function judgeDispatch({ entry, heads, harness, hasRecord }) {
       ? `its branch head ${other.sha.slice(0, 12)} closes ${entry.item} for ${other.dispatch ?? 'no dispatch'}, not ${entry.dispatch}`
       : head.item
         ? `its closing commit ${head.sha.slice(0, 12)} carries no report`
-        : `its branch head ${head.sha.slice(0, 12)} is not a closing commit ("${head.subject.slice(0, 60)}")`;
+        : head.dispatch && head.dispatch !== entry.dispatch
+          ? `its branch head ${head.sha.slice(0, 12)} carries Dispatch: ${head.dispatch}, not ${entry.dispatch}, and no commit on its branch carries its report`
+          : `its branch head ${head.sha.slice(0, 12)} is not a closing commit ("${head.subject.slice(0, 60)}"), and no commit behind it carries its report`;
   if (!harness) {
     return {
       state: 'foreign',
