@@ -2,11 +2,12 @@
 id: HITLD-1112
 title: The ledger and the trust log carry requested_by, accountable and acted_by on every event, as ledger v4 and trust-event v2
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-872]
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M8NCBEGW8MDT1F
 ---
 
 ## Done when
