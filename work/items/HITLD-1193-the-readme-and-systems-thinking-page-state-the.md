@@ -2,10 +2,11 @@
 id: HITLD-1193
 title: The README and systems-thinking page state the vision of product builders, cells and a leadership hub, with the built part kept honest
 kind: work
-state: planned
+state: done
 created: 2026-11-30
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8NBCTHPEMFMFE
 ---
 
 ## Done when

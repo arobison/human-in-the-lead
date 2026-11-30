@@ -2,7 +2,7 @@
 id: HITLD-1163
 title: HITLD-1054's and HITLD-871's recorded token figures are corrected from their session records
 kind: work
-state: planned
+state: done
 created: 2026-11-30
 project: HITLD-15
 needs: [HITLD-1125]
@@ -24,3 +24,5 @@ These two lines were Done-when lines 1 and 2 of HITLD-1125. The chief of staff s
 Routine data work, done by the chief of staff with `hitld ledger correct-tokens` once HITLD-1125 is on main; no code. Related: HITLD-1125, HITLD-1076, HITLD-846, HITLD-1162 (a source label for part-based corrections).
 
 Checked: searched work/items for correct-tokens, 1054 and 871 figures; the corrections were only lines in HITLD-1125, nothing else owns them.
+
+The three token corrections ran through orch-21 and are recorded as ledger events E-01M8NA7V7DA1K81H, E-01M8NA7ZFVXYYEM3 and E-01M8NA7ZRMN1T3AV.
