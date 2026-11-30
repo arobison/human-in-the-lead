@@ -2,7 +2,7 @@
 id: HITLD-938
 title: The store fallback for a machine with no keychain is a private key file, never printed JSON, and the guide says what to do with the decision file
 kind: work
-state: in-progress
+state: done
 created: 2026-11-22
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
