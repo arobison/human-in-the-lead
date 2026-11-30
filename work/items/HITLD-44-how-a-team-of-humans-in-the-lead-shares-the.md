@@ -38,3 +38,6 @@ The owner deferred this decision on 2026-11-16 (decision HITLD-430): it is desig
 
 The owner said that for proposals it is important that all the humans who need to contribute are included, not just the owner (decision HITLD-502). The light version, a proposal carrying the people to include with their input recorded under their own names, is HITLD-501. This decision stays deferred until after v0.1.0 and settles who decides and how disagreement is resolved; it should take HITLD-501's list and input records as its starting point.
 
+## Rules recorded on 2026-11-30 (HITLD-1174)
+
+The three rules are on project HITLD-53: a share list per work item; agent output private to the requester until shared; no delegation by area of the right to edit gates and thresholds. This decision starts from them when it is walked through.
