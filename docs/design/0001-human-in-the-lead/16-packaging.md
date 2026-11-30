@@ -350,6 +350,12 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `device-no-keychain`: This machine has no OS keychain hitld can store the device key in.
 - `device-key-file-inside`: The file for a new device key is inside the project's checkout or the private store, where a commit or a push would carry it.
 - `device-key-file-invalid`: The device key file holds no private key hitld can read.
+- `device-key-file-unreadable`: The device key file is a directory, or cannot be read.
+- `device-key-file-unsafe`: The device key file is a symbolic link or not a regular file, or it or its directory can be read by other users.
+- `device-key-file-exists`: Another process wrote the device key file while init was making a key; it is never overwritten.
+- `device-key-file-unwritable`: The device key file could not be written.
+- `device-key-file-empty`: --key-file was given with no path.
+- `device-key-file-unused`: --key-file was given where no key file is written: without --cloud, or with HITLD_STORE_IDENTITY set.
 - `device-not-enrolled`: This device has no key, or the owner has not approved its key (or removed it), so it may not push.
 
 

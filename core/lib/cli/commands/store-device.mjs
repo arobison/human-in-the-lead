@@ -9,9 +9,17 @@
 // owner settles; remove asks the same for a removal. `hitld rights answer`, in the owner's own
 // turn, applies the answer. The first device of an empty store asks for itself (the bootstrap).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadPolicy } from '../../policy/policy.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { openStore, privateStorePath } from '../../store/store.mjs';
@@ -296,49 +304,156 @@ export const KEY_FILES_ENTRY = '_device-keys';
  * @param {unknown} given
  */
 function keyFilePath(p, ctx, name, given) {
-  const file =
-    typeof given === 'string' && given
-      ? resolve(ctx.cwd, given)
-      : join(
-          siblingEntry(p.storeRoot, KEY_FILES_ENTRY, { env: ctx.env }),
-          `${p.projectId}.${name}.key`,
-        );
+  const own = typeof given !== 'string';
+  const file = own
+    ? join(
+        siblingEntry(p.storeRoot, KEY_FILES_ENTRY, { env: ctx.env }),
+        `${p.projectId}.${name}.key`,
+      )
+    : resolve(ctx.cwd, given);
+  // Compared by real path, so a link to the checkout or the store is seen for what it is. The
+  // file's own name is not followed: a link there is refused when it is read (readKeyFile).
+  const real = join(realExisting(dirname(file)), basename(file));
   for (const root of [p.repoRoot, p.storeRoot]) {
-    const rel = relative(resolve(root), file);
-    if (!rel.startsWith('..') && !isAbsolute(rel)) {
+    if (isInside(realExisting(root), real)) {
       throw new DevicesError(
         'device-key-file-inside',
         `${file} is inside ${root === p.repoRoot ? "the project's checkout" : 'the private store'}, where a commit or a push would carry it; give a --key-file outside both`,
       );
     }
   }
-  return file;
+  return { file, own };
+}
+
+/** Whether a path is the directory or under it. @param {string} dir @param {string} path */
+function isInside(dir, path) {
+  const rel = relative(dir, path);
+  return !(rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * A path with the symbolic links of its nearest existing ancestor resolved; the parts that do
+ * not exist yet are kept as given. @param {string} path
+ */
+function realExisting(path) {
+  let head = resolve(path);
+  /** @type {string[]} */
+  const rest = [];
+  while (!existsSync(head) && dirname(head) !== head) {
+    rest.unshift(basename(head));
+    head = dirname(head);
+  }
+  return join(existsSync(head) ? realpathSync(head) : head, ...rest);
+}
+
+/** Group and other permission bits; Windows has none to check. @param {number} mode */
+const loose = (mode) => process.platform !== 'win32' && (mode & 0o077) !== 0;
+
+/**
+ * Make the default key directory, or tighten an existing one to 0700. @param {string} dir
+ */
+function secureKeyDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw new DevicesError('device-key-file-unsafe', `${dir} is not a directory`);
+  }
+  if (loose(st.mode)) {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      throw new DevicesError(
+        'device-key-file-unsafe',
+        `${dir} can be read by other users and could not be set to mode 0700; run chmod 700 on it`,
+      );
+    }
+  }
+}
+
+/**
+ * The private key in an existing key file, or null when there is no file. Only a regular file,
+ * not a link, that no other user can read is used. A message names the file, never its contents.
+ * @param {string} file
+ */
+function readKeyFile(file) {
+  /** @type {import('node:fs').Stats} */
+  let st;
+  try {
+    st = lstatSync(file);
+  } catch (e) {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return null;
+    throw new DevicesError('device-key-file-unreadable', `${file} cannot be read`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${file} is a symbolic link; init reads a key only from a regular file`,
+    );
+  }
+  if (st.isDirectory()) {
+    throw new DevicesError('device-key-file-unreadable', `${file} is a directory, not a key file`);
+  }
+  if (!st.isFile()) {
+    throw new DevicesError('device-key-file-unsafe', `${file} is not a regular file`);
+  }
+  if (loose(st.mode)) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${file} can be read by other users (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 on it, or give another --key-file`,
+    );
+  }
+  /** @type {string} */
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    throw new DevicesError('device-key-file-unreadable', `${file} cannot be read`);
+  }
+  try {
+    return firstKey(text);
+  } catch {
+    throw new DevicesError(
+      'device-key-file-invalid',
+      `${file} holds no private key hitld can read; move it aside, or give another --key-file`,
+    );
+  }
+}
+
+/**
+ * Write a new private key to a file that must not exist yet, with mode 0600. Another writer that
+ * got there first is refused, never overwritten. @param {string} file
+ */
+export function createKeyFile(file) {
+  const made = generateIdentity();
+  try {
+    writeFileSync(file, `${made.identity}\n`, { mode: 0o600, flag: 'wx' });
+    chmodSync(file, 0o600);
+  } catch (e) {
+    const code = /** @type {NodeJS.ErrnoException} */ (e).code;
+    if (code === 'EEXIST') {
+      throw new DevicesError(
+        'device-key-file-exists',
+        `${file} appeared while init was making a key (another init, or another process); run init again to use the key in it`,
+      );
+    }
+    throw new DevicesError('device-key-file-unwritable', `${file} could not be written (${code})`);
+  }
+  return made;
 }
 
 /**
  * The private key in the key file, made there first when there is none: written once with mode
  * 0600, never overwritten, and never put in a result or a log. Run again, init reads the same key.
- * @param {string} file
+ * @param {{ file: string, own: boolean }} where @param {() => void} beforeMaking
  * @returns {{ identity: string, recipient: string, created: boolean }}
  */
-function keyFromFile(file) {
-  if (existsSync(file)) {
-    /** @type {string} */
-    let identity;
-    try {
-      identity = firstKey(readFileSync(file, 'utf8'));
-    } catch {
-      throw new DevicesError(
-        'device-key-file-invalid',
-        `${file} holds no private key hitld can read; move it aside, or give another --key-file`,
-      );
-    }
-    return { identity, recipient: recipientOf(identity), created: false };
-  }
-  const made = generateIdentity();
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, `${made.identity}\n`, { mode: 0o600, flag: 'wx' });
-  chmodSync(file, 0o600);
+function keyFromFile(where, beforeMaking) {
+  if (where.own) secureKeyDir(dirname(where.file));
+  const existing = readKeyFile(where.file);
+  if (existing) return { identity: existing, recipient: recipientOf(existing), created: false };
+  beforeMaking();
+  if (!where.own) mkdirSync(dirname(where.file), { recursive: true, mode: 0o700 });
+  const made = createKeyFile(where.file);
   return { identity: made.identity, recipient: made.recipient, created: true };
 }
 
@@ -397,6 +512,25 @@ export const deviceCommands = [
         );
       }
       checkName(name);
+      // --key-file is refused where it would do nothing, before anything is written.
+      const keyFileGiven = input['key-file'];
+      if (keyFileGiven !== undefined) {
+        if (typeof keyFileGiven !== 'string' || !keyFileGiven.trim()) {
+          throw new DevicesError('device-key-file-empty', '--key-file needs a path');
+        }
+        if (!cloud) {
+          throw new DevicesError(
+            'device-key-file-unused',
+            '--key-file applies only with --cloud: on a machine with a keychain the key goes there',
+          );
+        }
+        if (ctx.env[IDENTITY_ENV]?.trim()) {
+          throw new DevicesError(
+            'device-key-file-unused',
+            `${IDENTITY_ENV} is set in this shell, so init uses that key and writes no file; unset it to make a key in --key-file`,
+          );
+        }
+      }
       // The device's name is private from here on (design 10.3, rule 7), whatever happens next.
       const terms = recordDevice(openStore(p.storeRoot), name, ctx.now).map((t) => ({
         id: t.id,
@@ -424,9 +558,9 @@ export const deviceCommands = [
           own = firstKey(existing);
           recipient = recipientOf(own);
         } else {
-          keyFile = keyFilePath(p, ctx, name, input['key-file']);
-          if (!existsSync(keyFile)) checkNameFree(taken, name, null);
-          const k = keyFromFile(keyFile);
+          const where = keyFilePath(p, ctx, name, input['key-file']);
+          keyFile = where.file;
+          const k = keyFromFile(where, () => checkNameFree(taken, name, null));
           own = k.identity;
           recipient = k.recipient;
           created = k.created;

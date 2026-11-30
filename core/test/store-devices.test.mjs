@@ -14,8 +14,10 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createKeyFile } from '../lib/cli/commands/store-device.mjs';
 import { join } from 'node:path';
 import { main, EXIT } from '../lib/cli/main.mjs';
 import { generateIdentity, recipientOf } from '../lib/store/age.mjs';
@@ -816,6 +818,81 @@ test('device init --cloud: the key goes to a file of mode 0600, only its path is
   assert.equal(set.json.key_created, false);
   assert.equal(set.json.identity, undefined);
   assert.ok(!JSON.stringify(set.json).includes(CLOUD.identity));
+});
+
+test('device init --cloud: a key file is refused inside the checkout by real path, unsafe or unreadable when it exists, and --key-file where it does nothing', async () => {
+  const p = project();
+  const env = p.envOf('owner');
+  /** @param {string[]} more @param {NodeJS.ProcessEnv} [e] */
+  const init = (more, e = env) => hitld(['store', 'device', 'init', ...more], p.root, e);
+  const cloud = (/** @type {string} */ name, /** @type {string} */ file) =>
+    init(['--cloud', '--name', name, '--key-file', file]);
+
+  // A name that starts with ".." is still inside the checkout.
+  const dots = await cloud('example-cloud', '..k.key');
+  assert.equal(dots.json.error, 'device-key-file-inside', JSON.stringify(dots.json));
+  assert.deepEqual(
+    readdirSync(p.root).filter((f) => f.endsWith('.key')),
+    [],
+  );
+
+  // The flag where it would do nothing, and with no path, is refused before anything is written.
+  const local = await init(['--name', 'example-laptop', '--key-file', join(p.base, 'a.key')]);
+  assert.equal(local.json.error, 'device-key-file-unused');
+  const withKey = await init(
+    ['--cloud', '--name', 'example-cloud', '--key-file', join(p.base, 'a.key')],
+    p.envOf('owner', { HITLD_STORE_IDENTITY: CLOUD.identity }),
+  );
+  assert.equal(withKey.json.error, 'device-key-file-unused');
+  assert.match(withKey.json.message, /HITLD_STORE_IDENTITY is set/);
+  assert.equal((await cloud('example-cloud', '')).json.error, 'device-key-file-empty');
+
+  // A directory, and a file holding no key, have codes of their own; no contents in a message.
+  mkdirSync(join(p.base, 'a-dir.key'));
+  const dir = await cloud('example-cloud', join(p.base, 'a-dir.key'));
+  assert.equal(dir.json.error, 'device-key-file-unreadable');
+  const garbage = join(p.base, 'garbage.key');
+  writeFileSync(garbage, 'not a key at all\n', { mode: 0o600 });
+  const invalid = await cloud('example-cloud', garbage);
+  assert.equal(invalid.json.error, 'device-key-file-invalid');
+  assert.ok(!invalid.json.message.includes('not a key at all'));
+
+  // The race a concurrent writer wins is a coded refusal, and the file it wrote stays.
+  const raced = join(p.base, 'raced.key');
+  writeFileSync(raced, `${CLOUD.identity}\n`, { mode: 0o600 });
+  assert.throws(() => createKeyFile(raced), { code: 'device-key-file-exists' });
+  assert.equal(readFileSync(raced, 'utf8').trim(), CLOUD.identity);
+
+  if (process.platform === 'win32') return; // links and modes below are POSIX
+  // A link to the checkout is seen through.
+  symlinkSync(p.root, join(p.base, 'link-to-repo'));
+  const linked = await cloud('example-cloud', join(p.base, 'link-to-repo', 'k.key'));
+  assert.equal(linked.json.error, 'device-key-file-inside', JSON.stringify(linked.json));
+  assert.deepEqual(
+    readdirSync(p.root).filter((f) => f.endsWith('.key')),
+    [],
+  );
+
+  // An existing key file that is a link, or that others can read, is refused and not read.
+  const real = join(p.base, 'real.key');
+  writeFileSync(real, `${CLOUD.identity}\n`, { mode: 0o600 });
+  symlinkSync(real, join(p.base, 'link.key'));
+  const link = await cloud('example-cloud', join(p.base, 'link.key'));
+  assert.equal(link.json.error, 'device-key-file-unsafe');
+  chmodSync(real, 0o644);
+  const open = await cloud('example-cloud', real);
+  assert.equal(open.json.error, 'device-key-file-unsafe');
+  assert.match(open.json.message, /mode 644/);
+  assert.ok(!JSON.stringify(open.json).includes(CLOUD.identity));
+
+  // The default key directory is tightened to 0700 when it is looser.
+  const keys = join(p.base, 'data', 'owner', 'human-in-the-lead', '_device-keys');
+  mkdirSync(keys, { recursive: true, mode: 0o755 });
+  chmodSync(keys, 0o755);
+  const made = await init(['--cloud', '--name', 'example-cloud']);
+  assert.equal(made.code, EXIT.ok, JSON.stringify(made.json));
+  assert.equal(statSync(keys).mode & 0o777, 0o700);
+  assert.equal(statSync(made.json.identity_file).mode & 0o777, 0o600);
 });
 
 /**

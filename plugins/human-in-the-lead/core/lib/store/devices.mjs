@@ -62,6 +62,12 @@ export const DEVICE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
  *   device-no-keychain        this machine has no keychain hitld can store a key in
  *   device-key-file-inside    a new key's file would be inside the checkout or the private store
  *   device-key-file-invalid   the key file holds no private key hitld can read
+ *   device-key-file-unreadable the key file is a directory, or cannot be read
+ *   device-key-file-unsafe    the key file is a link or not a regular file, or others can read it
+ *   device-key-file-exists    another process wrote the key file first; it is never overwritten
+ *   device-key-file-unwritable the key file could not be written
+ *   device-key-file-empty     --key-file was given with no path
+ *   device-key-file-unused    --key-file was given where no key file is written
  *   device-not-enrolled       this device has no key, or the owner has not approved its key
  *   device-ask-refused        a device decision could not be asked
  * A message never carries a private key.
