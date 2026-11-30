@@ -253,3 +253,37 @@ test('a delegated approval is recorded with the acting role as decider and the d
   assert.equal(summary.median_latency_ms, 10000, 'the delegated approval’s latency is left out');
   assert.equal(summary.delegated_approvals, 1);
 });
+
+test('the environment cannot claim to be the owner: HITLD_ROLE=owner is not recorded as the role, on the ledger or the trust log', (t) => {
+  const dir = tempDir('hitld-owner-claim-');
+  t.after(() => removeTempDir(dir));
+  const store = memoryStore();
+  /** @param {NodeJS.ProcessEnv} env */
+  const as = (env) => ({ env, cwd: dir, writer: WRITER });
+  /** @param {Record<string, any>} o @param {string} item */
+  const ledgerActor = (o, item) => appendEvent(store, { event: 'merged', item }, o).event.acted_by;
+  /** @param {Record<string, any>} o @param {string} subject */
+  const trustActor = (o, subject) =>
+    recordTrustEvent(store, { kind: 'reversal', area: 'cache', subject }, AT, o).acted_by;
+
+  // The session stays; the claimed role does not.
+  const claim = as({ HITLD_ROLE: 'owner', HITLD_SESSION: 's-9' });
+  assert.deepEqual(ledgerActor(claim, 'W-1'), { session: 's-9' });
+  assert.deepEqual(trustActor(claim, 'W-1'), { session: 's-9' });
+  // With nothing else to attest, the field is left out (unknown), never the owner.
+  const only = as({ HITLD_ROLE: 'owner' });
+  assert.equal(ledgerActor(only, 'W-2'), undefined);
+  assert.equal(trustActor(only, 'W-2'), undefined);
+
+  // A normal role still works on both.
+  const cos = { role: 'chief-of-staff', session: 'cos-1' };
+  assert.deepEqual(ledgerActor(chief(dir), 'W-3'), cos);
+  assert.deepEqual(trustActor(chief(dir), 'W-3'), cos);
+
+  // By hand, with no HITLD_ROLE, as before: the session alone, or nothing.
+  const byHand = as({ HITLD_SESSION: 's-1' });
+  assert.deepEqual(ledgerActor(byHand, 'W-4'), { session: 's-1' });
+  assert.deepEqual(trustActor(byHand, 'W-4'), { session: 's-1' });
+  assert.equal(ledgerActor(as({}), 'W-5'), undefined);
+  assert.equal(trustActor(as({}), 'W-5'), undefined);
+});

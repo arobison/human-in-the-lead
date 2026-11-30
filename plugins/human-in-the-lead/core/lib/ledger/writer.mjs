@@ -89,8 +89,11 @@ export function resolveWriter(store, options = {}) {
  * `acted_by` of a ledger line or trust event records. Read from the session's environment, never
  * from a caller: an executor (the dispatch's environment or a linked worktree) is the executor role
  * with its dispatch, never its orchestrator's session, whose variables it inherits; any other
- * session gives its HITLD_ROLE, when set, and the session the run resolves. Null when nothing gives
- * either, which a reader takes as unknown.
+ * session gives its HITLD_ROLE, when set, and the session the run resolves. HITLD_ROLE=owner is
+ * never recorded as the role: the environment is not a credential, and any process can set it, so a
+ * claim to be the owner from it would put an agent's act down as the owner's (design part 4.5); the
+ * role is left out and the session still recorded. Null when nothing gives either, which a reader
+ * takes as unknown.
  * @param {import('../store/store.mjs').PrivateStore | null} store
  * @param {{ env?: NodeJS.ProcessEnv, cwd?: string }} [options]
  * @returns {{ role?: string, session?: string, dispatch?: string } | null}
@@ -102,8 +105,9 @@ export function attestedActor(store, options = {}) {
     const dispatch = env.HITLD_DISPATCH ?? '';
     return { role: 'executor', ...(DISPATCH_ID.test(dispatch) ? { dispatch } : {}) };
   }
-  const role =
-    typeof env.HITLD_ROLE === 'string' && ROLE.test(env.HITLD_ROLE) ? env.HITLD_ROLE : '';
+  const claimed = typeof env.HITLD_ROLE === 'string' ? env.HITLD_ROLE : '';
+  // Never the owner: see above. An owner running hitld by hand sets no HITLD_ROLE.
+  const role = ROLE.test(claimed) && claimed !== NOT_A_ROLE ? claimed : '';
   const { session } = resolveIdentity({ env, cwd, store });
   if (!role && !session) return null;
   return { ...(role ? { role } : {}), ...(session ? { session } : {}) };
@@ -111,6 +115,8 @@ export function attestedActor(store, options = {}) {
 
 /** A role as the ledger names one (common#/$defs/name). */
 const ROLE = /^[a-z0-9][a-z0-9._-]*$/;
+/** The role the environment may not claim (attestedActor). */
+const NOT_A_ROLE = 'owner';
 
 /** This store's own writer on this machine, made on first use. @param {import('../store/store.mjs').PrivateStore} store */
 function storeWriter(store) {
