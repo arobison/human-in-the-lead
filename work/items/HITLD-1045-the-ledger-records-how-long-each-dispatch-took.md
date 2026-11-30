@@ -2,11 +2,12 @@
 id: HITLD-1045
 title: The ledger records how long each dispatch took and how long the owner took to answer, and the ready queue's wall-time path uses them
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-25
 project: HITLD-15
 needs: [HITLD-995]
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8NG91SQ3K7MWD
 ---
 
 ## Done when
