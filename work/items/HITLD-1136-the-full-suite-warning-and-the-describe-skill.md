@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c?]
+constraint_of: [HITLD-191 c?]
 ---
 
 ## Done when
@@ -22,3 +22,5 @@ Found in the HITLD-1086 review (2026-11-29): the cadence rule is hardcoded to th
 Related: HITLD-1092 (adopt proposes the three test tiers), HITLD-315, HITLD-1087. Do it with 1092 or after it.
 
 Checked: searched work/items for full_suite and npm run check; HITLD-1092 sets the tiers per project but does not touch the warning text.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

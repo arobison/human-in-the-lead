@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-191 c?]
 source_issue: 733
 ---
 
@@ -25,3 +25,5 @@ Issue #733: a `work check` process ran for about half a day after a gate or exec
 Cause not confirmed [Guessing]: a worktree or temporary repository whose root lookup returned `/`. The first step is a reproduction (HITLD-30 pattern). Related: HITLD-600 (read commands read only what they need, with a cost budget) covers a bound for reads in general; this item is the refusal for a wrong root and the bound for the check.
 
 Checked: searched work/items for filesystem root, walk, home directory and runaway; HITLD-600 (proposed) is the nearest, it does not refuse a root of `/`.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

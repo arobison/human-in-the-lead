@@ -6,7 +6,7 @@ state: proposed
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1114]
-constraint_of: [HITLD-67 c?]
+constraint_of: [HITLD-404 c1]
 ---
 
 ## Done when
@@ -28,3 +28,5 @@ Parked by the owner (decision HITLD-1133, 2026-11-29): the HITLD-1114 probe saw 
 Owner-held: guard hook. rc.3 (decision HITLD-1106); retarget if the probe is positive early. Related: HITLD-674 (store attach).
 
 Checked: searched work/items for store attach, add_repo and hook; HITLD-674 covers the attach behaviour, none covers a hook for it.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-404 c1 by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

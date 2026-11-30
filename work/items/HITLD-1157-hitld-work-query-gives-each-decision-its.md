@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-191 c?]
 source_issue: 418
 ---
 
@@ -25,3 +25,5 @@ Issue #418: a board that leads with what needs the owner cannot sort decisions b
 Owner-held: item schema, the public read surface. Same pattern as HITLD-126 and the token-estimate fields. The owner's rule (no deadline is set by hand) stays: the deadline here is the one a drafted decision already carries, not a new one.
 
 Checked: searched work/items for deadline, default and work query; HITLD-45 mentions a milestone's external deadline, HITLD-509 and 532 are other deadlines; no item puts a decision's default in `work query`.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

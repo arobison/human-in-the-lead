@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-191 c?]
 source_issue: 388
 ---
 
@@ -24,3 +24,5 @@ Issue #388: a consumer's board marked two milestone loops while `work check` rep
 Owner-held: design rule and the data model. The cycle check exists (`findCycles` in core/lib/tracker/files/graph.mjs, called from check.mjs and views.mjs), so the first step is to find out why the report differs; do not assume the check is missing. HITLD-343, 767 and 784 changed how milestone links live on the item and are the nearest history.
 
 Checked: searched work/items for milestone cycle, one milestone, findCycles and shared item; HITLD-343, 767, 784 and 90 cover membership and merge behavior, none decides one-milestone-per-item or the cycle report.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c1]
+constraint_of: [HITLD-405 c2]
 source_issue: 386
 ---
 
@@ -25,3 +25,5 @@ Issue #386: on a desktop-app harness a session start in another folder needs the
 Owner-held: skill text. The issue also proposes that the orchestrator's `start_session` line say whether the start is already approved; that is a second step in the orchestrate skill's report shape and should be its own item if the owner wants it. HITLD-598 (the chief of staff does not message the owner about events that need nothing) and HITLD-154 (a wait that eats the owner's attention) are near neighbors and neither says this.
 
 Checked: searched work/items for waiting, wait on the owner, harness turn and start_session; HITLD-598, 154, 1046 and 1014 touch the owner's waits and none requires naming what a wait is for.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-405 c2 by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).

@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-29
 project: HITLD-15
-constraint_of: [HITLD-67 c?]
+constraint_of: [HITLD-191 c?]
 ---
 
 ## Done when
@@ -23,3 +23,5 @@ HITLD-901 row 8: groups and trains can only be made at a terminal by a person wh
 Size L, release path, owner-held. Order: before any project ships two packages, and before the terminal-only path is the only route. Nothing in this repository uses a group or train today. File stays proposed until a consumer needs it.
 
 Checked: searched work/items for groups, trains and several records; HITLD-762 and 898 built the terminal-path groups and trains (done) and say nothing about the pull-request path.
+
+Moved on 2026-11-30 from HITLD-67 to HITLD-191 c? by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).
