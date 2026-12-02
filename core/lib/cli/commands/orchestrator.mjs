@@ -1273,9 +1273,9 @@ function githubFor(p, ctx) {
  * role is refused. A branch with a live dispatch is the queue's, and refused. It needs no lease; of
  * the queue's state it changes only the approval it used, which it removes, read again just before
  * the write so a change made meanwhile stays. The merge is recorded as the queue records one
- * (recordPullMerges): a `merged` event, for each work item it sets done, and the trust events. An
- * item another branch is the work of (a dispatch in flight on it, or queued to merge from it) is
- * not recorded merged: its own branch has not merged (HITLD-1126); the result names it under
+ * (recordPullMerges): a `merged` event for each work item it sets done that no other branch is the
+ * work of, and the trust events. An item another branch is the work of (itemBranches) is not
+ * recorded merged, since its own branch has not merged (HITLD-1126); the result names it under
  * not_recorded.
  * @param {any} p @param {any} ctx @param {Record<string, unknown>} input
  * @param {string[]} notes
@@ -1431,11 +1431,12 @@ const askedOf = (p) => (id) =>
 /**
  * The ledger's `merged` event for each item a merged pull request merges and the trust events for
  * them (design 14.2): the one record of a merge, the queue's and `hitld merge --tracker-only`'s
- * alike, so a dispatch never stays awaiting merge after either (HITLD-871). An item is recorded
- * merged only by a merge of its own branch: when the ledger has it the work of other branches (a
- * dispatch in flight on it, or queued to merge from it), a merge that sets it done from another
- * branch records no `merged` event for it, and its trust events name the pull request instead
- * (HITLD-1126).
+ * alike (HITLD-871). An item is recorded merged only by a merge of its own branch: when the ledger
+ * has it the work of other branches (itemBranches: a dispatch in flight on it, one queued to merge
+ * from it, or its latest dispatch, reported or interrupted and not ended), a merge that sets it
+ * done from another branch records no `merged` event for it, its dispatch stays awaiting its own
+ * branch's merge, and its trust events name the pull request instead (HITLD-1126). An item without
+ * such a branch is recorded merged by whichever merge sets it done.
  * @param {any} p @param {(e: Record<string, any>) => unknown} record the run's, or the ledger's
  * @param {MergeRecord[]} merged
  * @returns {{ item: string, branches: string[] }[]} the items not recorded merged, with their own

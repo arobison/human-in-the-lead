@@ -589,7 +589,7 @@ test('queueBranch: a dispatch in flight on the branch, or one queued to merge fr
   );
 });
 
-test('itemBranches: the branches of the dispatches in flight on an item and the one it is queued to merge from; none once it merges or no dispatch holds it', () => {
+test('itemBranches: the branches of the dispatches in flight on an item, the one it is queued to merge from, and the latest dispatch not yet ended; none once it merges or no dispatch holds it', () => {
   const dispatched = { event: 'dispatched', dispatch: 'D-1', item: 'W-1', branch: 'hitld/W-1' };
   assert.deepEqual([...itemBranches([dispatched], 'W-1')], ['hitld/W-1']);
   assert.deepEqual([...itemBranches([dispatched], 'W-2')], []);
@@ -610,9 +610,25 @@ test('itemBranches: the branches of the dispatches in flight on an item and the 
   const merged = { event: 'merged', item: 'W-1' };
   assert.deepEqual([...itemBranches([dispatched, reported, verified, merged], 'W-1')], []);
   assert.deepEqual(
-    [...itemBranches([dispatched, { event: 'abandoned', dispatch: 'D-1' }], 'W-1')],
+    [...itemBranches([dispatched, { event: 'abandoned', dispatch: 'D-1', item: 'W-1' }], 'W-1')],
     [],
   );
+  // Reported, or interrupted, and not verified yet: the dispatch's branch is still the item's.
+  assert.deepEqual([...itemBranches([dispatched, reported], 'W-1')], ['hitld/W-1']);
+  const interrupted = { event: 'interrupted', dispatch: 'D-1', item: 'W-1' };
+  assert.deepEqual([...itemBranches([dispatched, interrupted], 'W-1')], ['hitld/W-1']);
+  // The branch a dispatch started on counts when the dispatched event named none.
+  const bare = { event: 'dispatched', dispatch: 'D-3', item: 'W-3' };
+  const started = { event: 'started', dispatch: 'D-3', branch: 'hitld/W-3' };
+  const done = { event: 'reported', dispatch: 'D-3', item: 'W-3' };
+  assert.deepEqual([...itemBranches([bare, started, done], 'W-3')], ['hitld/W-3']);
+  // Unclaimed or reverted ends it.
+  for (const end of [
+    { event: 'unclaimed', item: 'W-1' },
+    { event: 'reverted', item: 'W-1' },
+  ]) {
+    assert.deepEqual([...itemBranches([dispatched, reported, end], 'W-1')], []);
+  }
 });
 
 test('--tracker-only: a recorded answer and a recorded choice merge under the delegation, with the owner sign-off and Delegated-by', () => {
@@ -1071,6 +1087,21 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
       at: new Date().toISOString(),
     });
     assert.ok(awaitingMerge(readLedger(store).events).some((w) => w.item === 'W-3'));
+    // A third, W-5, whose dispatch reported on its own branch and is not verified yet: in flight
+    // no more and not queued, its branch is still its own, so it is not recorded merged either.
+    appendEvent(store, {
+      event: 'dispatched',
+      dispatch: 'D-901',
+      item: 'W-5',
+      branch: 'old/W-5',
+      at: new Date().toISOString(),
+    });
+    appendEvent(store, {
+      event: 'reported',
+      dispatch: 'D-901',
+      item: 'W-5',
+      at: new Date().toISOString(),
+    });
     git(c.root, 'fetch', '-q', 'origin');
     git(c.root, 'merge', '-q', '--ff-only', 'origin/main');
     const closing = push('tracker/close', {
@@ -1085,6 +1116,13 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
       'work/items/W-4-by-hand.md': item({
         id: 'W-4',
         title: 'By hand',
+        kind: 'work',
+        state: 'done',
+        touches: ['src/other.js'],
+      }),
+      'work/items/W-5-reported.md': item({
+        id: 'W-5',
+        title: 'Reported',
         kind: 'work',
         state: 'done',
         touches: ['src/other.js'],
@@ -1104,10 +1142,14 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
     assert.equal(ok.exit, 0, JSON.stringify(ok.result));
     const closed = await hitld(['merge', '--tracker-only', String(closing)]);
     assert.equal(closed.exit, 0, JSON.stringify(closed.result));
-    assert.deepEqual(closed.result.merged.closed, ['W-3', 'W-4']);
-    assert.deepEqual(closed.result.not_recorded, [{ item: 'W-3', branches: ['old/W-3'] }]);
+    assert.deepEqual(closed.result.merged.closed, ['W-3', 'W-4', 'W-5']);
+    assert.deepEqual(closed.result.not_recorded, [
+      { item: 'W-3', branches: ['old/W-3'] },
+      { item: 'W-5', branches: ['old/W-5'] },
+    ]);
     const later = readLedger(store).events;
     assert.equal(later.filter((e) => e.event === 'merged' && e.item === 'W-3').length, 0);
+    assert.equal(later.filter((e) => e.event === 'merged' && e.item === 'W-5').length, 0);
     assert.ok(awaitingMerge(later).some((w) => w.item === 'W-3' && w.branch === 'old/W-3'));
     assert.ok(
       later.some((e) => e.event === 'merged' && e.item === 'W-4' && e.branch === 'tracker/close'),

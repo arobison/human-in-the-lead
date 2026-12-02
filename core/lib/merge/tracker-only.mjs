@@ -42,6 +42,7 @@ import { join } from 'node:path';
 import { STRICT, checkCommits } from '../guard/classification.mjs';
 import { queuedBranches } from '../dispatch/plan.mjs';
 import { inflight } from '../ledger/inflight.mjs';
+import { effectiveEvents } from '../ledger/summary.mjs';
 import { parseItem } from '../tracker/files/frontmatter.mjs';
 import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
 import {
@@ -79,7 +80,8 @@ import { QUARANTINE_PATH } from './quarantine.mjs';
  *   approval: { number: number, at: string, by: string, head: string } | null,
  *   changed: string[], closed: string[], reverse: string }} TrackerOnlyMerged approval: the owner's
  *   recorded yes it merged with, for the caller to mark used; closed: the work items the merge sets
- *   done, each of which the caller records as merged
+ *   done, each of which the caller records as merged unless another branch is its work
+ *   (itemBranches, HITLD-1126)
  */
 
 /**
@@ -99,8 +101,10 @@ export function queueBranch(events, branch) {
 
 /**
  * The branches an item is the work of, from the ledger (HITLD-1126): those of the dispatches in
- * flight on it, and the one it is queued to merge from. Empty when no dispatch holds it. A merge of
- * any other branch that sets the item done is not the item's merge, and records none for it.
+ * flight on it, the one it is queued to merge from, and the latest dispatch's on it that no
+ * `merged`, `reverted`, `abandoned` or `unclaimed` event has ended (one that reported or was
+ * interrupted and is not verified yet). Empty when no dispatch holds it. A merge of any other
+ * branch that sets the item done is not the item's merge, and records none for it.
  * @param {Record<string, any>[]} events the ledger's events @param {string} item
  * @returns {Set<string>}
  */
@@ -111,8 +115,27 @@ export function itemBranches(events, item) {
   const queued = queuedBranches(/** @type {any} */ (events))
     .filter((q) => q.item === item)
     .map((q) => q.branch);
-  return new Set([...running, ...queued]);
+  /** @type {{ dispatch: string, branch: string | null } | null} */
+  let latest = null;
+  for (const e of effectiveEvents(/** @type {any} */ (events))) {
+    if (e.event === 'dispatched' && String(e.item) === item && typeof e.dispatch === 'string') {
+      latest = { dispatch: e.dispatch, branch: typeof e.branch === 'string' ? e.branch : null };
+    } else if (latest && e.event === 'started' && e.dispatch === latest.dispatch) {
+      if (typeof e.branch === 'string') latest.branch = e.branch;
+    } else if (
+      latest &&
+      ENDS_CLAIM.includes(e.event) &&
+      String(e.item) === item &&
+      (e.dispatch === undefined || e.dispatch === latest.dispatch)
+    ) {
+      latest = null;
+    }
+  }
+  return new Set([...running, ...queued, ...(latest?.branch ? [latest.branch] : [])]);
 }
+
+/** The events after which an item's latest dispatch no longer holds it (itemBranches). */
+const ENDS_CLAIM = ['merged', 'reverted', 'abandoned', 'unclaimed'];
 
 /**
  * The owner's yes to this pull request, recorded ahead for its branch, that holds for this head as
