@@ -98,6 +98,23 @@ export function queueBranch(events, branch) {
 }
 
 /**
+ * The branches an item is the work of, from the ledger (HITLD-1126): those of the dispatches in
+ * flight on it, and the one it is queued to merge from. Empty when no dispatch holds it. A merge of
+ * any other branch that sets the item done is not the item's merge, and records none for it.
+ * @param {Record<string, any>[]} events the ledger's events @param {string} item
+ * @returns {Set<string>}
+ */
+export function itemBranches(events, item) {
+  const running = inflight(/** @type {any} */ (events))
+    .filter((d) => String(d.item) === item && d.branch)
+    .map((d) => String(d.branch));
+  const queued = queuedBranches(/** @type {any} */ (events))
+    .filter((q) => q.item === item)
+    .map((q) => q.branch);
+  return new Set([...running, ...queued]);
+}
+
+/**
  * The owner's yes to this pull request, recorded ahead for its branch, that holds for this head as
  * the queue holds one (aheadHolds), or null; `stale` when one was recorded for it and the branch
  * moved since by more than a merge of main.

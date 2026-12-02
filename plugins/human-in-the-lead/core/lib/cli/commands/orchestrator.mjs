@@ -140,7 +140,7 @@ import {
 } from '../../merge/pull-request.mjs';
 import { delegationRefusal, delegationUnusable } from '../../merge/delegation.mjs';
 import { duplicateIds } from '../../tracker/files/check.mjs';
-import { mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
+import { itemBranches, mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
 import { closeByTrailer } from '../../tracker/files/closing.mjs';
 import { parseItem } from '../../tracker/files/frontmatter.mjs';
 import { git, loadWorkTree } from '../../tracker/files/tree.mjs';
@@ -1273,7 +1273,10 @@ function githubFor(p, ctx) {
  * role is refused. A branch with a live dispatch is the queue's, and refused. It needs no lease; of
  * the queue's state it changes only the approval it used, which it removes, read again just before
  * the write so a change made meanwhile stays. The merge is recorded as the queue records one
- * (recordPullMerges): a `merged` event, for each work item it sets done, and the trust events.
+ * (recordPullMerges): a `merged` event, for each work item it sets done, and the trust events. An
+ * item another branch is the work of (a dispatch in flight on it, or queued to merge from it) is
+ * not recorded merged: its own branch has not merged (HITLD-1126); the result names it under
+ * not_recorded.
  * @param {any} p @param {any} ctx @param {Record<string, unknown>} input
  * @param {string[]} notes
  */
@@ -1390,7 +1393,7 @@ function trackerOnlyMerge(p, ctx, input, notes) {
     approval: used ? { at: used.at, presented_at: null, as_presented: true } : null,
     delegated_by: m.delegated_by,
   };
-  recordPullMerges(
+  const notRecorded = recordPullMerges(
     p,
     (e) => appendEvent(p.store, e),
     m.closed.length ? m.closed.map((item) => ({ ...record, item })) : [record],
@@ -1398,6 +1401,8 @@ function trackerOnlyMerge(p, ctx, input, notes) {
   return {
     ok: true,
     merged: m,
+    // The items it set done that another branch is the work of: no `merged` event for them.
+    ...(notRecorded.length ? { not_recorded: notRecorded } : {}),
     // Whether the private term list was read for the commit guard (HITLD-824).
     list_found: said.list_found === true,
     next: m.delegated_by
@@ -1426,12 +1431,33 @@ const askedOf = (p) => (id) =>
 /**
  * The ledger's `merged` event for each item a merged pull request merges and the trust events for
  * them (design 14.2): the one record of a merge, the queue's and `hitld merge --tracker-only`'s
- * alike, so a dispatch never stays awaiting merge after either (HITLD-871).
+ * alike, so a dispatch never stays awaiting merge after either (HITLD-871). An item is recorded
+ * merged only by a merge of its own branch: when the ledger has it the work of other branches (a
+ * dispatch in flight on it, or queued to merge from it), a merge that sets it done from another
+ * branch records no `merged` event for it, and its trust events name the pull request instead
+ * (HITLD-1126).
  * @param {any} p @param {(e: Record<string, any>) => unknown} record the run's, or the ledger's
  * @param {MergeRecord[]} merged
+ * @returns {{ item: string, branches: string[] }[]} the items not recorded merged, with their own
+ *   branches
  */
 function recordPullMerges(p, record, merged) {
+  const events = readLedger(p.store).events;
+  /** @type {{ item: string, branches: string[] }[]} */
+  const notRecorded = [];
+  /** @type {MergeRecord[]} */
+  const subjects = [];
   for (const m of merged) {
+    const own = m.item ? itemBranches(events, m.item) : new Set();
+    if (m.item && own.size && !own.has(m.branch)) {
+      notRecorded.push({ item: m.item, branches: [...own] });
+      // The trust record keeps the merge, under the pull request, once.
+      if (!subjects.some((s) => s.item === null && s.number === m.number)) {
+        subjects.push({ ...m, item: null });
+      }
+      continue;
+    }
+    subjects.push(m);
     // A merge that sets no item done has no item to record merged: the trust record has it.
     if (!m.item) continue;
     record({
@@ -1454,8 +1480,9 @@ function recordPullMerges(p, record, merged) {
   }
   // Approvals and delegated merges are trust evidence (design 14.2).
   const trustAt = new Date().toISOString();
-  const subjects = merged.map((m) => ({ ...m, url: '', item: m.item ?? `#${m.number}` }));
-  for (const ev of pullTrustEvents(subjects, p.policy)) recordTrustEvent(p.store, ev, trustAt);
+  const trust = subjects.map((m) => ({ ...m, url: '', item: m.item ?? `#${m.number}` }));
+  for (const ev of pullTrustEvents(trust, p.policy)) recordTrustEvent(p.store, ev, trustAt);
+  return notRecorded;
 }
 
 /**
