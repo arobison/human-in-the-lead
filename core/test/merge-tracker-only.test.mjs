@@ -15,12 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { compileTerms } from '../lib/guard/private-terms.mjs';
-import {
-  CLAIM_KEYS,
-  delegatedTrackerScope,
-  standingAnswers,
-  unverifiedAnswers,
-} from '../lib/merge/answers.mjs';
+import { CLAIM_KEYS, delegatedTrackerScope, unverifiedAnswers } from '../lib/merge/answers.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import {
   approveAhead,
@@ -89,12 +84,12 @@ const D2_PATH = `work/${LAYOUT.folders.item}/D-2-decision-d-2.md`;
 
 /**
  * D-2 as the rights flow and the tracker write a recorded choice: the decision filed from its ask
- * record, answered "A. Yes" at AT via chat by the owner, set done.
+ * record, answered (by default "A. Yes" at AT) via chat by the owner, set done.
  */
-const recordedChoice = () => {
+const recordedChoice = (answer_ = 'A. Yes', at = AT) => {
   const { data, body } = draftStored(askedDraft(D2_ASKED), LAYOUT, '2026-11-20');
   const answer = toStored(
-    answeredFields({ answer: 'A. Yes', at: AT, via: 'chat', by: 'owner' }),
+    answeredFields({ answer: answer_, at, via: 'chat', by: 'owner' }),
     'decision',
     LAYOUT,
   ).stored;
@@ -408,95 +403,184 @@ test('the answer is written again from the recorded text: an answered event with
   }
 });
 
-test('an answer a later correction superseded is not the record: a file naming its answered_at waits (HITLD-1128)', () => {
+test('every answer check reads the same standing answer, and none passes where the lookups before HITLD-1128 waited', () => {
   const t = setup();
   try {
     const LATER = '2026-11-21T08:00:00.000Z';
-    /** D-1 and D-2 answered "A. Yes" at AT, each corrected later to "B. No: it waits". */
-    const corrected = [
-      { id: 'answered-D-1', event: 'answered', decision: 'D-1', at: AT, text: 'A. Yes' },
-      { id: 'answered-D-2', event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' },
-      {
-        id: 'fix-D-1',
-        event: 'answered',
-        decision: 'D-1',
-        at: LATER,
-        text: 'B. No: it waits',
-        corrects: 'answered-D-1',
-      },
-      {
-        id: 'fix-D-2',
-        event: 'answered',
-        decision: 'D-2',
-        at: LATER,
-        text: 'B. No: it waits',
-        corrects: 'answered-D-2',
-      },
-    ];
-    assert.deepEqual(
-      standingAnswers(corrected).map((e) => e.id),
-      ['fix-D-1', 'fix-D-2'],
-    );
-    // A correction earlier in the ledger than the event it names supersedes nothing.
-    assert.deepEqual(
-      standingAnswers([corrected[2], corrected[0]]).map((e) => e.id),
-      ['fix-D-1', 'answered-D-1'],
-    );
-    // A decision already on main, answered as the superseded event recorded it: it waits.
-    const files = { 'work/items/D-1.md': decision('D-1', answered('A. Yes')) };
-    const a = t.scope('c/answer', files, { events: corrected });
-    assert.deepEqual(a.waits, ['work/items/D-1.md']);
-    assert.match(a.why[0], /no answer to it with its text is recorded/);
-    // The same file with the answer standing passes: the correction is what makes it wait.
-    assert.deepEqual(t.scope('c/answer-ok', files, { events: corrected.slice(0, 2) }).waits, []);
-    // A decision the branch adds, written from the superseded answer: it waits.
-    const c = t.scope('c/choice', { [D2_PATH]: recordedChoice() }, { events: corrected });
-    assert.deepEqual(c.waits, [D2_PATH]);
-    assert.match(c.why[0], /no answer to it with its text is recorded/);
-    // A correction is not itself an answer the check writes again from: a file naming its time
-    // waits, as it does in the other two checks.
-    const fixed = t.scope(
-      'c/correction',
-      {
-        'work/items/D-1.md': decision(
-          'D-1',
-          answered('B. No: it waits').replace(`answered_at: ${AT}`, `answered_at: ${LATER}`),
-        ),
-      },
-      { events: corrected },
-    );
-    assert.deepEqual(fixed.waits, ['work/items/D-1.md']);
-    assert.match(fixed.why[0], /no answer to it with its text is recorded/);
-    // A later answer, then a correction of it: the earlier answer does not stand in its place, so
-    // a decision the branch adds from the earlier answer waits.
     const LATEST = '2026-11-22T08:00:00.000Z';
-    const reanswered = [
-      { id: 'answered-D-2', event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' },
-      { id: 'again-D-2', event: 'answered', decision: 'D-2', at: LATER, text: 'B. No: it waits' },
-      {
-        id: 'fix-again-D-2',
-        event: 'answered',
-        decision: 'D-2',
-        at: LATEST,
-        text: 'B. No: it waits',
-        corrects: 'again-D-2',
-      },
-    ];
-    const r = t.scope('c/fallback', { [D2_PATH]: recordedChoice() }, { events: reanswered });
-    assert.deepEqual(r.waits, [D2_PATH]);
-    assert.match(r.why[0], /no answer to it with its text is recorded/);
-    // The answer check the pull request queue runs: the superseded answer is not recorded.
-    const head = git(t.root, 'rev-parse', 'c/answer');
-    const check = (/** @type {Record<string, any>[]} */ events) =>
-      unverifiedAnswers({
+    const A = 'A. Yes';
+    const B = 'B. No: it waits';
+    /** Each answer a file could carry: its text and its answered_at. */
+    const answers = /** @type {[string, string][]} */ ([
+      [A, AT],
+      [B, AT],
+      [A, LATER],
+      [B, LATER],
+    ]);
+    /** @param {[string, string]} x */
+    const key = ([text, at]) => `${text}@${at}`;
+    // One branch per decision and answer: D-1 answered on main's open decision, D-2 added.
+    /** @type {Record<string, { head: string, base: string, path: string }>} */
+    const heads = {};
+    answers.forEach(([text, at], n) => {
+      const files = {
+        'D-1': [
+          'work/items/D-1.md',
+          decision('D-1', answered(text).replace(`answered_at: ${AT}`, `answered_at: ${at}`)),
+        ],
+        'D-2': [D2_PATH, recordedChoice(text, at)],
+      };
+      for (const [d, [path, text_]] of Object.entries(files)) {
+        t.branch(`d/${d}/${n}`, { [path]: text_ });
+        const head = git(t.root, 'rev-parse', `d/${d}/${n}`);
+        heads[`${d}|${key([text, at])}`] = {
+          head,
+          base: git(t.root, 'merge-base', 'main', head),
+          path,
+        };
+      }
+    });
+    /** @typedef {(h: { head: string, base: string, path: string }, events: Record<string, any>[]) => boolean} Pass */
+    /** @type {Pass} */
+    const unverified = (h, events) =>
+      unverifiedAnswers({ dir: t.root, ...h, paths: [h.path], events }).length === 0;
+    /** @type {Pass} */
+    const scoped = (h, events) => {
+      const r = delegatedTrackerScope({
         dir: t.root,
-        base: git(t.root, 'merge-base', 'main', head),
-        head,
-        paths: Object.keys(files),
+        ...h,
+        paths: [h.path],
+        claimed: null,
         events,
-      }).map((x) => x.why);
-    assert.deepEqual(check(corrected), [`no answer to D-1 at ${AT} is recorded`]);
-    assert.deepEqual(check(corrected.slice(0, 2)), []);
+        layout: LAYOUT,
+        asked: (id) => (id === 'D-2' ? D2_ASKED : null),
+      });
+      return r.waits.length === 0 && r.refused.length === 0;
+    };
+    // The lookups each check ran on main before HITLD-1128, written out: which answer each read.
+    /** @typedef {(events: Record<string, any>[], id: string, at: string) => Record<string, any> | undefined} Before */
+    /** @type {Record<string, Before>} */
+    const before = {
+      unverified: (events, id, at) =>
+        events
+          .filter(
+            (e) =>
+              e.event === 'answered' && typeof e.decision === 'string' && e.corrects === undefined,
+          )
+          .find((e) => e.decision === id && e.at === at),
+      onlyAnswered: (events, id, at) =>
+        events.find((e) => e.event === 'answered' && e.decision === id && e.at === at),
+      recordedChoice: (events, id, at) => {
+        const e = events.findLast(
+          (x) => x.event === 'answered' && x.decision === id && x.corrects === undefined,
+        );
+        return e?.at === at ? e : undefined;
+      },
+    };
+    /** The checks: the decision each reads, how it is run, and its lookup before HITLD-1128. */
+    const checks = /** @type {[string, string, Pass, Before][]} */ ([
+      ['unverifiedAnswers D-1', 'D-1', unverified, before.unverified],
+      ['onlyAnswered D-1', 'D-1', scoped, before.onlyAnswered],
+      ['unverifiedAnswers D-2', 'D-2', unverified, before.unverified],
+      ['notTheRecordedChoice D-2', 'D-2', scoped, before.recordedChoice],
+    ]);
+    /**
+     * @param {string} d @param {string} name @param {string} text @param {string} at
+     * @param {Record<string, any>} [more]
+     */
+    const ev = (d, name, text, at, more = {}) => ({
+      id: `${name}-${d}`,
+      event: 'answered',
+      decision: d,
+      at,
+      text,
+      ...more,
+    });
+    /** @param {string} d @param {string} target */
+    const stray = (d, target) => ({
+      id: `s-${d}`,
+      event: 'logged',
+      text: 'stray',
+      corrects: `${target}-${d}`,
+    });
+    /**
+     * Each ledger, for one decision, and the answer that stands in it (null: none, so every
+     * check waits).
+     * @type {Record<string, [(d: string) => Record<string, any>[], string | null]>}
+     */
+    const cases = {
+      neverCorrected: [(d) => [ev(d, 'x', A, AT)], key([A, AT])],
+      noId: [(d) => [{ event: 'answered', decision: d, at: AT, text: A }], key([A, AT])],
+      twoPlainAnswers: [(d) => [ev(d, 'x', A, AT), ev(d, 'y', B, LATER)], key([B, LATER])],
+      correctionBeforeItsTarget: [
+        (d) => [ev(d, 'c', B, LATER, { corrects: `x-${d}` }), ev(d, 'x', A, AT)],
+        key([A, AT]),
+      ],
+      corrected: [(d) => [ev(d, 'x', A, AT), ev(d, 'c', B, LATER, { corrects: `x-${d}` })], null],
+      correctionChain: [
+        (d) => [
+          ev(d, 'x', A, AT),
+          ev(d, 'c1', B, LATER, { corrects: `x-${d}` }),
+          ev(d, 'c2', A, LATEST, { corrects: `c1-${d}` }),
+        ],
+        null,
+      ],
+      onlyThroughACorrection: [(d) => [ev(d, 'x', A, AT, { corrects: `z-${d}` })], null],
+      laterAnswerCorrected: [
+        (d) => [
+          ev(d, 'x', A, AT),
+          ev(d, 'y', B, LATER),
+          ev(d, 'c', B, LATEST, { corrects: `y-${d}` }),
+        ],
+        null,
+      ],
+      sameAtStrayCorrection: [(d) => [ev(d, 'x', A, AT), ev(d, 'y', B, AT), stray(d, 'x')], null],
+      sameAtCorrectionFirst: [
+        (d) => [ev(d, 'x', A, AT, { corrects: `z-${d}` }), ev(d, 'y', B, AT)],
+        null,
+      ],
+      sameAtCorrectedFirst: [(d) => [ev(d, 'x', B, AT), ev(d, 'y', A, AT), stray(d, 'x')], null],
+    };
+    for (const [name, [ledger, stands]] of Object.entries(cases)) {
+      const events = [...ledger('D-1'), ...ledger('D-2')];
+      for (const [check, d, pass, lookup] of checks) {
+        const passed = answers.filter((x) => pass(heads[`${d}|${key(x)}`], events));
+        // Never looser than before: each answer it passes, the lookup before read with that text.
+        for (const [text, at] of passed) {
+          assert.equal(lookup(events, d, at)?.text, text, `${name}: ${check} passes ${text}@${at}`);
+        }
+        assert.deepEqual(passed.map(key), stands === null ? [] : [stands], `${name}: ${check}`);
+      }
+    }
+    // Why a check waits, when the answer it names was superseded.
+    const corrected = [...cases.corrected[0]('D-1'), ...cases.corrected[0]('D-2')];
+    const why = (/** @type {string} */ path, /** @type {string} */ k) => {
+      const h = heads[k];
+      return delegatedTrackerScope({
+        dir: t.root,
+        ...h,
+        paths: [path],
+        claimed: null,
+        events: corrected,
+        layout: LAYOUT,
+        asked: (id) => (id === 'D-2' ? D2_ASKED : null),
+      }).waits.map((x) => x.why);
+    };
+    assert.match(
+      why('work/items/D-1.md', `D-1|${key([A, AT])}`)[0],
+      /no answer to it with its text is recorded/,
+    );
+    assert.match(
+      why(D2_PATH, `D-2|${key([A, AT])}`)[0],
+      /no answer to it with its text is recorded/,
+    );
+    const h = heads[`D-1|${key([A, AT])}`];
+    assert.deepEqual(
+      unverifiedAnswers({ dir: t.root, ...h, paths: [h.path], events: corrected }).map(
+        (x) => x.why,
+      ),
+      [`no answer to D-1 at ${AT} is recorded`],
+    );
   } finally {
     t.done();
   }
