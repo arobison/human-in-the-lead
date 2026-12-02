@@ -41,6 +41,27 @@ function dataAt(dir, commit, path) {
 }
 
 /**
+ * The answered events that still stand: each one no later event corrects (HITLD-1128). The
+ * ledger's effective events keep an answered event a correction names, since a correction counts
+ * there only when it names the same item or dispatch, and an answered event carries neither; an
+ * answer a correction superseded is not the record, so a file naming it waits. Any later event
+ * naming it counts: a stray correction only makes a merge wait for the owner.
+ * @param {Record<string, any>[]} events
+ * @returns {Record<string, any>[]}
+ */
+export function standingAnswers(events) {
+  const corrected = new Set();
+  /** @type {Record<string, any>[]} */
+  const out = [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.event === 'answered' && !(e.id !== undefined && corrected.has(e.id))) out.push(e);
+    if (e.corrects !== undefined) corrected.add(e.corrects);
+  }
+  return out.reverse();
+}
+
+/**
  * A decision's answer fields, or null when the data is not a decision item.
  * @param {Record<string, string | string[]> | null} data
  */
@@ -65,8 +86,8 @@ function answerOf(data) {
 export function unverifiedAnswers(o) {
   /** @type {{ decision: string, path: string, why: string }[]} */
   const out = [];
-  const answered = o.events.filter(
-    (e) => e.event === 'answered' && typeof e.decision === 'string' && e.corrects === undefined,
+  const answered = standingAnswers(o.events).filter(
+    (e) => typeof e.decision === 'string' && e.corrects === undefined,
   );
   for (const path of o.paths) {
     if (!path.endsWith('.md')) continue;
@@ -247,12 +268,12 @@ export function claimedBeyond(before, after, dispatch) {
 const madePrecedent = (e) => (typeof e.made_precedent === 'string' ? e.made_precedent : null);
 
 /**
- * The answer the ledger recorded for a decision: its latest effective answered event.
+ * The answer the ledger recorded for a decision: its latest answered event that still stands
+ * (standingAnswers) and is not itself a correction.
  * @param {Record<string, any>[]} events @param {string} id
  */
 const recordedAnswer = (events, id) =>
-  events.findLast((e) => e.event === 'answered' && e.decision === id && e.corrects === undefined) ??
-  null;
+  standingAnswers(events).findLast((e) => e.decision === id && e.corrects === undefined) ?? null;
 
 /**
  * Why a decision's file changes by more than being answered, or null when it changes only so: the
@@ -271,8 +292,8 @@ export function onlyAnswered(before, after, events) {
   if (b.answer !== undefined && b.answer !== null) return 'it already held an answer';
   if (a.state !== 'done') return 'it is not done';
   if (typeof a.answer !== 'string' || typeof a.answered_at !== 'string') return 'it has no answer';
-  const hit = events.find(
-    (e) => e.event === 'answered' && e.decision === String(a.id) && e.at === a.answered_at,
+  const hit = standingAnswers(events).find(
+    (e) => e.decision === String(a.id) && e.at === a.answered_at,
   );
   // The answer is written again from the ledger's text, never taken from the file: an answered
   // event that holds no text cannot be checked, and waits.

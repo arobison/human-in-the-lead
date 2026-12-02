@@ -15,7 +15,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { compileTerms } from '../lib/guard/private-terms.mjs';
-import { CLAIM_KEYS, delegatedTrackerScope } from '../lib/merge/answers.mjs';
+import {
+  CLAIM_KEYS,
+  delegatedTrackerScope,
+  standingAnswers,
+  unverifiedAnswers,
+} from '../lib/merge/answers.mjs';
 import { fakeGitHub } from '../lib/merge/github.mjs';
 import {
   approveAhead,
@@ -388,11 +393,78 @@ test('the answer is written again from the recorded text: an answered event with
     });
     assert.deepEqual(other.waits, ['work/items/D-1.md']);
     assert.match(other.why[0], /its answer is not what answering it writes/);
-    // An ask record from before the deciders were recorded: it waits, saying why, and nothing throws.
+    // An ask record from before the deciders were recorded: it waits, saying why, and nothing
+    // throws. Answered by someone other than the owner, so the deciders would be read (HITLD-1128).
     const { deciders: _, ...old } = D2_ASKED;
-    const r = t.scope('n/old-record', { [D2_PATH]: recordedChoice() }, { asked: { 'D-2': old } });
+    const r = t.scope(
+      'n/old-record',
+      { [D2_PATH]: setKey(recordedChoice(), 'answered_by', 'chief-of-staff') },
+      { asked: { 'D-2': old } },
+    );
     assert.deepEqual(r.waits, [D2_PATH]);
     assert.match(r.why[0], /the ask record names no deciders/);
+  } finally {
+    t.done();
+  }
+});
+
+test('an answer a later correction superseded is not the record: a file naming its answered_at waits (HITLD-1128)', () => {
+  const t = setup();
+  try {
+    const LATER = '2026-11-21T08:00:00.000Z';
+    /** D-1 and D-2 answered "A. Yes" at AT, each corrected later to "B. No: it waits". */
+    const corrected = [
+      { id: 'answered-D-1', event: 'answered', decision: 'D-1', at: AT, text: 'A. Yes' },
+      { id: 'answered-D-2', event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' },
+      {
+        id: 'fix-D-1',
+        event: 'answered',
+        decision: 'D-1',
+        at: LATER,
+        text: 'B. No: it waits',
+        corrects: 'answered-D-1',
+      },
+      {
+        id: 'fix-D-2',
+        event: 'answered',
+        decision: 'D-2',
+        at: LATER,
+        text: 'B. No: it waits',
+        corrects: 'answered-D-2',
+      },
+    ];
+    assert.deepEqual(
+      standingAnswers(corrected).map((e) => e.id),
+      ['fix-D-1', 'fix-D-2'],
+    );
+    // A correction earlier in the ledger than the event it names supersedes nothing.
+    assert.deepEqual(
+      standingAnswers([corrected[2], corrected[0]]).map((e) => e.id),
+      ['fix-D-1', 'answered-D-1'],
+    );
+    // A decision already on main, answered as the superseded event recorded it: it waits.
+    const files = { 'work/items/D-1.md': decision('D-1', answered('A. Yes')) };
+    const a = t.scope('c/answer', files, { events: corrected });
+    assert.deepEqual(a.waits, ['work/items/D-1.md']);
+    assert.match(a.why[0], /no answer to it with its text is recorded/);
+    // The same file with the answer standing passes: the correction is what makes it wait.
+    assert.deepEqual(t.scope('c/answer-ok', files, { events: corrected.slice(0, 2) }).waits, []);
+    // A decision the branch adds, written from the superseded answer: it waits.
+    const c = t.scope('c/choice', { [D2_PATH]: recordedChoice() }, { events: corrected });
+    assert.deepEqual(c.waits, [D2_PATH]);
+    assert.match(c.why[0], /no answer to it with its text is recorded/);
+    // The answer check the pull request queue runs: the superseded answer is not recorded.
+    const head = git(t.root, 'rev-parse', 'c/answer');
+    const check = (/** @type {Record<string, any>[]} */ events) =>
+      unverifiedAnswers({
+        dir: t.root,
+        base: git(t.root, 'merge-base', 'main', head),
+        head,
+        paths: Object.keys(files),
+        events,
+      }).map((x) => x.why);
+    assert.deepEqual(check(corrected), [`no answer to D-1 at ${AT} is recorded`]);
+    assert.deepEqual(check(corrected.slice(0, 2)), []);
   } finally {
     t.done();
   }
