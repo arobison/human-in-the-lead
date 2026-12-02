@@ -26,3 +26,7 @@ The owner wants the system to stay flexible as the ecosystem develops and as we 
 ## Notes
 
 The research reports are summarized in the owner's session of 2026-11-22; most of their figures came from search summaries and need checking before they are relied on, and every post mid-2026 model name or score is unverified. rc.3. The pilot is HITLD-960. HITLD-955 (local executor sandbox) and HITLD-956 (executor profile) are built provider-agnostic from the start. Design home: the 'HITLd runs above the harness' milestone (HITLD-541).
+
+## Added on 2026-12-02 (HITLD-1218)
+
+Prompt-injection defences that do not limit writes are written down here for the walk-through, not built: (a) a quarantined reader for untrusted text, which hands the agent fixed-shape fields only; (b) confirmation of risky actions after untrusted input has been read (taint); (c) a gate at the landing point (the tracker-only pull request rule, CI and the merge queue); (d) egress limits with an audit log. On the owner's decision HITLD-1218 rc.3 takes only the audit log (HITLD-1231). The sandbox exchange folder is HITLD-1230.
