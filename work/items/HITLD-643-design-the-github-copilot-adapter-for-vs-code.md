@@ -5,7 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-20
 project: HITLD-15
-constraint_of: [HITLD-408 c2]
+constraint_of: [HITLD-1221 c3]
 ---
 
 ## Done when
@@ -33,3 +33,7 @@ From a search on 2026-11-20 (summaries of the vendors' pages, not a full read, s
 ## Notes
 
 Design-heavy: stays `proposed` and is walked through with the owner before any build. Placed after v0.1.0 under HITLD-408 clause c2 as a proposal, beside the other-harness work. Related: HITLD-616 (executors on other harnesses and models; a non-Claude executor first), HITLD-33 (live evals and the Copilot cloud agent profile), HITLD-54 (the thin MCP server), HITLD-540 (stay in the harness for now), design parts 15.3, 15.5 to 15.7 and 17.7.
+
+## Changed on 2026-12-02 (HITLD-1207 to 1220)
+
+The owner walked through the Copilot design on 2026-12-01 and 02, and each answer is recorded as a decision (HITLD-1207 to 1220). Copilot is no longer after v0.1.0: it moved from milestone HITLD-408 to the new Copilot milestone HITLD-1221 (clause c3) in release rc.3, built locally first (decision HITLD-1207); cloud executors and the Actions reconciler come later (HITLD-1211, 1214, 1216 are direction only). The refresh of the support table and the design update (part 15.5) remain the work of this item, now with the probe results of 2026-12-01 and 02 as input; the build items are HITLD-1222 to 1236 and HITLD-1206.

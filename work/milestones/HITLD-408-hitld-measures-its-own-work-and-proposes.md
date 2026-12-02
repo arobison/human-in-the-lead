@@ -29,3 +29,7 @@ HITLD-640 (evidence of which harness and model combination reaches accepted outc
 HITLD-643 (the GitHub Copilot adapter design) joined clause c2 on the owner's decision HITLD-642, after v0.1.0.
 
 On the owner's decision (2026-11-21, HITLD-700), HITLD-698 joins clause c3, which now also says that signals a description was poor are recorded: HITLD-75 was split, and its last two clauses (the signals, and checking the guide's rules against outcomes) became HITLD-698.
+
+## Changed on 2026-12-02 (HITLD-1219)
+
+HITLD-643 (the GitHub Copilot adapter design) left clause c2 for the Copilot milestone HITLD-1221 (clause c3) in release rc.3, on the owner's decision HITLD-1219; it had joined here on HITLD-642 as a design after v0.1.0.

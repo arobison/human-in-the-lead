@@ -5,6 +5,7 @@ kind: work
 state: proposed
 created: 2026-12-02
 project: HITLD-15
+constraint_of: [HITLD-1221 c2]
 ---
 
 ## Done when
@@ -23,6 +24,6 @@ Copilot's ACP mode is the only documented way to send a follow-up round to a liv
 
 ## Notes
 
-From the Copilot probes the owner ran on 2026-12-01 (probe v3 and the messaging probe): `copilot --acp` answers `initialize`; a follow-up `session/prompt` on the same session kept context; `session/list` and `session/load` work; a second process could load and prompt a live session; ACP returns usage per prompt (inputTokens includes cache). A client that auto-approved permission requests was refused by the auto-mode classifier, so the launcher must not do that. Design rules still open: the interim public-only hardened hook and the sandbox exchange folder (HITLD-955, HITLD-959), the guard timeout that fails open, and follow-up rounds in an untrusted folder skipping repo hooks. rc.3 by the owner's decision of 2026-12-01 (Copilot-only control plane, local first); not set under a milestone yet, because the Copilot milestone is still to be filed in the same batch as the other Copilot items. Related: HITLD-616, HITLD-643, HITLD-1185.
+From the Copilot probes the owner ran on 2026-12-01 (probe v3 and the messaging probe): `copilot --acp` answers `initialize`; a follow-up `session/prompt` on the same session kept context; `session/list` and `session/load` work; a second process could load and prompt a live session; ACP returns usage per prompt (inputTokens includes cache). A client that auto-approved permission requests was refused by the auto-mode classifier, so the launcher must not do that. Design rules still open: the interim public-only hardened hook and the sandbox exchange folder (HITLD-955, HITLD-959), the guard timeout that fails open, and follow-up rounds in an untrusted folder skipping repo hooks. rc.3 by the owner's decision of 2026-12-01 (Copilot-only control plane, local first); it is a constraint of the Copilot milestone HITLD-1221 (clause c2) and the owner's decision is HITLD-1220. Related: HITLD-616, HITLD-643, HITLD-1185.
 
 Checked: searched work/items and work/milestones for ACP, "Agent Client Protocol", launcher and Copilot. Found HITLD-616 (design of calling out to other harnesses; design only), HITLD-643 (the Copilot adapter design and support-table refresh), HITLD-1185 (a neutral headless harness spike), HITLD-33 (live evals on a Copilot profile) and HITLD-1026 (a detached executor in a cloud session); none builds a launcher or mentions ACP. No duplicate.

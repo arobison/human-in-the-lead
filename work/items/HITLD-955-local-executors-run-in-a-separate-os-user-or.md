@@ -27,3 +27,7 @@ From the Fable forge-enforcement spec (2026-11-22) and the owner's walk-through 
 ## Added on 2026-11-22
 
 The Fable local-sandbox and security research (2026-11-22) says: build this provider-agnostic from the start (decision HITLD-958, design HITLD-959); prefer the orchestrator verifying and pushing a local executor's branch over giving the sandbox any forge credential; keep the sandbox's reads default-deny for the keychain and ssh keys (default-open reads are a common mistake in the tools surveyed); and make anything the host later executes or parses (hooks, `.git/config`, `.git/hooks`, `.envrc`, IDE settings) read-only to the agent, which is the escape class behind several 2026 CVEs.
+
+## Added on 2026-12-02 (HITLD-1218, HITLD-1230)
+
+From the owner's Copilot walk-through: the sandbox lands in rc.3, with the interim public-only rule (HITLD-1228) until it does; the sandbox exchange folder (inbox read-only, outbox write-only, logged, not reviewed) is HITLD-1230. The chief of staff has no sandbox to start; add restrictions only if needed.
