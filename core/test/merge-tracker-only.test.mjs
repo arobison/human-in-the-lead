@@ -24,7 +24,7 @@ import {
   runPullRequestQueue,
   updatePullState,
 } from '../lib/merge/pull-request.mjs';
-import { mergeTrackerOnly, queueBranch } from '../lib/merge/tracker-only.mjs';
+import { itemBranches, mergeTrackerOnly, queueBranch } from '../lib/merge/tracker-only.mjs';
 import { answeredFields, askedDraft, checkCode } from '../lib/rights/flow.mjs';
 import { readTrustEvents } from '../lib/rights/trust.mjs';
 import { awaitingMerge } from '../lib/dispatch/plan.mjs';
@@ -589,6 +589,48 @@ test('queueBranch: a dispatch in flight on the branch, or one queued to merge fr
   );
 });
 
+test('itemBranches: the branches of the dispatches in flight on an item, the one it is queued to merge from, and the latest dispatch not yet ended; none once it merges or no dispatch holds it', () => {
+  const dispatched = { event: 'dispatched', dispatch: 'D-1', item: 'W-1', branch: 'hitld/W-1' };
+  assert.deepEqual([...itemBranches([dispatched], 'W-1')], ['hitld/W-1']);
+  assert.deepEqual([...itemBranches([dispatched], 'W-2')], []);
+  const reported = { event: 'reported', dispatch: 'D-1', item: 'W-1' };
+  const verified = {
+    id: 'v-1',
+    event: 'verified',
+    item: 'W-1',
+    result: 'pass',
+    branch: 'hitld/W-1',
+  };
+  // Dispatched again on a second branch while the first is queued: both are its own.
+  const again = { event: 'dispatched', dispatch: 'D-2', item: 'W-1', branch: 'hitld/W-1-2' };
+  assert.deepEqual([...itemBranches([dispatched, reported, verified, again], 'W-1')].sort(), [
+    'hitld/W-1',
+    'hitld/W-1-2',
+  ]);
+  const merged = { event: 'merged', item: 'W-1' };
+  assert.deepEqual([...itemBranches([dispatched, reported, verified, merged], 'W-1')], []);
+  assert.deepEqual(
+    [...itemBranches([dispatched, { event: 'abandoned', dispatch: 'D-1', item: 'W-1' }], 'W-1')],
+    [],
+  );
+  // Reported, or interrupted, and not verified yet: the dispatch's branch is still the item's.
+  assert.deepEqual([...itemBranches([dispatched, reported], 'W-1')], ['hitld/W-1']);
+  const interrupted = { event: 'interrupted', dispatch: 'D-1', item: 'W-1' };
+  assert.deepEqual([...itemBranches([dispatched, interrupted], 'W-1')], ['hitld/W-1']);
+  // The branch a dispatch started on counts when the dispatched event named none.
+  const bare = { event: 'dispatched', dispatch: 'D-3', item: 'W-3' };
+  const started = { event: 'started', dispatch: 'D-3', branch: 'hitld/W-3' };
+  const done = { event: 'reported', dispatch: 'D-3', item: 'W-3' };
+  assert.deepEqual([...itemBranches([bare, started, done], 'W-3')], ['hitld/W-3']);
+  // Unclaimed or reverted ends it.
+  for (const end of [
+    { event: 'unclaimed', item: 'W-1' },
+    { event: 'reverted', item: 'W-1' },
+  ]) {
+    assert.deepEqual([...itemBranches([dispatched, reported, end], 'W-1')], []);
+  }
+});
+
 test('--tracker-only: a recorded answer and a recorded choice merge under the delegation, with the owner sign-off and Delegated-by', () => {
   const t = setup();
   try {
@@ -1035,8 +1077,8 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
     assert.match(git(remote, 'log', '-1', '--format=%B', 'main'), /^Delegated-by: W-159$/m);
 
     // A dispatch queued to merge an item from its own branch: a publish branch the owner approved
-    // sets that item done, and the merge records it merged, so the dispatch does not stay
-    // awaiting merge.
+    // sets that item done, and another no dispatch holds. The merge records the second merged,
+    // and not the first: its own branch has not merged, so it stays awaiting merge (HITLD-1126).
     appendEvent(store, {
       event: 'verified',
       item: 'W-3',
@@ -1045,6 +1087,21 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
       at: new Date().toISOString(),
     });
     assert.ok(awaitingMerge(readLedger(store).events).some((w) => w.item === 'W-3'));
+    // A third, W-5, whose dispatch reported on its own branch and is not verified yet: in flight
+    // no more and not queued, its branch is still its own, so it is not recorded merged either.
+    appendEvent(store, {
+      event: 'dispatched',
+      dispatch: 'D-901',
+      item: 'W-5',
+      branch: 'old/W-5',
+      at: new Date().toISOString(),
+    });
+    appendEvent(store, {
+      event: 'reported',
+      dispatch: 'D-901',
+      item: 'W-5',
+      at: new Date().toISOString(),
+    });
     git(c.root, 'fetch', '-q', 'origin');
     git(c.root, 'merge', '-q', '--ff-only', 'origin/main');
     const closing = push('tracker/close', {
@@ -1055,6 +1112,20 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
         state: 'done',
         needs: ['W-1'],
         touches: ['src/calc.js'],
+      }),
+      'work/items/W-4-by-hand.md': item({
+        id: 'W-4',
+        title: 'By hand',
+        kind: 'work',
+        state: 'done',
+        touches: ['src/other.js'],
+      }),
+      'work/items/W-5-reported.md': item({
+        id: 'W-5',
+        title: 'Reported',
+        kind: 'work',
+        state: 'done',
+        touches: ['src/other.js'],
       }),
     });
     const closeHead = git(remote, 'rev-parse', 'tracker/close');
@@ -1071,13 +1142,23 @@ test('the command: the chief of staff only, no lease, a dispatch branch refused,
     assert.equal(ok.exit, 0, JSON.stringify(ok.result));
     const closed = await hitld(['merge', '--tracker-only', String(closing)]);
     assert.equal(closed.exit, 0, JSON.stringify(closed.result));
-    assert.deepEqual(closed.result.merged.closed, ['W-3']);
-    assert.ok(!awaitingMerge(readLedger(store).events).some((w) => w.item === 'W-3'));
+    assert.deepEqual(closed.result.merged.closed, ['W-3', 'W-4', 'W-5']);
+    assert.deepEqual(closed.result.not_recorded, [
+      { item: 'W-3', branches: ['old/W-3'] },
+      { item: 'W-5', branches: ['old/W-5'] },
+    ]);
+    const later = readLedger(store).events;
+    assert.equal(later.filter((e) => e.event === 'merged' && e.item === 'W-3').length, 0);
+    assert.equal(later.filter((e) => e.event === 'merged' && e.item === 'W-5').length, 0);
+    assert.ok(awaitingMerge(later).some((w) => w.item === 'W-3' && w.branch === 'old/W-3'));
     assert.ok(
-      readLedger(store).events.some(
-        (e) => e.event === 'merged' && e.item === 'W-3' && e.branch === 'tracker/close',
-      ),
+      later.some((e) => e.event === 'merged' && e.item === 'W-4' && e.branch === 'tracker/close'),
     );
+    // The trust record keeps the merge: W-4 by name, W-3's part under the pull request.
+    const trust = readTrustEvents(store).filter((e) => e.kind === 'merge-approval');
+    assert.ok(trust.some((e) => e.subject === 'W-4'));
+    assert.ok(!trust.some((e) => e.subject === 'W-3'));
+    assert.ok(trust.some((e) => e.subject === `#${closing}`));
   } finally {
     rmSync(c.base, { recursive: true, force: true });
   }
