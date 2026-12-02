@@ -2,11 +2,13 @@
 id: HITLD-1045
 title: The ledger records how long each dispatch took and how long the owner took to answer, and the ready queue's wall-time path uses them
 kind: work
-state: planned
+state: done
 created: 2026-11-25
 project: HITLD-15
 needs: [HITLD-995]
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8NG91SQ3K7MWD
+release_note: "The ready queue weighs its longest remaining path in wall time once the ledger holds enough dispatched-to-reported spans, each tier at its own rate and each owner decision adding the owner's median answer latency; hitld ready shows longest_path_ms and path_basis, and with no history the path weighs tokens as before."
 ---
 
 ## Done when

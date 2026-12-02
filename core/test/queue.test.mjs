@@ -103,6 +103,8 @@ test("the nearest release's single gate outranks the work three parallel release
     release_tier: 0,
     feeds_decisions: 0,
     longest_path_tokens: 2,
+    longest_path_ms: null,
+    path_basis: 'tokens',
     unblocks_in_tier: 1,
     releases_behind: 1,
     estimate_tokens: 1,

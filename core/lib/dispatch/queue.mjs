@@ -11,7 +11,9 @@
 //   1. work that feeds open decisions first: the open decisions among the item's descendants (what
 //      needs it, directly or through others), an owner decision counting double; a decision that
 //      another decision needs is informed by it, so the item feeds both;
-//   2. the longest remaining path: the heaviest chain of open work from the item to the release;
+//   2. the longest remaining path: the heaviest chain of open work from the item to the release,
+//      in wall time when the ledger gives a rate of tokens to time (walltime.mjs: each tier's rate,
+//      and every owner decision on the path adding the owner's answer latency), else in tokens;
 //   3. what it unblocks within the tier;
 //   4. the count of releases behind it;
 //   5. the smaller estimate (shortest job first);
@@ -44,6 +46,9 @@ import { sizeItem } from './sizing.mjs';
  * @property {number} feeds_decisions open decisions among its descendants, an owner one counting 2
  * @property {number} longest_path_tokens the heaviest chain of open work from it to the release
  *   (outside every release: to the end of the open graph)
+ * @property {number | null} longest_path_ms the longest chain in wall time, by the same walk;
+ *   null when the ledger gives no rate of tokens to time
+ * @property {'wall-time' | 'tokens'} path_basis what the longest remaining path is ordered by
  * @property {number} unblocks_in_tier open items behind it inside the tier's closure
  * @property {number} releases_behind open releases whose closure holds it
  * @property {number} estimate_tokens
@@ -311,8 +316,11 @@ const descendantsOf = (dependents, id) => {
  *   sizes: Map<string, Sizing>,
  *   weight: (id: string) => number,
  *   unblocks?: Map<string, number>,
+ *   wallTime?: ((id: string) => number) | null,
  * }} r items: every entry the tracker holds (done ones included: they are left out of paths);
- *   ready: the items that may start; unblocks: by item `needs`, for the order with no release
+ *   ready: the items that may start; unblocks: by item `needs`, for the order with no release;
+ *   wallTime: each open entry's wall time (walltime.mjs wallTimesOf), absent or null when the
+ *   ledger gives no rate, and the path then weighs tokens alone
  * @returns {Ranking}
  */
 export function rankQueue(r) {
@@ -320,15 +328,19 @@ export function rankQueue(r) {
   const releases = releaseChain(r.items, r.weight);
   const byId = new Map(r.items.map((i) => [String(i.id), i]));
   const estimate = (/** @type {string} */ id) => r.sizes.get(id)?.estimate_tokens ?? 0;
+  const wallTime = r.wallTime ?? null;
+  /** The longest remaining path as the order reads it. @param {RankKey} k */
+  const pathOf = (k) => k.longest_path_ms ?? k.longest_path_tokens;
 
   const dependents = dependentsOf(r.items);
   const descendants = (/** @type {string} */ id) => descendantsOf(dependents, id);
   /**
    * The heaviest chain of open work from `id` down through what needs it, inside `within` when
-   * given. Each call has its own memo; a cycle counts nothing past where it closes.
-   * @param {string} start @param {Set<string> | null} within
+   * given, each entry weighing `weigh`. Each call has its own memo; a cycle counts nothing past
+   * where it closes.
+   * @param {string} start @param {Set<string> | null} within @param {(id: string) => number} weigh
    */
-  const longest = (start, within) => {
+  const longest = (start, within, weigh) => {
     /** @type {Map<string, number>} */
     const memo = new Map();
     /** @param {string} id @param {Set<string>} path @returns {number} */
@@ -342,7 +354,7 @@ export function rankQueue(r) {
         tail = Math.max(tail, down(d, path));
       }
       path.delete(id);
-      const out = tail + r.weight(id);
+      const out = tail + weigh(id);
       memo.set(id, out);
       return out;
     };
@@ -366,7 +378,9 @@ export function rankQueue(r) {
       release_version: tier?.release ?? null,
       release_tier: tier ? releases.indexOf(tier) : null,
       feeds_decisions: feeds,
-      longest_path_tokens: longest(id, tier?.closure ?? null),
+      longest_path_tokens: longest(id, tier?.closure ?? null, r.weight),
+      longest_path_ms: wallTime ? Math.round(longest(id, tier?.closure ?? null, wallTime)) : null,
+      path_basis: wallTime ? 'wall-time' : 'tokens',
       unblocks_in_tier: tier
         ? [...behind].filter(
             (d) => tier.closure.has(d) && ITEM_KINDS.includes(String(byId.get(d)?.kind)),
@@ -392,7 +406,7 @@ export function rankQueue(r) {
     return [
       k.release_tier,
       -k.feeds_decisions,
-      -k.longest_path_tokens,
+      -pathOf(k),
       -k.unblocks_in_tier,
       -k.releases_behind,
       k.estimate_tokens,
@@ -416,10 +430,9 @@ export function rankQueue(r) {
   const critical = new Set();
   if (first !== undefined && first !== null) {
     const inTier = r.ready.filter((i) => keys.get(String(i.id))?.release_tier === first);
-    const max = Math.max(0, ...inTier.map((i) => keys.get(String(i.id))?.longest_path_tokens ?? 0));
-    for (const i of inTier) {
-      if (keys.get(String(i.id))?.longest_path_tokens === max) critical.add(String(i.id));
-    }
+    const path = (/** @type {Item} */ i) => pathOf(/** @type {RankKey} */ (keys.get(String(i.id))));
+    const max = Math.max(0, ...inTier.map(path));
+    for (const i of inTier) if (path(i) === max) critical.add(String(i.id));
     return { queue, keys, releases, critical };
   }
   return { queue, keys, releases, critical: criticalPath(r.ready, unblocks) };
