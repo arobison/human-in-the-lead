@@ -2,10 +2,11 @@
 id: HITLD-1128
 title: The tracker-only answer check ignores answered events that a correction supersedes, and its tests cover a non-owner answerer
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8T8KT3JP6KJAR
 ---
 
 ## Done when
