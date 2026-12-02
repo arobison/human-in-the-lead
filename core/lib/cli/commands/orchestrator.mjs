@@ -91,6 +91,7 @@ import {
   unblockCounts,
   weightsOf,
 } from '../../dispatch/queue.mjs';
+import { ownerAnswerLatency, tierRates, wallTimesOf } from '../../dispatch/walltime.mjs';
 import { awaitingMerge, planDispatch, queuedBranches } from '../../dispatch/plan.mjs';
 import {
   backlogHoldText,
@@ -140,7 +141,7 @@ import {
 } from '../../merge/pull-request.mjs';
 import { delegationRefusal, delegationUnusable } from '../../merge/delegation.mjs';
 import { duplicateIds } from '../../tracker/files/check.mjs';
-import { mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
+import { itemBranches, mergeTrackerOnly, queueBranch } from '../../merge/tracker-only.mjs';
 import { closeByTrailer } from '../../tracker/files/closing.mjs';
 import { parseItem } from '../../tracker/files/frontmatter.mjs';
 import { git, loadWorkTree } from '../../tracker/files/tree.mjs';
@@ -627,7 +628,20 @@ export function readyQueue(p, ctx) {
   // The release chain orders the queue (design part 2.4): every open item on a path weighs its
   // sizing estimate, the ready items' own sizes reused.
   const weight = weightsOf(work.items, p.policy, history, { workDir, sizes });
-  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks });
+  // The wall-time path (HITLD-1045): each tier's rate of tokens to time from the ledger's spans,
+  // and the owner's answer latency on every owner decision; with no rate, tokens alone.
+  const wallTime = wallTimesOf(work.items, {
+    rates: tierRates(history, p.policy.dispatch),
+    ownerLatencyMs: ownerAnswerLatency(events, work.items)?.median_ms ?? null,
+    weight,
+    tierOf: (id) => {
+      const it = byId.get(id);
+      return (
+        sizes.get(id)?.tier ?? (it ? sizeItem(it, p.policy, history, { workDir }).tier : undefined)
+      );
+    },
+  });
+  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks, wallTime });
   const { queue, critical, keys } = ranking;
   // Only the awaiting items the tracker would otherwise call ready are shown: one that merged
   // without a merged event recorded is done on main and needs no mention.
@@ -1273,7 +1287,10 @@ function githubFor(p, ctx) {
  * role is refused. A branch with a live dispatch is the queue's, and refused. It needs no lease; of
  * the queue's state it changes only the approval it used, which it removes, read again just before
  * the write so a change made meanwhile stays. The merge is recorded as the queue records one
- * (recordPullMerges): a `merged` event, for each work item it sets done, and the trust events.
+ * (recordPullMerges): a `merged` event for each work item it sets done that no other branch is the
+ * work of, and the trust events. An item another branch is the work of (itemBranches) is not
+ * recorded merged, since its own branch has not merged (HITLD-1126); the result names it under
+ * not_recorded.
  * @param {any} p @param {any} ctx @param {Record<string, unknown>} input
  * @param {string[]} notes
  */
@@ -1390,7 +1407,7 @@ function trackerOnlyMerge(p, ctx, input, notes) {
     approval: used ? { at: used.at, presented_at: null, as_presented: true } : null,
     delegated_by: m.delegated_by,
   };
-  recordPullMerges(
+  const notRecorded = recordPullMerges(
     p,
     (e) => appendEvent(p.store, e),
     m.closed.length ? m.closed.map((item) => ({ ...record, item })) : [record],
@@ -1398,6 +1415,8 @@ function trackerOnlyMerge(p, ctx, input, notes) {
   return {
     ok: true,
     merged: m,
+    // The items it set done that another branch is the work of: no `merged` event for them.
+    ...(notRecorded.length ? { not_recorded: notRecorded } : {}),
     // Whether the private term list was read for the commit guard (HITLD-824).
     list_found: said.list_found === true,
     next: m.delegated_by
@@ -1426,12 +1445,34 @@ const askedOf = (p) => (id) =>
 /**
  * The ledger's `merged` event for each item a merged pull request merges and the trust events for
  * them (design 14.2): the one record of a merge, the queue's and `hitld merge --tracker-only`'s
- * alike, so a dispatch never stays awaiting merge after either (HITLD-871).
+ * alike (HITLD-871). An item is recorded merged only by a merge of its own branch: when the ledger
+ * has it the work of other branches (itemBranches: a dispatch in flight on it, one queued to merge
+ * from it, or its latest dispatch, reported or interrupted and not ended), a merge that sets it
+ * done from another branch records no `merged` event for it, its dispatch stays awaiting its own
+ * branch's merge, and its trust events name the pull request instead (HITLD-1126). An item without
+ * such a branch is recorded merged by whichever merge sets it done.
  * @param {any} p @param {(e: Record<string, any>) => unknown} record the run's, or the ledger's
  * @param {MergeRecord[]} merged
+ * @returns {{ item: string, branches: string[] }[]} the items not recorded merged, with their own
+ *   branches
  */
 function recordPullMerges(p, record, merged) {
+  const events = readLedger(p.store).events;
+  /** @type {{ item: string, branches: string[] }[]} */
+  const notRecorded = [];
+  /** @type {MergeRecord[]} */
+  const subjects = [];
   for (const m of merged) {
+    const own = m.item ? itemBranches(events, m.item) : new Set();
+    if (m.item && own.size && !own.has(m.branch)) {
+      notRecorded.push({ item: m.item, branches: [...own] });
+      // The trust record keeps the merge, under the pull request, once.
+      if (!subjects.some((s) => s.item === null && s.number === m.number)) {
+        subjects.push({ ...m, item: null });
+      }
+      continue;
+    }
+    subjects.push(m);
     // A merge that sets no item done has no item to record merged: the trust record has it.
     if (!m.item) continue;
     record({
@@ -1454,8 +1495,9 @@ function recordPullMerges(p, record, merged) {
   }
   // Approvals and delegated merges are trust evidence (design 14.2).
   const trustAt = new Date().toISOString();
-  const subjects = merged.map((m) => ({ ...m, url: '', item: m.item ?? `#${m.number}` }));
-  for (const ev of pullTrustEvents(subjects, p.policy)) recordTrustEvent(p.store, ev, trustAt);
+  const trust = subjects.map((m) => ({ ...m, url: '', item: m.item ?? `#${m.number}` }));
+  for (const ev of pullTrustEvents(trust, p.policy)) recordTrustEvent(p.store, ev, trustAt);
+  return notRecorded;
 }
 
 /**
@@ -3097,7 +3139,10 @@ const table = [
               ? given.session
               : null;
         }
-        const message = `${text}\n\n(This is dispatch ${dispatch}: prefix hitld commands with ${envPrefix(xenv)}. End with the report in the fixed shape.)${reportTo ? `\n\n${reportBlock(reportTo)}` : ''}`;
+        // The new dispatch ID is made before the message goes, and the message carries it, so the
+        // round's commits carry it too (HITLD-1149): the reconcile pass reads the round's report
+        // from its last commit, whose `Dispatch:` trailer names this dispatch, not the earlier one.
+        const message = `${text}\n\n(This is dispatch ${dispatch}: prefix hitld commands with ${envPrefix(xenv)}. Every commit of this round carries the trailer Dispatch: ${dispatch}, not ${from}. Put the report in the fixed shape in the body of this round's last commit, above its trailers, and end with the same report.)${reportTo ? `\n\n${reportBlock(reportTo)}` : ''}`;
         // Every refusal comes before anything is recorded (HITLD-739): a refused follow-up leaves
         // no dispatch in the ledger or in flight, where it would hold an executor slot.
         if (byMessage && !(reportTo && hasReportBlock(message, reportTo))) {

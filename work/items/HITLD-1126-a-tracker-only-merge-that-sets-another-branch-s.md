@@ -2,10 +2,12 @@
 id: HITLD-1126
 title: A tracker-only merge that sets another branch's item done records a merge for that item only when its branch is the one merged
 kind: work
-state: planned
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+release_note: "`hitld merge --tracker-only` no longer records another branch's item merged: an item it sets done whose dispatch is in flight, reported and not yet merged, or queued to merge from its own branch gets no `merged` event, and the result names it under a new `not_recorded` field with that item's own branches."
+claimed_by: D-01M8T8KNAXPWJQB2
 ---
 
 ## Done when
