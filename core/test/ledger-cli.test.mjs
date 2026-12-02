@@ -407,7 +407,7 @@ test('hitld ledger append: fields are allowlisted per event type, and correction
   // schema_version is the system's: dropped, not trusted
   const sv = await append({ event: 'asked', decision: 'W-50', schema_version: 99 });
   assert.equal(sv.code, EXIT.ok);
-  assert.equal(sv.json.event.schema_version, 3);
+  assert.equal(sv.json.event.schema_version, 4);
   // The session and host are the caller's own, not a field it may set.
   assert.deepEqual([sv.json.event.session, sv.json.event.host], ['s-1', 'example-laptop']);
 

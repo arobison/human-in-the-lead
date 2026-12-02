@@ -8,6 +8,11 @@
 
 import { schemas } from '../schema/registry.mjs';
 import { formatErrors } from '../schema/validate.mjs';
+import { ACCOUNTABLE, actedByOf } from '../ledger/ledger.mjs';
+import { attestedActor } from '../ledger/writer.mjs';
+
+/** The agent that wrote a trust event, or null (unknown) for a line before version 2. */
+export const trustActedByOf = actedByOf;
 
 /**
  * @typedef {import('../store/store.mjs').PrivateStore} PrivateStore
@@ -25,15 +30,53 @@ export const UNASSIGNED = 'unassigned';
  * @param {PrivateStore} store
  * @param {TrustEvent} event everything but schema_version and at
  * @param {string} at
+ * @param {{ env?: NodeJS.ProcessEnv, cwd?: string }} [options] where the acting session is read
+ *   (attestedActor); by default this process's
  * @returns {TrustEvent} the line written
  */
-export function recordTrustEvent(store, event, at) {
-  const line = { schema_version: 1, ...event, at };
-  const problem = invalidTrustEvent(event, at);
-  if (problem) throw new Error(`trust event is invalid: ${problem}`);
+export function recordTrustEvent(store, event, at, options = {}) {
+  const line = trustLine(store, event, at, options);
+  const errors = schemas().validateEntity('trust-event', line);
+  if (errors.length) throw new Error(`trust event is invalid: ${formatErrors(errors)}`);
   store.append(TRUST_KEY, JSON.stringify(line) + '\n');
   return line;
 }
+
+/**
+ * The line recordTrustEvent writes: the event at the current schema version, with the
+ * accountability fields the writer fills (HITLD-1112) in place of any the caller gave: requested_by
+ * from the event (requestedByOfTrust), accountable the owner, acted_by the session's own
+ * (attestedActor).
+ * @param {PrivateStore | null} store @param {TrustEvent} event @param {string} at
+ * @param {{ env?: NodeJS.ProcessEnv, cwd?: string }} options
+ * @returns {TrustEvent}
+ */
+function trustLine(store, event, at, options) {
+  const { requested_by: _r, accountable: _a, acted_by: _b, ...rest } = event;
+  /** @type {TrustEvent} */
+  const line = { schema_version: schemas().currentVersion('trust-event'), ...rest, at };
+  const requested = requestedByOfTrust(line);
+  if (requested !== undefined) line.requested_by = requested;
+  line.accountable = ACCOUNTABLE;
+  const actor = store ? attestedActor(store, options) : null;
+  if (actor) line.acted_by = actor;
+  return line;
+}
+
+/**
+ * What asked for a trust event (HITLD-1112): on a merge-approval, the owner for their own and the
+ * delegating decision (its basis) for one another role gave under their delegation. Undefined
+ * otherwise.
+ * @param {TrustEvent} e @returns {string | undefined}
+ */
+export function requestedByOfTrust(e) {
+  if (e.kind !== 'merge-approval') return undefined;
+  if (e.decider === undefined || e.decider === ACCOUNTABLE) return ACCOUNTABLE;
+  return typeof e.basis === 'string' && DECISION_ID.test(e.basis) ? e.basis : undefined;
+}
+
+/** A decision ID (common#/$defs/id), as a delegated approval's basis names one. */
+const DECISION_ID = /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/;
 
 /**
  * What is wrong with an event, checked as recordTrustEvent checks it; null when nothing is. A
@@ -44,20 +87,38 @@ export function recordTrustEvent(store, event, at) {
  * @returns {string | null}
  */
 export function invalidTrustEvent(event, at) {
-  const errors = schemas().validateEntity('trust-event', { schema_version: 1, ...event, at });
+  const errors = schemas().validateEntity('trust-event', trustLine(null, event, at, {}));
   return errors.length ? formatErrors(errors) : null;
 }
 
 /**
- * Every event recorded, oldest first.
+ * Every event recorded, oldest first. A line written by a newer release than this one (its
+ * schema_version above this release's) is refused, not misread (design part 16.5).
  * @param {PrivateStore} store @returns {TrustEvent[]}
  */
 export function readTrustEvents(store) {
+  const known = /** @type {number} */ (schemas().currentVersion('trust-event'));
   return (store.read(TRUST_KEY) ?? '')
     .split('\n')
     .filter((l) => l.trim() !== '')
-    .map((l) => fromLegacyTrustEvent(JSON.parse(l)));
+    .map((l, i) => {
+      const e = fromLegacyTrustEvent(JSON.parse(l));
+      if (Number.isInteger(e?.schema_version) && e.schema_version > known) {
+        throw new Error(
+          `${TRUST_KEY} line ${i + 1}: schema_version is ${e.schema_version}, newer than this release knows (${known}); upgrade hitld (the human-in-the-lead plugin) before reading it`,
+        );
+      }
+      return e;
+    });
 }
+
+/**
+ * The human answerable for a trust event: its `accountable`, or the owner for a line written before
+ * version 2 (HITLD-1112), which is read unchanged.
+ * @param {TrustEvent} e @returns {string}
+ */
+export const trustAccountableOf = (e) =>
+  typeof e.accountable === 'string' ? e.accountable : ACCOUNTABLE;
 
 /**
  * A trust event in the names before HITLD-82 (`worth`, `what`), read as `worth_asking` and
