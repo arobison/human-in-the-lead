@@ -206,7 +206,7 @@ export const commands = [
   {
     name: 'dispatch reconcile',
     summary:
-      "Record the completions that can be observed: each in-flight dispatch whose branch head is its closing commit with a report, and whose executor the harness shows ended, is completed once, with the harness record's tokens. The rest are shown with their evidence (unreported, dead, closing, running); the only stop is the budget backstop, for one with no report whose harness record shows it past its token cap (hitld dispatch stop). Idempotent: run it at every turn",
+      "Record the completions that can be observed: each in-flight dispatch with a commit on its branch that carries its report (its closing commit, or a follow-up round's last commit naming the round's dispatch; read back from the head, so a fix commit after it does not hide it), and whose executor the harness shows ended, is completed once, with the harness record's tokens. The rest are shown with their evidence (unreported, dead, closing, running); the only stop is the budget backstop, for one with no report whose harness record shows it past its token cap (hitld dispatch stop). Idempotent: run it at every turn",
     built_by: 'h',
     args: [
       {

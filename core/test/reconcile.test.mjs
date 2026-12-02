@@ -290,3 +290,111 @@ test('an old and a new orchestrator: the one without the lease records nothing, 
   await c.hitld(args, next);
   assert.equal(ledger().filter((x) => x.event === 'reported').length, 1);
 });
+
+test('a fix commit after the close: the round still reconciles from the commit behind the head, and a follow-up round carries its own dispatch ID and report (HITLD-1149)', async () => {
+  const { c, by, ledger, close } = await setUp();
+  const w4 = by['W-4'];
+  /** A session record with one turn a minute after the dispatch started. @param {string} d */
+  const recordFor = (d) => {
+    const since = /** @type {string} */ (
+      ledger().find((e) => e.event === 'dispatched' && e.dispatch === d)?.at
+    );
+    const file = join(c.base, `record-${d}.json`);
+    const at = new Date(Date.parse(since) + 60_000).toISOString();
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ccr: { data: [turn({ at, output: 1000, write: 2000, text: 'done' })], has_more: false },
+      }),
+    );
+    return file;
+  };
+  /** A commit on W-4's branch. @param {string} subject @param {string} dispatch @param {string} [body] */
+  const commit = (subject, dispatch, body) => {
+    put(w4.worktree, { 'src/w-4.js': `export const x = ${JSON.stringify(subject)};\n` });
+    git(w4.worktree, 'add', '-A');
+    const trailers = `Work-Item: W-4\nDispatch: ${dispatch}`;
+    git(
+      w4.worktree,
+      'commit',
+      '-q',
+      '-m',
+      [subject, ...(body ? [body] : []), trailers].join('\n\n'),
+    );
+    return git(w4.worktree, 'rev-parse', 'HEAD');
+  };
+  /** @param {string} d */
+  const pass = async (d) => {
+    const r = await c.hitld([
+      'dispatch',
+      'reconcile',
+      '--ended',
+      w4.ref,
+      '--session-record',
+      `${d}=${recordFor(d)}`,
+    ]);
+    assert.equal(r.exit, 0, JSON.stringify(r.result));
+    return r.result.dispatches.find((/** @type {any} */ x) => x.dispatch === d);
+  };
+
+  // Round one closes, then a fix commit lands on top before the pass runs.
+  const closed = close('W-4');
+  const fix = commit('fix after the close', w4.dispatch);
+  const first = await pass(w4.dispatch);
+  assert.equal(first.evidence.heads[0].sha, fix, 'the head is the fix commit');
+  assert.equal(first.state, 'complete', JSON.stringify(first));
+  assert.equal(first.recorded, true, JSON.stringify(first));
+  const one = ledger().find((e) => e.event === 'reported' && e.dispatch === w4.dispatch);
+  assert.equal(one?.commit, closed, 'the report is read from the closing commit behind the head');
+
+  // The follow-up: its dispatch ID is made before the message goes, and the message names it as
+  // the trailer every commit of the round carries.
+  const follow = await c.hitld([
+    'dispatch',
+    'follow-up',
+    '--dispatch',
+    w4.dispatch,
+    '--message',
+    'Fix the review finding.',
+  ]);
+  assert.equal(follow.exit, 0, JSON.stringify(follow.result));
+  const d2 = String(follow.result.dispatch);
+  assert.notEqual(d2, w4.dispatch);
+  const message = String(follow.result.instruction.input.message);
+  assert.ok(
+    message.includes(
+      `Every commit of this round carries the trailer Dispatch: ${d2}, not ${w4.dispatch}.`,
+    ),
+    message,
+  );
+  assert.match(message, /in the body of this round's last commit/);
+
+  // A commit that still names round one's dispatch is not the follow-up's report.
+  commit('fix with the earlier ID', w4.dispatch);
+  const stale = await pass(d2);
+  assert.equal(stale.state, 'unreported', JSON.stringify(stale));
+  assert.match(stale.why, new RegExp(`carries Dispatch: ${w4.dispatch}, not ${d2}`));
+  assert.equal(
+    ledger().some((e) => e.event === 'reported' && e.dispatch === d2),
+    false,
+    "round one's closing report is not the follow-up's",
+  );
+
+  // The round's last commit carries its ID and its report; a later commit on top does not hide it.
+  const round = commit(
+    'fix the review finding',
+    d2,
+    report({ item: 'W-4', sha: 'none', branch: w4.branch }).trim(),
+  );
+  commit('a tidy-up after the report', d2);
+  const second = await pass(d2);
+  assert.equal(second.state, 'complete', JSON.stringify(second));
+  assert.equal(second.recorded, true, JSON.stringify(second));
+  const two = ledger().find((e) => e.event === 'reported' && e.dispatch === d2);
+  assert.equal(two?.commit, round, "the report is read from the round's own commit");
+  assert.equal(
+    ledger().filter((e) => e.event === 'reported' && e.dispatch === w4.dispatch).length,
+    1,
+    'round one is recorded once',
+  );
+});
