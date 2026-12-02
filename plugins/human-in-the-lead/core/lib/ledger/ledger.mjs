@@ -20,11 +20,21 @@
 // given up), `outcome` (now `result`: how the attempt ended) and `handle` (now `harness_ref`). A
 // line in the old names is read in the new ones, permanently. Version 3 (HITLD-74) is the first
 // written to per-writer files, with unique IDs; versions 1 and 2 are the numbered IDs of the
-// shared file, which keep their meaning.
+// shared file, which keep their meaning. Version 4 (HITLD-1112, design part 4.5) adds who asked
+// (requested_by), the human answerable (accountable) and the agent that acted (acted_by), which
+// appendEvent fills on every line from the event and the session it runs in; a caller's are
+// discarded. A line written before it is read unchanged: accountableOf reads a missing accountable
+// as the owner, actedByOf a missing acted_by as unknown.
 
 import { schemas } from '../schema/registry.mjs';
 import { newDispatchId, newEventId } from './ids.mjs';
-import { LEGACY_LEDGER_KEY, ledgerKeyOf, ledgerKeys, resolveWriter } from './writer.mjs';
+import {
+  LEGACY_LEDGER_KEY,
+  attestedActor,
+  ledgerKeyOf,
+  ledgerKeys,
+  resolveWriter,
+} from './writer.mjs';
 
 /**
  * @typedef {import('../store/store.mjs').PrivateStore} PrivateStore
@@ -247,10 +257,55 @@ function readFile(store, key) {
  * @param {LedgerEntry} a @param {LedgerEntry} b
  */
 const sameFact = (a, b) => {
+  // Also apart from the schema version and the accountability fields (HITLD-1112): who acted is
+  // the writing session's, and a fact one release wrote before version 4 is the same fact.
   const strip = (/** @type {LedgerEntry} */ e) =>
-    JSON.stringify({ ...e, at: undefined, session: undefined, host: undefined });
+    JSON.stringify({
+      ...e,
+      schema_version: undefined,
+      at: undefined,
+      session: undefined,
+      host: undefined,
+      requested_by: undefined,
+      accountable: undefined,
+      acted_by: undefined,
+    });
   return strip(a) === strip(b);
 };
+
+/** The human answerable for every event today (decision HITLD-1097). */
+export const ACCOUNTABLE = 'owner';
+
+/**
+ * What asked for an event, as the writer fills `requested_by` (HITLD-1112): on merge-approved, the
+ * decision a delegated approval was given under, or the owner for their own; on dispatched and
+ * scope-ended, the decision when it carries one; on any other event about an item, other than a
+ * question's, the item. Undefined when none applies.
+ * @param {LedgerEntry} e @returns {string | undefined}
+ */
+export function requestedByOf(e) {
+  if (e.event === 'merge-approved') return e.decision ?? ACCOUNTABLE;
+  if ((e.event === 'dispatched' || e.event === 'scope-ended') && e.decision !== undefined) {
+    return e.decision;
+  }
+  if (e.item !== undefined && !DECISION_EVENTS.includes(e.event)) return e.item;
+  return undefined;
+}
+
+/**
+ * The human answerable for an event: its `accountable`, or the owner for a line written before
+ * ledger version 4 (HITLD-1112), which is read unchanged.
+ * @param {LedgerEntry} e @returns {string}
+ */
+export const accountableOf = (e) =>
+  typeof e.accountable === 'string' ? e.accountable : ACCOUNTABLE;
+
+/**
+ * The agent that wrote an event: its `acted_by`, or null (unknown) for a line written before
+ * ledger version 4 or by a session that attested nothing.
+ * @param {LedgerEntry} e @returns {{ role?: string, session?: string, dispatch?: string } | null}
+ */
+export const actedByOf = (e) => (e.acted_by && typeof e.acted_by === 'object' ? e.acted_by : null);
 
 /**
  * Read the whole ledger: the union of its files (ledgerKeys). The legacy file comes first, in its
@@ -542,6 +597,15 @@ export function appendEvent(store, event, options = {}) {
     at: event.at ?? now().toISOString(),
   };
   entry.id ??= newEventId();
+  // Who asked, who answers and who acted (HITLD-1112): the writer's, never the caller's.
+  delete entry.requested_by;
+  delete entry.accountable;
+  delete entry.acted_by;
+  const requested = requestedByOf(entry);
+  if (requested !== undefined) entry.requested_by = requested;
+  entry.accountable = ACCOUNTABLE;
+  const actor = attestedActor(store, options);
+  if (actor) entry.acted_by = actor;
 
   const errors = [...registry.validateEntity('ledger-entry', entry), ...checkEventRules(entry)];
   if (errors.length) {

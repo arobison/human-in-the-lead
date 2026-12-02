@@ -536,7 +536,11 @@ test('trust-calibration data: reversals, worth-asking ratings, overrules, per ar
   assert.equal(rateWorthAsking(project, { decision: second.decision, worth: true }).ok, true);
 
   const events = readTrustEvents(project.store);
-  assert.ok(events.every((e) => e.schema_version === 1 && typeof e.at === 'string'));
+  assert.ok(
+    events.every(
+      (e) => e.schema_version === 2 && typeof e.at === 'string' && e.accountable === 'owner',
+    ),
+  );
   const summary = trustSummary(events);
   assert.deepEqual(
     [
