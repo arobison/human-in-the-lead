@@ -7,6 +7,7 @@ created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M8NG97CFTT01GM
+release_note: "`hitld dispatch reconcile` now finds an executor's closing report when a fix commit follows the close, by reading back along the branch for the newest commit that carries the dispatch's report. The orchestrator's follow-up message names the new dispatch ID as the trailer every commit of the round carries, and the round's last commit carries its report."
 ---
 
 ## Done when
