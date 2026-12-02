@@ -29,3 +29,10 @@ The owner wants the fix, "never open the orchestrator", in rc.2 (the owner's wor
 Owner-held: a permission and guard surface. Related: HITLD-186 (a permission denial is a typed fault that escalates), HITLD-1114 (the one-repository probe), HITLD-1117 (the store-attach hook).
 
 Checked: searched work/items for second repository, two repositories, settings file, classifier, store attach; HITLD-1114 (one-repository probe, done), HITLD-1117 (hook, proposed), HITLD-804 and HITLD-805 (the build and design) and HITLD-1151 (the observation) mention parts of this; none holds the finding that the rules did not hold, so this item is new.
+
+## Observed later on 2026-11-30 (orchestrator orch-22's report)
+
+Observed: three merge passes were denied while the go was relayed by the chief of staff and not typed by the owner in the orchestrator's session. After the owner typed one "go" in that session (05:52Z), the pass at 05:52Z ran, and the passes at 05:57Z and 06:01Z ran without a fresh typed go and were not denied: `hitld store pull`, `hitld merge` and `hitld store push` all ran, and PRs 759 and 760 merged (d953f649, b78b135f). Inferred [Guessing]: the classifier took the owner's one typed go as covering the later passes of the same task. This favours the second cause (a peer-sent go is not the owner's word) over the first (the committed rules do not reach a two-repository session), but does not rule out the first, because the rules may have been used or not. The probe in the Done-when list still has to separate them.
+
+Consequence for the design: the owner's typed word in the orchestrator session once per task covers its later merge passes, but the owner does not want to type there at all, so the fix has to be something the owner's answers in the chief of staff session can carry (HITLD-254).
+
