@@ -453,6 +453,38 @@ test('an answer a later correction superseded is not the record: a file naming i
     const c = t.scope('c/choice', { [D2_PATH]: recordedChoice() }, { events: corrected });
     assert.deepEqual(c.waits, [D2_PATH]);
     assert.match(c.why[0], /no answer to it with its text is recorded/);
+    // A correction is not itself an answer the check writes again from: a file naming its time
+    // waits, as it does in the other two checks.
+    const fixed = t.scope(
+      'c/correction',
+      {
+        'work/items/D-1.md': decision(
+          'D-1',
+          answered('B. No: it waits').replace(`answered_at: ${AT}`, `answered_at: ${LATER}`),
+        ),
+      },
+      { events: corrected },
+    );
+    assert.deepEqual(fixed.waits, ['work/items/D-1.md']);
+    assert.match(fixed.why[0], /no answer to it with its text is recorded/);
+    // A later answer, then a correction of it: the earlier answer does not stand in its place, so
+    // a decision the branch adds from the earlier answer waits.
+    const LATEST = '2026-11-22T08:00:00.000Z';
+    const reanswered = [
+      { id: 'answered-D-2', event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' },
+      { id: 'again-D-2', event: 'answered', decision: 'D-2', at: LATER, text: 'B. No: it waits' },
+      {
+        id: 'fix-again-D-2',
+        event: 'answered',
+        decision: 'D-2',
+        at: LATEST,
+        text: 'B. No: it waits',
+        corrects: 'again-D-2',
+      },
+    ];
+    const r = t.scope('c/fallback', { [D2_PATH]: recordedChoice() }, { events: reanswered });
+    assert.deepEqual(r.waits, [D2_PATH]);
+    assert.match(r.why[0], /no answer to it with its text is recorded/);
     // The answer check the pull request queue runs: the superseded answer is not recorded.
     const head = git(t.root, 'rev-parse', 'c/answer');
     const check = (/** @type {Record<string, any>[]} */ events) =>

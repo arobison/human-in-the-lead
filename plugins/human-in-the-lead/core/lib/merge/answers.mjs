@@ -45,7 +45,8 @@ function dataAt(dir, commit, path) {
  * ledger's effective events keep an answered event a correction names, since a correction counts
  * there only when it names the same item or dispatch, and an answered event carries neither; an
  * answer a correction superseded is not the record, so a file naming it waits. Any later event
- * naming it counts: a stray correction only makes a merge wait for the owner.
+ * naming it counts. A stray correction can only make a merge wait for the owner: no check falls
+ * back to an earlier answer in place of the one it supersedes.
  * @param {Record<string, any>[]} events
  * @returns {Record<string, any>[]}
  */
@@ -268,12 +269,17 @@ export function claimedBeyond(before, after, dispatch) {
 const madePrecedent = (e) => (typeof e.made_precedent === 'string' ? e.made_precedent : null);
 
 /**
- * The answer the ledger recorded for a decision: its latest answered event that still stands
- * (standingAnswers) and is not itself a correction.
+ * The answer the ledger recorded for a decision: its latest answered event that is not itself a
+ * correction, or null when a later correction supersedes that event (standingAnswers). It never
+ * falls back to an earlier answer.
  * @param {Record<string, any>[]} events @param {string} id
  */
-const recordedAnswer = (events, id) =>
-  standingAnswers(events).findLast((e) => e.decision === id && e.corrects === undefined) ?? null;
+const recordedAnswer = (events, id) => {
+  const hit = events.findLast(
+    (e) => e.event === 'answered' && e.decision === id && e.corrects === undefined,
+  );
+  return hit && standingAnswers(events).includes(hit) ? hit : null;
+};
 
 /**
  * Why a decision's file changes by more than being answered, or null when it changes only so: the
@@ -293,7 +299,7 @@ export function onlyAnswered(before, after, events) {
   if (a.state !== 'done') return 'it is not done';
   if (typeof a.answer !== 'string' || typeof a.answered_at !== 'string') return 'it has no answer';
   const hit = standingAnswers(events).find(
-    (e) => e.decision === String(a.id) && e.at === a.answered_at,
+    (e) => e.decision === String(a.id) && e.at === a.answered_at && e.corrects === undefined,
   );
   // The answer is written again from the ledger's text, never taken from the file: an answered
   // event that holds no text cannot be checked, and waits.
