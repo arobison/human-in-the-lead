@@ -91,6 +91,7 @@ import {
   unblockCounts,
   weightsOf,
 } from '../../dispatch/queue.mjs';
+import { ownerAnswerLatency, tierRates, wallTimesOf } from '../../dispatch/walltime.mjs';
 import { awaitingMerge, planDispatch, queuedBranches } from '../../dispatch/plan.mjs';
 import {
   backlogHoldText,
@@ -627,7 +628,20 @@ export function readyQueue(p, ctx) {
   // The release chain orders the queue (design part 2.4): every open item on a path weighs its
   // sizing estimate, the ready items' own sizes reused.
   const weight = weightsOf(work.items, p.policy, history, { workDir, sizes });
-  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks });
+  // The wall-time path (HITLD-1045): each tier's rate of tokens to time from the ledger's spans,
+  // and the owner's answer latency on every owner decision; with no rate, tokens alone.
+  const wallTime = wallTimesOf(work.items, {
+    rates: tierRates(history, p.policy.dispatch),
+    ownerLatencyMs: ownerAnswerLatency(events, work.items)?.median_ms ?? null,
+    weight,
+    tierOf: (id) => {
+      const it = byId.get(id);
+      return (
+        sizes.get(id)?.tier ?? (it ? sizeItem(it, p.policy, history, { workDir }).tier : undefined)
+      );
+    },
+  });
+  const ranking = rankQueue({ items: work.items, ready, sizes, weight, unblocks, wallTime });
   const { queue, critical, keys } = ranking;
   // Only the awaiting items the tracker would otherwise call ready are shown: one that merged
   // without a merged event recorded is done on main and needs no mention.
@@ -3125,7 +3139,10 @@ const table = [
               ? given.session
               : null;
         }
-        const message = `${text}\n\n(This is dispatch ${dispatch}: prefix hitld commands with ${envPrefix(xenv)}. End with the report in the fixed shape.)${reportTo ? `\n\n${reportBlock(reportTo)}` : ''}`;
+        // The new dispatch ID is made before the message goes, and the message carries it, so the
+        // round's commits carry it too (HITLD-1149): the reconcile pass reads the round's report
+        // from its last commit, whose `Dispatch:` trailer names this dispatch, not the earlier one.
+        const message = `${text}\n\n(This is dispatch ${dispatch}: prefix hitld commands with ${envPrefix(xenv)}. Every commit of this round carries the trailer Dispatch: ${dispatch}, not ${from}. Put the report in the fixed shape in the body of this round's last commit, above its trailers, and end with the same report.)${reportTo ? `\n\n${reportBlock(reportTo)}` : ''}`;
         // Every refusal comes before anything is recorded (HITLD-739): a refused follow-up leaves
         // no dispatch in the ledger or in flight, where it would hold an executor slot.
         if (byMessage && !(reportTo && hasReportBlock(message, reportTo))) {
