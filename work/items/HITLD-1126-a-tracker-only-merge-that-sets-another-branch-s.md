@@ -2,10 +2,11 @@
 id: HITLD-1126
 title: A tracker-only merge that sets another branch's item done records a merge for that item only when its branch is the one merged
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M8T8KNAXPWJQB2
 ---
 
 ## Done when
