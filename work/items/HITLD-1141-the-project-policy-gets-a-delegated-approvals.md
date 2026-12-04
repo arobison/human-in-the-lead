@@ -2,11 +2,12 @@
 id: HITLD-1141
 title: The project policy gets a delegated_approvals entry for core, evals and tracker areas until 2026-12-13
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-872]
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M91NN438KE0QR5
 ---
 
 ## Done when
