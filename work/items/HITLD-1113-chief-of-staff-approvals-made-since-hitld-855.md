@@ -2,11 +2,12 @@
 id: HITLD-1113
 title: Chief-of-staff approvals made since HITLD-855 are reclassified as delegated by appended correction events, and the digest shows owner and delegated counts apart
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1112]
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M91MEWRVR4MYZE
 ---
 
 ## Done when
