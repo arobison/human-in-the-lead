@@ -2,11 +2,12 @@
 id: HITLD-1116
 title: The skills stop asking the owner to type allow for commands on the pre-approved list
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1115]
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M91MF3F5H6JDS3
 ---
 
 ## Done when
