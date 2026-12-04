@@ -6,9 +6,11 @@
 //         its author's email. An agent commit (an `Agent-Role:` or `Dispatch:` trailer) is accepted
 //         without one. A merge commit (main merged into the branch) is exempt.
 //   main  each commit pushed to main. It carries a `Signed-off-by` from a person, not an agent
-//         noreply address. This is where the approver's sign-off on an agent pull request is
-//         enforced: the repository allows squash merges only, and the approver signs the squash
-//         commit's message. A merge commit made by the merge button is exempt.
+//         noreply address. This is where the owner's sign-off on a squash is enforced: the
+//         repository allows squash merges only, and the squash commit carries the owner's
+//         `Signed-off-by`, their standing certification of origin (decision HITLD-1095), not a
+//         review. Approval is recorded apart, in its own trailers, and this check does not read it.
+//         A merge commit made by the merge button is exempt.
 
 import { execFileSync } from 'node:child_process';
 
@@ -92,7 +94,7 @@ export const checkCommits = (commits, mode) => {
         problem: signed.length
           ? 'Signed-off-by is from an agent only; a person must sign off'
           : 'no Signed-off-by line',
-        fix: 'the approver adds their Signed-off-by to the squash commit message when merging the pull request',
+        fix: "add the owner's Signed-off-by to the squash commit message when merging the pull request: it is their standing certification of origin (decision HITLD-1095), and approval is recorded apart, in its own trailers",
       });
     }
   }
@@ -163,7 +165,7 @@ export const formatReport = (r, mode) => {
     `DCO check (${mode}): ${r.checked} commit(s), ${r.findings.length} failing, ${r.exempt.length} merge commit(s) exempt.`,
     mode === 'pr'
       ? 'Exempt: merge commits (main merged into the branch). Accepted without a sign-off: agent commits (an Agent-Role or Dispatch trailer).'
-      : 'Exempt: a merge commit made by the merge button. Squash merges are the rule; the approver signs the squash commit.',
+      : "Exempt: a merge commit made by the merge button. Squash merges are the rule; the squash commit carries the owner's Signed-off-by as their certification of origin, with approval recorded apart in its own trailers.",
   ];
   for (const f of r.findings) {
     lines.push('', `FAIL ${f.sha.slice(0, 12)} ${f.subject}`, `  ${f.problem}`, `  Fix: ${f.fix}`);
