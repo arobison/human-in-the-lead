@@ -19,6 +19,6 @@ The executor guard refuses `gh api`, so an executor cannot read CI and reports i
 
 ## Notes
 
-Seen on 2026-11 and 2026-12 executor reports (HITLD-1126's executor said CI was not checked); not yet understood is how that executor opened its pull request. Guard-held (executor guard) and skill-held. Related: HITLD-133 (a gh api mention), HITLD-1203 (permission denials of an orchestrator). Next release by default (the rc.2 freeze, HITLD-874).
+Seen on 2026-11 and 2026-12 executor reports (HITLD-1126's executor said CI was not checked). Checked on 2026-12-04: that executor did not open its pull request; pull request 772 says it was opened by the HITLd merge queue (as the owner's account), so it is not evidence for HITLD-1203. Guard-held (executor guard) and skill-held. Related: HITLD-133 (a gh api mention), HITLD-1203 (permission denials of an orchestrator). Next release by default (the rc.2 freeze, HITLD-874).
 
 Checked: gh api, check-runs, CI result and reads CI. Found HITLD-133 (a gh api mention) and HITLD-1203 (permission denials in an orchestrator session); none lets an executor read CI. No duplicate.
