@@ -160,3 +160,7 @@ What the examples settle, and what they open, for the walk-through (checked agai
 - **Smaller points:** one `api_version` for all commands (adding a field keeps it); the simulated target advances on calls, not on time, so tests are deterministic; plain `status` does not advance it.
 
 HITLD has not replied on the issue yet.
+
+## The brief to dyno's chief of staff (recorded 2026-12-04)
+
+The chief of staff wrote a brief for dyno's chief of staff on 2026-11-20 (the proposed command-line interface: capabilities, an asynchronous measurement start, status, results, analysis verdicts, busy state, classification labels, versioned output, a fake mode and a skill). The owner pasted it into dyno's session, and dyno replied on GitHub issue 363, which is where its objections to a completion command and a lock hook came from (HITLD-624). A copy of the brief as sent is kept in the repository on the branch `claude/kind-sagan-m4hvjr` (`docs/notes/dyno-chief-of-staff-brief-2026-11-20.md`, landed by HITLD-1279); its points 3 (completion command) and 7 (lock hook) were superseded by HITLD-624.
