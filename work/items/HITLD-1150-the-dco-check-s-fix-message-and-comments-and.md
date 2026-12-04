@@ -2,7 +2,7 @@
 id: HITLD-1150
 title: The DCO check's fix message and comments, and the ci.yml comment, still say the approver signs the squash
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1111]
