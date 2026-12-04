@@ -2,10 +2,10 @@
 id: HITLD-887
 title: A store file counts only when signed by an approved device, and a history with no common base is refused
 kind: work
-state: planned
+state: dropped
+reason: "Folded into HITLD-333 by the owner's decision HITLD-1259 (2026-12-04): one item signs approvals and every store file; its Done-when clauses moved there."
 created: 2026-11-22
 project: HITLD-15
-constraint_of: [HITLD-64 c?]
 ---
 
 ## Why
