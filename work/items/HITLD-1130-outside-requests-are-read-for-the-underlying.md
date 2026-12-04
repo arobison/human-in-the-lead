@@ -15,7 +15,7 @@ claimed_by: D-01M91N2VVTTWZBW4
 - The record is a `Need:` block in the item's Notes and in the issue reply, with five lines: the request as stated; the underlying need in the requester's terms; who else has it, with evidence (other signals, issues, items, consuming projects) or "one data point"; the options (the literal request is always one, "do nothing" another, the general form a third); and the one recommended with why.
 - The rule says what keeps it honest: a general form needs evidence of at least one other case, or the item says plainly that it has none and keeps the literal fix narrow; nothing is built for an imagined need. A general form that widens scope, touches a decision right, or crosses a non-goal in the strategy page (design part 8) is put to the owner as a decision, not chosen by the filer. Evidence from another project's private work is cited only as that project allows (the item's classification), never copied into a public item or issue reply.
 - The item template and the issue-reply wording carry the `Need:` block. Until intake and triage are built (HITLD-29), the digest lists each outside request with its Need record. The `Need:` text maps one to one onto fields the signal and project records will hold (HITLD-1131), so nothing is retyped later.
-- It ships in the same skill change as HITLD-1085, so each skill is edited once. `npm run check`, the offline eval gate and `hitld work check` pass.
+- It ships alone, not held for HITLD-1085; HITLD-1085 adds its own paragraph to the skills later. `npm run check`, the offline eval gate and `hitld work check` pass.
 
 ## Why
 
