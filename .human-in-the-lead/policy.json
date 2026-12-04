@@ -40,13 +40,13 @@
           "decision": "HITLD-1140",
           "areas": ["core", "evals", "tracker"],
           "subareas": [
-            "**/core/lib/cadence",
-            "**/core/lib/digest",
-            "**/core/lib/friction",
-            "**/core/lib/kb",
-            "**/core/lib/sighting",
-            "core/test/*.test.mjs",
-            "**/evals/README.md",
+            "core/lib/cadence",
+            "core/lib/friction",
+            "core/lib/sighting",
+            "plugins/human-in-the-lead/core/lib/cadence",
+            "plugins/human-in-the-lead/core/lib/friction",
+            "plugins/human-in-the-lead/core/lib/sighting",
+            "evals/README.md",
             "work/items"
           ],
           "until": "2026-12-13"
