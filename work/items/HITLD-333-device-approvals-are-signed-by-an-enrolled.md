@@ -5,7 +5,7 @@ kind: work
 state: planned
 created: 2026-11-16
 project: HITLD-15
-constraint_of: [HITLD-407 c4, HITLD-64 c?]
+constraint_of: [HITLD-407 c4]
 ---
 
 ## Why
