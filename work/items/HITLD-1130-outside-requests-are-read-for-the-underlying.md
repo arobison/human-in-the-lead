@@ -2,7 +2,7 @@
 id: HITLD-1130
 title: "Outside requests are read for the underlying need before a feature is built: a standing rule in the skills and a Need record in the item and the issue reply"
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c1]
