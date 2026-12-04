@@ -12,7 +12,9 @@ import {
   approvalClasses,
   approvalCounts,
   approvalSummary,
+  describeCorrections,
   reclassifyEvents,
+  reclassifyPlan,
 } from '../lib/merge/owner.mjs';
 import { PARTS } from '../lib/digest/parts.mjs';
 
@@ -166,4 +168,37 @@ test('the digest shows the owner’s approvals and the delegated apart, the corr
     part.collect(/** @type {any} */ ({ deps: { store: empty }, since: null })).section,
     null,
   );
+});
+
+test('the dry run plans the corrections over each delegation’s window, prints them and the items not found, and appends nothing', () => {
+  const store = recorded();
+  // W-4 on the morning the delegation began, before it was narrowed; W-2 and W-3 after.
+  store.append(TRUST_KEY, v1('W-4', '2026-11-22T10:00:00.000Z'));
+  const before = store.read(TRUST_KEY);
+  const windows = [
+    { basis: 'D-855', since: '2026-11-22T00:00:00Z', until: '2026-11-22T18:41:43.510Z' },
+    { basis: 'D-865', since: '2026-11-22T18:41:43.510Z' },
+  ];
+  const plan = reclassifyPlan(readTrustEvents(store), {
+    items: ['W-4', 'W-3', 'W-1', 'W-9'],
+    windows,
+  });
+  assert.deepEqual(
+    plan.events.map((e) => [e.subject, e.basis]),
+    [
+      ['W-4', 'D-855'],
+      ['W-3', 'D-865'],
+    ],
+  );
+  assert.deepEqual(plan.missing, ['W-1', 'W-9'], 'W-1 is before either window');
+  assert.equal(
+    describeCorrections(plan),
+    [
+      '2 corrections to append:',
+      '  W-4 in docs at 4444444: chief-of-staff under D-855',
+      '  W-3 in docs at 3333333: chief-of-staff under D-865',
+      'not found: W-1, W-9',
+    ].join('\n'),
+  );
+  assert.equal(store.read(TRUST_KEY), before, 'a dry run appends nothing');
 });

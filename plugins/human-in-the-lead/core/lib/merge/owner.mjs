@@ -706,11 +706,12 @@ export function approvalClasses(trust) {
 /**
  * The correction events that reclassify approvals recorded as the owner's but given by another
  * role under the owner's delegation (decision HITLD-1096): for each item named, each merge-approval
- * recorded as the owner's at or after `since` and not corrected yet, one merge-approval for the same
- * area, item and commit with `decider` as decider and the delegating decision as basis. Run again,
- * it finds nothing new. An item with no such approval, corrected or not, is listed in `missing`.
+ * recorded as the owner's at or after `since` (and before `until`, when given) and not corrected
+ * yet, one merge-approval for the same area, item and commit with `decider` as decider and the
+ * delegating decision as basis. Run again, it finds nothing new. An item with no such approval in
+ * the window, corrected or not, is listed in `missing`.
  * @param {readonly Record<string, any>[]} trust
- * @param {{ items: string[], since: string, basis: string, decider?: string }} o
+ * @param {{ items: string[], since: string, until?: string, basis: string, decider?: string }} o
  * @returns {{ events: Record<string, any>[], missing: string[] }} events for recordTrustEvent,
  *   without schema_version and at
  */
@@ -718,6 +719,7 @@ export function reclassifyEvents(trust, o) {
   const decider = o.decider ?? 'chief-of-staff';
   const wanted = new Set(o.items);
   const since = Date.parse(o.since);
+  const until = o.until === undefined ? Infinity : Date.parse(o.until);
   const classes = approvalClasses(trust);
   /** @type {Set<string>} */
   const found = new Set();
@@ -726,7 +728,8 @@ export function reclassifyEvents(trust, o) {
   /** @type {Record<string, any>[]} */
   const events = [];
   for (const [i, e] of trust.entries()) {
-    if (!writtenAsOwners(e) || !wanted.has(e.subject) || !(Date.parse(e.at) >= since)) continue;
+    const t = Date.parse(e.at);
+    if (!writtenAsOwners(e) || !wanted.has(e.subject) || !(t >= since && t < until)) continue;
     // One corrected already is found, and needs nothing more.
     if (classes[i] === 'delegated') found.add(e.subject);
     if (classes[i] !== 'owner') continue;
@@ -746,6 +749,48 @@ export function reclassifyEvents(trust, o) {
     });
   }
   return { events, missing: o.items.filter((x) => !found.has(x)) };
+}
+
+/**
+ * The dry run of a one-time reclassification (decision HITLD-1298): the corrections reclassifyEvents
+ * would give for the items over consecutive windows, each under the decision that delegated the
+ * approvals in it (the first decision until the second narrowed it, say), and the items no window
+ * found. It appends nothing: the caller records each event with recordTrustEvent once it has read
+ * the plan (describeCorrections).
+ * @param {readonly Record<string, any>[]} trust
+ * @param {{ items: string[], windows: { basis: string, since: string, until?: string }[], decider?: string }} o
+ * @returns {{ events: Record<string, any>[], missing: string[] }}
+ */
+export function reclassifyPlan(trust, o) {
+  const runs = o.windows.map((w) =>
+    reclassifyEvents(trust, {
+      items: o.items,
+      since: w.since,
+      ...(w.until !== undefined ? { until: w.until } : {}),
+      basis: w.basis,
+      ...(o.decider ? { decider: o.decider } : {}),
+    }),
+  );
+  return {
+    events: runs.flatMap((r) => r.events),
+    missing: o.items.filter((x) => runs.every((r) => r.missing.includes(x))),
+  };
+}
+
+/**
+ * A plan as lines to read before appending it: one per correction (item, area, commit, basis), then
+ * the items no approval was found for.
+ * @param {{ events: Record<string, any>[], missing: string[] }} plan @returns {string}
+ */
+export function describeCorrections(plan) {
+  return [
+    `${plan.events.length} correction${plan.events.length === 1 ? '' : 's'} to append:`,
+    ...plan.events.map(
+      (e) =>
+        `  ${e.subject} in ${e.area}${e.commit ? ` at ${String(e.commit).slice(0, 12)}` : ''}: ${e.decider} under ${e.basis}`,
+    ),
+    `not found: ${plan.missing.length ? plan.missing.join(', ') : 'none'}`,
+  ].join('\n');
 }
 
 /**
