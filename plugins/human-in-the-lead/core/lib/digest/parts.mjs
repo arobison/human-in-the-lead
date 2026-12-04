@@ -9,7 +9,7 @@
 
 import { effectiveEvents } from '../ledger/summary.mjs';
 import { readLedger } from '../ledger/ledger.mjs';
-import { waited } from '../merge/owner.mjs';
+import { approvalCounts, waited } from '../merge/owner.mjs';
 import { revertCommand } from '../merge/pull-request.mjs';
 import { MODE_LABEL, refreshLine } from '../quota/report.mjs';
 import { listApplications, listLoggedCalls, precedentHealth } from '../rights/flow.mjs';
@@ -263,6 +263,39 @@ const merged = {
           }
         : null,
       json: { merged: mergedItems, reverted },
+    };
+  },
+};
+
+// Merge approvals counted apart (decision HITLD-1096): the owner's own, which alone count toward
+// letting the queue merge an area without asking, and those given under the owner's delegation,
+// including ones recorded as the owner's and corrected since (HITLD-1113). State, shown whenever
+// there is any; news when an approval or a correction was recorded since the cursor.
+
+/** @type {Part} */
+const approvals = {
+  id: 'approvals',
+  rank: 6,
+  collect: ({ deps, since }) => {
+    const trust = readTrustEvents(deps.store);
+    const c = approvalCounts(trust);
+    if (!c.owner && !c.delegated) return { section: null, json: { merge_approvals: c } };
+    const fresh = trust.some((e) => e.kind === 'merge-approval' && (!since || e.at > since));
+    return {
+      section: {
+        id: 'approvals',
+        rank: 6,
+        entries: [
+          wrap(
+            `Merge approvals: ${c.owner} yours, ${c.delegated} delegated${c.reclassified ? ` (${c.reclassified} of them recorded as yours and corrected)` : ''}. Only yours count toward letting the queue merge an area without asking.`,
+            '',
+            '  ',
+            3,
+          ),
+        ],
+        news: fresh,
+      },
+      json: { merge_approvals: c },
     };
   },
 };
@@ -556,6 +589,7 @@ export const PARTS = Object.freeze([
   held,
   merges,
   merged,
+  approvals,
   calls,
   precedent,
   review,

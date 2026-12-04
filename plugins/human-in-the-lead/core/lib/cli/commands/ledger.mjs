@@ -39,7 +39,7 @@ import { refuseHeldElsewhere, restoreState } from '../../run/pulled.mjs';
 import { recordPrimaryCheckout } from '../../env/primary.mjs';
 import { executorSignal } from '../executor.mjs';
 import { SyncRefused, pullBeforeRun, pushingAfter } from '../../store/auto-sync.mjs';
-import { revertEvents } from '../../merge/owner.mjs';
+import { approvalCounts, revertEvents } from '../../merge/owner.mjs';
 import { pendingMerges } from '../../merge/pending.mjs';
 import { decisionsAt } from '../../friction/friction.mjs';
 import { activePause } from '../../quota/pause.mjs';
@@ -1047,6 +1047,9 @@ const table = [
           decisions_open: state.decisions_open.length,
           waiting_to_merge: state.merge_queue.waiting.length,
           merge_backlog: backlog,
+          // Merge approvals counted apart (HITLD-1096): the owner's own, and those given under
+          // their delegation, with the ones recorded as the owner's and corrected since (HITLD-1113).
+          merge_approvals: approvalCounts(readTrustEvents(s.store)),
           paused,
           wake_at: paused?.resets_at ?? null,
           handover,

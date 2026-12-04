@@ -665,12 +665,121 @@ export function revertEvents(trust, item) {
     .map((area) => ({ kind: 'merge-reverted', area, subject: item }));
 }
 
+/** Whether a merge-approval is written as the owner's own: no decider (before HITLD-1112) or owner. */
+const writtenAsOwners = (/** @type {Record<string, any>} */ e) =>
+  e.decider === undefined || e.decider === 'owner';
+
+/** The approval a correction names: the same area, item and merged commit. */
+const approvalKey = (/** @type {Record<string, any>} */ e) =>
+  `${e.area}\0${e.subject}\0${e.commit ?? ''}`;
+
+/**
+ * How each merge-approval counts (decisions HITLD-1096, HITLD-1113), by its place in the trust log;
+ * null for any other kind. The log is append-only, so an approval recorded as the owner's that was
+ * in fact given by another role under the owner's delegation is corrected by a later merge-approval
+ * for the same area, item and commit with that role as decider (reclassifyEvents); the original
+ * line stays as written. Such an original reads as delegated, and its correction as correction,
+ * counted once at the original's place. Any other approval reads as its decider says.
+ * @param {readonly Record<string, any>[]} trust
+ * @returns {('owner' | 'delegated' | 'correction' | null)[]}
+ */
+export function approvalClasses(trust) {
+  /** @type {Map<string, number>} the last approval by another role, per key */
+  const lastOther = new Map();
+  for (const [i, e] of trust.entries()) {
+    if (e.kind === 'merge-approval' && !writtenAsOwners(e)) lastOther.set(approvalKey(e), i);
+  }
+  /** @type {Set<string>} */
+  const corrected = new Set();
+  return trust.map((e, i) => {
+    if (e.kind !== 'merge-approval') return null;
+    const k = approvalKey(e);
+    if (writtenAsOwners(e)) {
+      if ((lastOther.get(k) ?? -1) < i) return 'owner';
+      corrected.add(k);
+      return 'delegated';
+    }
+    return corrected.delete(k) ? 'correction' : 'delegated';
+  });
+}
+
+/**
+ * The correction events that reclassify approvals recorded as the owner's but given by another
+ * role under the owner's delegation (decision HITLD-1096): for each item named, each merge-approval
+ * recorded as the owner's at or after `since` and not corrected yet, one merge-approval for the same
+ * area, item and commit with `decider` as decider and the delegating decision as basis. Run again,
+ * it finds nothing new. An item with no such approval, corrected or not, is listed in `missing`.
+ * @param {readonly Record<string, any>[]} trust
+ * @param {{ items: string[], since: string, basis: string, decider?: string }} o
+ * @returns {{ events: Record<string, any>[], missing: string[] }} events for recordTrustEvent,
+ *   without schema_version and at
+ */
+export function reclassifyEvents(trust, o) {
+  const decider = o.decider ?? 'chief-of-staff';
+  const wanted = new Set(o.items);
+  const since = Date.parse(o.since);
+  const classes = approvalClasses(trust);
+  /** @type {Set<string>} */
+  const found = new Set();
+  /** @type {Set<string>} */
+  const seen = new Set();
+  /** @type {Record<string, any>[]} */
+  const events = [];
+  for (const [i, e] of trust.entries()) {
+    if (!writtenAsOwners(e) || !wanted.has(e.subject) || !(Date.parse(e.at) >= since)) continue;
+    // One corrected already is found, and needs nothing more.
+    if (classes[i] === 'delegated') found.add(e.subject);
+    if (classes[i] !== 'owner') continue;
+    found.add(e.subject);
+    const k = approvalKey(e);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    events.push({
+      kind: 'merge-approval',
+      area: e.area,
+      subject: e.subject,
+      decider,
+      basis: o.basis,
+      ...(typeof e.commit === 'string' ? { commit: e.commit } : {}),
+      ...(typeof e.as_presented === 'boolean' ? { as_presented: e.as_presented } : {}),
+      note: `correction (HITLD-1096): the approval recorded at ${e.at} as the owner's was given by the ${decider} under ${o.basis}; the original line stands as written`,
+    });
+  }
+  return { events, missing: o.items.filter((x) => !found.has(x)) };
+}
+
+/**
+ * Merge approvals counted apart (decision HITLD-1096): the owner's own, and those given under the
+ * owner's delegation, of which `reclassified` were recorded as the owner's and corrected since.
+ * Each is counted once per item and commit, whatever the number of areas it changed.
+ * @param {readonly Record<string, any>[]} trust
+ * @returns {{ owner: number, delegated: number, reclassified: number }}
+ */
+export function approvalCounts(trust) {
+  const classes = approvalClasses(trust);
+  /** @type {Record<'owner' | 'delegated' | 'reclassified', Set<string>>} */
+  const sets = { owner: new Set(), delegated: new Set(), reclassified: new Set() };
+  for (const [i, e] of trust.entries()) {
+    const c = classes[i];
+    if (c !== 'owner' && c !== 'delegated') continue;
+    const k = `${e.subject}\0${e.commit ?? ''}`;
+    sets[c].add(k);
+    if (c === 'delegated' && writtenAsOwners(e)) sets.reclassified.add(k);
+  }
+  return {
+    owner: sets.owner.size,
+    delegated: sets.delegated.size,
+    reclassified: sets.reclassified.size,
+  };
+}
+
 /**
  * The owner's merge approvals per area: how many, how many as presented, how many reverted since,
  * the median latency, and the clean run: the latest approvals in a row that were taken as
  * presented and not reverted. Only the owner's own approvals count (decision HITLD-1096): an
- * approval recorded with another decider (the chief of staff's under the owner's delegation) is
- * counted apart, as delegated_approvals. A revert of a merge made without asking under the owner's
+ * approval recorded with another decider (the chief of staff's under the owner's delegation), or
+ * one recorded as the owner's that a later correction reclassified (approvalClasses), is counted
+ * apart, as delegated_approvals. A revert of a merge made without asking under the owner's
  * delegation, or of one the chief of staff approved, counts against the area too: the run starts
  * again from the revert.
  * @param {Record<string, any>[]} trust
@@ -697,7 +806,8 @@ export function approvalSummary(trust) {
     });
   /** @type {Set<string>} */
   const delegated = new Set();
-  for (const e of trust) {
+  const classes = approvalClasses(trust);
+  for (const [i, e] of trust.entries()) {
     if (e.kind === 'merge-delegated') {
       of(e.area).delegated++;
       delegated.add(`${e.area}\0${e.subject}`);
@@ -710,8 +820,11 @@ export function approvalSummary(trust) {
       continue;
     }
     if (e.kind !== 'merge-approval') continue;
-    // An approval someone other than the owner gave is not the owner's evidence (HITLD-1096).
-    if (e.decider !== undefined && e.decider !== 'owner') {
+    // A correction is counted where the approval it corrects was recorded (HITLD-1113).
+    if (classes[i] === 'correction') continue;
+    // An approval someone other than the owner gave is not the owner's evidence (HITLD-1096),
+    // nor is one recorded as the owner's that a correction since says was delegated.
+    if (classes[i] === 'delegated') {
       const d = of(e.area);
       d.delegated_approvals = (d.delegated_approvals ?? 0) + 1;
       delegated.add(`${e.area}\0${e.subject}`);

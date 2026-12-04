@@ -7,6 +7,7 @@ created: 2026-11-29
 project: HITLD-15
 needs: [HITLD-1112]
 constraint_of: [HITLD-67 c1]
+release_note: "Merge approvals are counted apart: the run's status gives merge_approvals (owner, delegated, reclassified) and the digest has a line for them. An approval recorded as the owner's that was given under the owner's delegation is reclassified by an appended merge-approval trust event for the same area, item and commit naming the acting role as decider and the delegating decision as basis; the original line stays, and it no longer counts in the clean run or the latency."
 claimed_by: D-01M91MEWRVR4MYZE
 ---
 
