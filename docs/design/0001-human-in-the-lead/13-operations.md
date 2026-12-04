@@ -199,14 +199,15 @@ An outcome, for a review, is a recorded fact about how a call turned out: an ove
 
 The tracker drifts from what is built and decided: items stay open after their work merges, a release item's needs mix two releases, specs name things since renamed, plans change after later decisions, and items that change the public interface lack release notes. Two passes read the work items against what changed, after merge batches: a deterministic sweep, and the curator, who reads what a script cannot.
 
-**`hitld work sweep`** uses no model and changes nothing. It reads the tracker, its branches and the ledger, and lists findings of six kinds:
+**`hitld work sweep`** uses no model and changes nothing. It reads the tracker, its branches and the ledger, and lists findings of seven kinds:
 
 - orphaned claims: a claim branch whose dispatch is not in flight in the ledger;
 - `proposed` items older than `sweep.proposed_max_age` days (0, the default, is off), counted from `created`;
 - blocked items whose blockers are resolved: every need that keeps the item blocked is dropped;
 - items whose branch merged but which are still open on the main branch: a commit there carries the item's `Work-Item:` and a `Dispatch:` trailer, or a ledger `merged` event names it;
 - release items whose needs include items another release item also needs;
-- items whose commits since the last full release changed public surface ([16.5](16-packaging.md#165-releases-and-compatibility)), as `hitld release propose` reads it, with no `release_note`.
+- items whose commits since the last full release changed public surface ([16.5](16-packaging.md#165-releases-and-compatibility)), as `hitld release propose` reads it, with no `release_note`;
+- placements made only in words (HITLD-1264): an answered decision says an open item ships in a release, in rc or version words in its title, answer or question, and the item reaches no release item that makes that release through `needs` and milestone constraints. A placement is the edge, never the sentence. Only the latest decision that places an item counts, and its options, a question or a negated clause place nothing.
 
 A kind it cannot check is listed under `skipped` with the reason, never reported clean: orphaned claims need a ledger that records dispatches, and release notes need `release_note` among the tracker's optional keys. `hitld cadence due` lists the sweep once `sweep.every_merges` items have merged since the last one. Quiet hours do not hold it, since it sends the owner nothing directly. Its findings feed the orchestrator's plan, and the digest lists them, as state that never makes a digest on its own.
 

@@ -20,6 +20,9 @@ Seen 2026-12-04 by orch-23 starting HITLD-1264 (dispatch D-01M91M1Y7NJN4NAS): `d
 
 ## Notes
 
+Seen again on 2026-12-04 by orch-23: `hitld dispatch follow-up` also prints the report address in the `cse_` form, which `send_message` cannot address on the web, and the chief of staff had to substitute the `session_` form by hand. Add it to the Done-when: the follow-up message prints the form the harness can address.
+
+
 Next release by default (the rc.2 freeze, HITLD-874), unless the owner places it. Related: HITLD-124 (session identity without flags).
 
 Checked: lease-lost, cse_, session_, harness-ref. Found HITLD-124 (session identity without flags), HITLD-497 (follow-up work outliving a session); neither covers the two ID forms. No duplicate.
