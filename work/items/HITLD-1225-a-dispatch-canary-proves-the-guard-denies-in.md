@@ -27,3 +27,5 @@ Probe v3 on the owner's laptop: the resumed run executed a command the guard den
 Checked: searched work/items for canary, trustedFolders and resume. Found HITLD-1182 (merge-gate canaries), HITLD-1114 and HITLD-792 (Claude Code cloud settings proof, done) and HITLD-1078 (a follow-up round can push); none checks a Copilot guard before a round. No duplicate.
 
 Added on 2026-12-04 from the spike HITLD-1227: the canary must run in the executor's own worktree folder, because in VS Code a repository hook fired in a local session and did not fire in two worktree sessions. A user-level hook did (HITLD-1238).
+
+Added on 2026-12-04: the canary also tests a file write through `apply_patch` as well as `create`, since the model Auto picks decides which tool writes (HITLD-1222).
