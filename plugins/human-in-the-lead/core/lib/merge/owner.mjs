@@ -146,13 +146,20 @@ export function branchTips(repoRoot) {
 }
 
 /**
- * The files a branch changes since it left main (a three-dot diff).
+ * The files a branch changes since it left main (a three-dot diff): a rename or a copy as both of
+ * its paths, as the pull-request queue reads them (changedFiles), so a file moved out of the
+ * tracker or an owner path still counts where it came from; each name as git stores it, never
+ * quoted. Empty when there is no merge base to diff from.
  * @param {string} repoRoot @param {string} main @param {string} branch @returns {string[]}
  */
 export function changedOnBranch(repoRoot, main, branch) {
-  return git(repoRoot, ['diff', '--name-only', `refs/heads/${main}...refs/heads/${branch}`])
-    .out.split('\n')
-    .filter(Boolean);
+  // Not through git(), which trims: a name may start with a space.
+  const r = spawnSync(
+    'git',
+    ['diff', '--name-only', '--no-renames', '-z', `refs/heads/${main}...refs/heads/${branch}`],
+    { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+  );
+  return r.status === 0 ? (r.stdout ?? '').split('\0').filter(Boolean) : [];
 }
 
 /**
@@ -286,7 +293,9 @@ export function waitsForOwner(files, policy) {
  * claim and close flow, a decision on main only by its recorded answer, and add a decision only as
  * the file the rights flow writes from its ask record and its recorded answer
  * (delegatedTrackerScope). One that does not hold waits for the owner, with why; one that promotes
- * an item out of proposed is sent back, as the pull-request queue sends it back.
+ * an item out of proposed is sent back, as the pull-request queue sends it back. One whose tip or
+ * merge base cannot be read waits for the owner. One that holds goes to the queue pinned to the
+ * tip that was checked (Entry commit).
  * @param {{ repoRoot: string, main: string, entries: Entry[], policy: Policy, workDir?: string,
  *   records?: TrackerRecords, changed?: (branch: string) => string[] }} o changed: a branch's
  *   files as changedOnBranch gives them, when the caller has them already
@@ -312,9 +321,23 @@ export function routeToOwner(o) {
     }
     const head = branchTip(o.repoRoot, e.branch);
     const base = head ? git(o.repoRoot, ['merge-base', `refs/heads/${o.main}`, head]) : null;
-    // A branch whose tip or merge base cannot be read is not checked here: the queue sends it back.
+    // A branch whose tip or merge base cannot be read cannot be checked, and an empty file list
+    // says nothing then (a branch with no history in common with main has none): it waits for
+    // the owner, never the queue, whose rebase would replay it onto main.
     if (!head || !base?.ok) {
-      toQueue.push(e);
+      held.set(e.branch, {
+        answer_unverified: [],
+        outside_claim: [
+          {
+            path: '',
+            item: null,
+            why: head
+              ? `${e.branch} shares no history with ${o.main}, so its tracker changes cannot be checked`
+              : `${e.branch} cannot be read, so its tracker changes cannot be checked`,
+          },
+        ],
+      });
+      toOwner.push(e);
       continue;
     }
     const diff = { dir: o.repoRoot, base: base.out, head, paths: changed };
@@ -347,7 +370,8 @@ export function routeToOwner(o) {
       toOwner.push(e);
       continue;
     }
-    toQueue.push(e);
+    // The tip checked is the one the queue merges: a commit added after this check is not in it.
+    toQueue.push({ ...e, commit: head });
   }
   return { toOwner, toQueue, refused, held };
 }

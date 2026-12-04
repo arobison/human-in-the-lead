@@ -10,7 +10,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { presentToOwner, routeToOwner } from '../lib/merge/owner.mjs';
+import { runMergeQueue } from '../lib/merge/queue.mjs';
 import { resolvePolicy } from '../lib/policy/policy.mjs';
+import { answeredFields, askedDraft, checkCode } from '../lib/rights/flow.mjs';
+import { resolveLayout, trackerDefaults } from '../lib/tracker/files/config.mjs';
+import { applyPatch, keyOrder, toStored } from '../lib/tracker/files/format.mjs';
+import { renderItem } from '../lib/tracker/files/frontmatter.mjs';
+import { draftStored, transitionChanges } from '../lib/tracker/files/tracker.mjs';
 import { tempDir } from './helpers/tmp.mjs';
 
 const ID = {
@@ -93,7 +99,7 @@ function setup(files) {
   git(root, 'checkout', '-q', '-b', 'w1');
   put(root, files);
   git(root, 'add', '-A');
-  git(root, 'commit', '-q', '-m', 'the branch', '-m', 'Agent-Role: executor');
+  git(root, 'commit', '-q', '--allow-empty', '-m', 'the branch', '-m', 'Agent-Role: executor');
   git(root, 'checkout', '-q', 'main');
   return { root, main: git(root, 'rev-parse', 'main') };
 }
@@ -184,4 +190,164 @@ test('a local branch that changes another item waits, and one that promotes an i
     [['W-1', 'owner_state', 'D-100', ['work/items/P-1.md']]],
   );
   assert.match(String(shown.refused?.rejected[0].message), /only the owner's decision makes/);
+});
+
+test('a local branch with no history in common with main waits for the owner, whatever its files', () => {
+  const { root } = setup({});
+  git(root, 'checkout', '-q', '--orphan', 'forged');
+  git(root, 'rm', '-rq', '--cached', '.');
+  put(root, { [D1]: decision('D-1', answered('B. No')) });
+  git(root, 'add', D1);
+  git(root, 'commit', '-q', '-m', 'forged', '-m', 'Agent-Role: executor');
+  git(root, 'checkout', '-q', '-f', 'main');
+  const route = routeToOwner({
+    repoRoot: root,
+    main: 'main',
+    entries: [{ item: 'W-1', branch: 'forged', dispatch: 'D-100' }],
+    policy: POLICY,
+    records: RECORDS,
+  });
+  assert.deepEqual(route.toQueue, []);
+  assert.deepEqual(
+    route.toOwner.map((e) => e.branch),
+    ['forged'],
+  );
+  assert.match(
+    String(route.held.get('forged')?.outside_claim[0].why),
+    /shares no history with main/,
+  );
+});
+
+test('a decision moved out of the tracker counts where it came from, and waits', () => {
+  // Only core/ waits for the owner by its paths, so the move's new path alone would not hold it.
+  const { policy } = resolvePolicy({
+    schema_version: 1,
+    project: { id: 'fixture', key: 'W' },
+    merge: { mode: 'owner', owner_paths: ['core/**'] },
+  });
+  if (!policy) throw new Error('the policy is invalid');
+  const { root } = setup({});
+  git(root, 'checkout', '-q', 'w1');
+  mkdirSync(join(root, 'docs'));
+  git(root, 'mv', D1, 'docs/notes.md');
+  git(root, 'commit', '-q', '-m', 'move it', '-m', 'Agent-Role: executor');
+  git(root, 'checkout', '-q', 'main');
+  const route = routeToOwner({
+    repoRoot: root,
+    main: 'main',
+    entries: ENTRIES,
+    policy,
+    records: RECORDS,
+  });
+  assert.deepEqual(route.toQueue, []);
+  assert.deepEqual(
+    route.held
+      .get('w1')
+      ?.answer_unverified.filter((x) => x.path === D1)
+      .map((x) => x.decision),
+    ['D-1'],
+    'the path it left is among those held',
+  );
+});
+
+test('a local branch that adds a decision true to its ask record and recorded answer merges', async () => {
+  const layout = resolveLayout(trackerDefaults(), {
+    project: { key: 'D' },
+    merge: { main_branch: 'main' },
+  });
+  const rec = {
+    deciders: ['owner'],
+    area: null,
+    basis: 'novelty',
+    classification: 'public',
+    offer: null,
+    title: 'Decision D-2',
+    question: 'Ship it this week?',
+    context: 'The owner chose in conversation.',
+    options: [
+      { label: 'Yes', what_happens: 'it ships' },
+      { label: 'No', what_happens: 'it waits' },
+    ],
+    recommendation: { option: 'A', why: 'It is ready.' },
+  };
+  const asked = { ...rec, check: checkCode(rec) };
+  /** @param {string} text */
+  const choice = (text) => {
+    const { data, body } = draftStored(askedDraft(asked), layout, '2026-11-20');
+    const answer = toStored(
+      answeredFields({ answer: text, at: AT, via: 'chat', by: 'owner' }),
+      'decision',
+      layout,
+    ).stored;
+    const stored = applyPatch(
+      applyPatch({ ...data, id: 'D-2' }, answer, layout),
+      transitionChanges('decision', 'done', null),
+      layout,
+    );
+    return renderItem(stored, keyOrder('decision', layout), body);
+  };
+  const path = `work/${layout.folders.item}/D-2-decision-d-2.md`;
+  const records = {
+    answers: [{ event: 'answered', decision: 'D-2', at: AT, text: 'A. Yes' }],
+    asked: (/** @type {string} */ id) => (id === 'D-2' ? asked : null),
+    layout,
+  };
+  const ok = setup({ [path]: choice('A. Yes') });
+  const shown = await presentToOwner({
+    repoRoot: ok.root,
+    entries: ENTRIES,
+    settings: SETTINGS,
+    policy: POLICY,
+    records,
+  });
+  assert.equal(shown.presentation, null, 'nothing waits for the owner');
+  assert.deepEqual(
+    shown.queued?.merged.map((m) => m.item),
+    ['W-1'],
+  );
+  assert.match(git(ok.root, 'show', `main:${path}`), /Ship it this week\?/);
+
+  const other = setup({ [path]: choice('B. No') });
+  const route = routeToOwner({
+    repoRoot: other.root,
+    main: 'main',
+    entries: ENTRIES,
+    policy: POLICY,
+    records,
+  });
+  assert.deepEqual(
+    route.toOwner.map((e) => e.branch),
+    ['w1'],
+    'an added decision with another answer than the recorded one waits',
+  );
+});
+
+test('the queue merges the tip that was checked, not a commit the branch gained after the check', async () => {
+  const { root } = setup({ [D1]: decision('D-1', answered('A. Yes')) });
+  const route = routeToOwner({
+    repoRoot: root,
+    main: 'main',
+    entries: ENTRIES,
+    policy: POLICY,
+    records: RECORDS,
+  });
+  const checked = git(root, 'rev-parse', 'w1');
+  assert.deepEqual(
+    route.toQueue.map((e) => e.commit),
+    [checked],
+  );
+  git(root, 'checkout', '-q', 'w1');
+  put(root, { [D1]: decision('D-1', answered('B. No')) });
+  git(root, 'commit', '-qam', 'after the check', '-m', 'Agent-Role: executor');
+  git(root, 'checkout', '-q', 'main');
+  const result = await runMergeQueue({
+    repoRoot: root,
+    entries: route.toQueue,
+    settings: SETTINGS,
+  });
+  assert.deepEqual(
+    result.merged.map((m) => m.item),
+    ['W-1'],
+  );
+  assert.match(git(root, 'show', `main:${D1}`), /answer: "A\. Yes"/);
 });

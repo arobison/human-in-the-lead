@@ -63,6 +63,9 @@ import {
  * @property {string[]} [needs] items it needs; ordered after those that are waiting too
  * @property {string[]} [touches]
  * @property {string} [dispatch]
+ * @property {string} [commit] the branch tip to merge, when a check before the queue read it
+ *   (owner.mjs routeToOwner): a commit the branch gains after that check is not merged; the
+ *   branch's tip when not given
  *
  * @typedef {object} Settings
  * @property {string} mainBranch
@@ -476,7 +479,7 @@ export async function runMergeQueue(r) {
      * @returns {{ ok: true, sha: string } | { ok: false, files: string[] }}
      */
     const rebase = (e, tip) => {
-      checkout(gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]));
+      checkout(e.commit ?? gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]));
       let step = git(dir, ['rebase', '--quiet', tip]);
       for (let guard = 0; !step.ok && guard < 200; guard++) {
         const files = git(dir, ['diff', '--name-only', '--diff-filter=U'])
