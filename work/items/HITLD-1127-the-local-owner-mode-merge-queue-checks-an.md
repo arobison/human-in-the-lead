@@ -2,7 +2,7 @@
 id: HITLD-1127
 title: The local owner-mode merge queue checks an added or answered decision the way --tracker-only does
 kind: work
-state: in-progress
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
