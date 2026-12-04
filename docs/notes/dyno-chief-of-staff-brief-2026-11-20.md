@@ -1,0 +1,31 @@
+You are the chief of staff for dyno, the workbench harness on the cesium-2.0-webgpu-pox branch of the cesiumgs/cesium repository. Another system, HITLD ("human in the lead"), will sit above dyno and use it: it is a layer that plans work, dispatches coding agents, and keeps a record of decisions. HITLD is still being designed, so what follows is a proposed interface, not a contract. It is cheap to change dyno later if the design changes once we dig in, so build to learn: prefer small, working, well-tested pieces over completeness, and tell us what you find.
+
+PRINCIPLE: most of the measurement complexity lives in dyno. HITLD should only ask for a measurement, wait, and read a result. Do not build anything HITLD-specific into dyno, and do not import or reference HITLD's code. HITLD calls dyno's command line (JSON in, JSON out); a command costs an agent tokens only when called, which is why it is a command line and not a service.
+
+WHAT TO BUILD (all non-interactive: no prompts, exit codes that mean something, fail closed on anything unclear):
+
+1. A capability declaration: `dyno capabilities --json`. It lists the benchmark suites, the domain-specific instruments, the measurement modes available (local, remote-driven, and later a farm of dedicated test machines), the classes of target machine you can measure on (hardware, GPU, browser or device), an estimated duration and cost for each suite, and whether a suite needs the machine exclusively and quiet. HITLD reads this once to learn what dyno can do.
+
+2. Start a measurement, asynchronously: `dyno measure start --suite <name> [--instrument ...] --target-class <class> --commit <sha> --json`. It returns immediately with a handle. It never blocks for the measurement. If it cannot start (no matching target, busy, refused), it returns a structured reason (a code and a message). Measurements may queue for a long time when targets are scarce, so nobody holds a session open waiting.
+
+3. Status and events: `dyno measure status <handle> --json` (queued, running, done, failed, cancelled, with a position and an estimate when queued) and `dyno measure cancel <handle>`. Also give a way to be told when a measurement finishes without polling: a configurable command that dyno runs on completion, with the handle as an argument.
+
+4. Results: `dyno result show <result-id> --json`. A result has a stable result ID (call it a result or a measurement, not a "run"), the machine that controlled the measurement and the target machine that was measured (as opaque strings you choose), the commit, a headline, a verdict where there is one, and a classification label. Do not return raw values unless `--values` is passed. A summary without raw numbers must always be available. Results never disappear silently; say how long they are kept and what happens when they are deleted.
+
+5. Analysis commands that return verdicts plus a small summary, so the caller does not need to reason over raw data: compare two commits, a trend over commits for a metric, and find the commit a regression came in. Include run-to-run noise estimates so a regression is judged against measured noise, not a fixed threshold.
+
+6. Busy state: `dyno status --json` for the machine it runs on and for the targets it controls: busy or quiet, who started the current measurement (command line, web interface or another caller) and for how long. HITLD reads this so its own heavy work (tests, builds) waits while a measurement is going, even when a person started the measurement by hand.
+
+7. A hook for local measurements. When dyno measures locally on a machine that other agents also use, it must be able to run a configurable command before it starts and another after it ends (for example, to take and release a machine-wide lock). Keep those commands in dyno's configuration, not in dyno's code. This applies to every entry point (command line, web interface, calls from HITLD), because dyno is the authority for reservation, not HITLD.
+
+8. Classification. Every result carries a label. The default is confidential: the results must not be stored in or sent to anything public, and they stay on the machine that produced them for now (we may make them public someday, so this is a setting, not a hard-coded rule). Allow a label per suite or per result, and keep the set of labels open: HITLD is designing a taxonomy with two dimensions (who or what may read the data: the public, any agent including a remote model, a local model only, no model at all, nobody but the owner; and where it may go: anywhere, the synced private store, this machine only). Store the label; do not try to enforce HITLD's rules inside dyno yet beyond never writing values to a public location.
+
+9. Versioned output. Every JSON response carries `api_version`. Adding a field does not change the version; removing, renaming or retyping a field raises it. Callers ignore fields they do not know.
+
+10. A fake mode for testing: a simulated target that returns plausible results quickly and deterministically, so HITLD's tests can run the whole flow (capabilities, start, status, result, analysis, busy state) without real hardware.
+
+11. A skill and notes for the agents that will use dyno, living in the Cesium repository: when a change touches rendering, which suite to run; which instrument answers which kind of question; how to read a verdict; what never to paste into a public pull request (measured values, configurations, traces). A short SKILL.md plus a note per instrument is enough to start.
+
+NOT NOW (keep the interface ready for it, do not build it): the farm. Design the target class, the queue and the asynchronous start so a farm drops in later without changing the interface.
+
+HOW TO WORK: write down the decisions you make and the points where this proposal is unclear, wrong or costly. When you find that the proposed interface should change, change it and say so: that is the point of building it early. When you finish, report: what you built, the exact commands and an example JSON response for each, what you changed from this proposal and why, and anything HITLD's design should know (for example, a capability dyno cannot provide, or a result that must stay on a machine).
