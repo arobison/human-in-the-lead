@@ -16,6 +16,7 @@ import { listApplications, listLoggedCalls, precedentHealth } from '../rights/fl
 import { describeOption, optionIndex, optionLetter } from '../rights/format.mjs';
 import { askedRecord, listDefaults } from '../rights/pending.mjs';
 import { DEFAULT_RUBBER_STAMP_SECONDS, readTrustEvents, rubberStamps } from '../rights/trust.mjs';
+import { delegationsPart } from './delegations.mjs';
 import { flakesPart } from './flakes.mjs';
 import { sweepPart } from './sweep.mjs';
 import { clip, wrap } from './render.mjs';
@@ -555,6 +556,7 @@ export const PARTS = Object.freeze([
   waiting,
   held,
   merges,
+  delegationsPart,
   merged,
   calls,
   precedent,

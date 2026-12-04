@@ -29,3 +29,7 @@ The date is a stopgap: the schema holds only a last day. The owner said on 2026-
 Owner-held: policy change. Lands after HITLD-872 merges. Delegated approvals are listed in the owner's digest and counted apart from the owner's own (HITLD-1096, HITLD-1097).
 
 Checked: searched work/items for delegated_approvals, delegated approval and until; only the new decision HITLD-1140 names the entry. HITLD-855 and HITLD-865 set the rule, HITLD-872 builds the mechanism, none files the entry.
+
+Built (D-01M91NN438KE0QR5): the entry's `decision` is HITLD-1140, the Delegated-by trailer's value, and its `until` is 2026-12-13 under HITLD-1293. The entry's schema has no field for a second decision or for the grantee, so HITLD-1293 is recorded here and in the commit, and the chief of staff is the grantee because only that role may run `--delegated-by`. The subareas are the narrow set HITLD-1143's migration describes, for the owner's yes in the pull request: five core folders that report or record for the owner and gate nothing (cadence, digest, friction, kb, sighting, each with `**/` so the plugin copy counts), `core/test/*.test.mjs`, `**/evals/README.md` and `work/items`. The digest's new delegations part lists an entry in its last seven days.
+
+Checked: searched work/items for delegated_approvals, delegations ending and digest; HITLD-1294 changes how an entry ends, HITLD-1096 and HITLD-1097 count delegated approvals apart; none shows an entry's last day in the digest.

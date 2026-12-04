@@ -34,7 +34,24 @@
           ]
         }
       ],
-      "delegated_by": "HITLD-159"
+      "delegated_by": "HITLD-159",
+      "delegated_approvals": [
+        {
+          "decision": "HITLD-1140",
+          "areas": ["core", "evals", "tracker"],
+          "subareas": [
+            "**/core/lib/cadence",
+            "**/core/lib/digest",
+            "**/core/lib/friction",
+            "**/core/lib/kb",
+            "**/core/lib/sighting",
+            "core/test/*.test.mjs",
+            "**/evals/README.md",
+            "work/items"
+          ],
+          "until": "2026-12-13"
+        }
+      ]
     },
     "owner_paths": ["**", "!work/**", "work/releases/**"],
     "propose_queue_after": 20,
