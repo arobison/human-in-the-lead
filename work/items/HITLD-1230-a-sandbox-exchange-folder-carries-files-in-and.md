@@ -24,3 +24,8 @@ A sandboxed executor still has to receive its task and give back its result. Wit
 The owner called the exchange folder "a good starting point" on 2026-12-01 and decided the outbox is logged, not reviewed (HITLD-1218). A requirement for the sandbox design of HITLD-955 and HITLD-959, filed as its own item so it is built and tested. Related: HITLD-890.
 
 Checked: searched work/items for exchange folder, inbox, outbox and sandbox. Found HITLD-955, HITLD-959, HITLD-951 (done) and HITLD-890; none names an inbox and outbox. No duplicate.
+
+## Added on 2026-12-04 (from the chief of staff's draft of the requirement, scratchpad sweep HITLD-1253)
+
+- A bundle brought in through the inbox is fetched into a quarantine ref that the host never checks out or runs.
+- The host owner can always copy a file by hand with the operating system's own tools; the owner is the trust root, and the exchange folder is for the agent.

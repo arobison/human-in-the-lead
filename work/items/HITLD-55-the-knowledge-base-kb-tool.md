@@ -21,3 +21,7 @@ Design 8.5: the knowledge base has structure, front matter and a generated index
 - `hitld kb links` reports broken links and links to superseded notes.
 - `hitld kb check` runs the rest plus the front-matter schema and the size budgets, and runs at merge in either mode.
 - Tests run on a fixture knowledge base with one defect of each kind.
+
+## Checked on 2026-12-04 (scratchpad sweep HITLD-1253)
+
+The knowledge-base checker was timed against pathological markdown at 100,000 characters each (unclosed brackets, repeated fences, nested parens, backticks, repeated reference lines, an unclosed link with spaces): each ran in 4 to 17 milliseconds. No catastrophic backtracking was found.

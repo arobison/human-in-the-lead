@@ -31,3 +31,7 @@ Checked: searched work/items for guard, hook, adapter, payload and Copilot. Foun
 Added on 2026-12-04 from the spike HITLD-1227: in VS Code the payload also comes in two spellings (see the second done-when line), and repository hooks did not load in worktree sessions, which HITLD-1238 handles.
 
 Added on 2026-12-04 (plugin probe, HITLD-1227 Addendum): which tool writes a file depends on the model Auto picks (`create` with `path` and `file_text` for one model, `apply_patch` with a patch string for another), so the path check cannot rest on one tool name.
+
+## Added on 2026-12-04 (probe notes, scratchpad sweep HITLD-1253)
+
+- A child (subagent) session gets its own session id in `COPILOT_AGENT_SESSION_ID`; the guard can use it to tell a subagent's call from the parent's.
