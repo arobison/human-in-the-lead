@@ -6,7 +6,7 @@ state: proposed
 created: 2026-11-30
 project: HITLD-15
 needs: [HITLD-1151]
-constraint_of: [HITLD-67 c2]
+constraint_of: [HITLD-404 c4]
 ---
 
 ## Done when
