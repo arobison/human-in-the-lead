@@ -2,9 +2,12 @@
 id: HITLD-286
 title: Touches and tier_override are off by default in tracker.json, so work check refuses them, but sizing and merge evidence depend on touches
 kind: work
-state: proposed
+state: done
 created: 2026-11-16
 project: HITLD-15
+constraint_of: [HITLD-67 c2, HITLD-403 c4]
+claimed_by: D-01M82WYRTRT3CA43
+release_note: "`touches` and `tier_override` are allowed on every item without listing them in tracker.json `optional_keys`; `hitld work check` names `optional_keys` when it refuses another key from the format's list, and no longer adds a false 'must be a single value' line."
 ---
 
 ## Why
@@ -28,3 +31,11 @@ Triage record (design part 2.2, quarantined triager; evidence is the triager's a
 ## Note on 2026-11-20 (HITLD-581)
 
 Discrete tiers are being replaced by an execution mode, a cost-ordered cascade and a measured budget (HITLD-561). This item stays an independent small fix of a default; where it says "tier", read the profile that replaces it.
+
+## Promoted on 2026-11-22
+
+Promoted to rc.2 on the owner's decision (2026-11-22).
+
+## Seen in the consumer walkthrough (2026-11-22)
+
+The Fable consumer walkthrough (2026-11-22, C2) hit this as a blocker: `touches`, which the tracker page and the contract rely on, is refused by default and the error does not name `optional_keys`; the second error line ('must be a single value') is false and the commit guard lets the broken file be committed. It stays in Consumer live (HITLD-67) clause c2 and should land in rc.2; decision HITLD-932.

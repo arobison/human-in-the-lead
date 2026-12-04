@@ -2,14 +2,24 @@
 // declares, and cleaned up without ever losing uncommitted work.
 
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, sep } from 'node:path';
+import { CodedError } from '../cli/errors.mjs';
 import { checkHolder, worktreeRoot } from './config.mjs';
 import { git, gitOk } from './git.mjs';
-import { findOutsideLinks, unlinkOutsideLinks } from './links.mjs';
+import {
+  INCLUDE_FILE,
+  copyIncluded,
+  listIncluded,
+  renderIncluded,
+  templateValues,
+} from './include.mjs';
+import { leasePort } from './ports.mjs';
+import { findOutsideLinks, scanWorktree, unlinkOutsideLinks } from './links.mjs';
 import { logEvent, readRegistry, updateRegistry } from './registry.mjs';
 import { realPath } from './fsx.mjs';
-import { killTree } from './proc.mjs';
+import { killTree, matchProcess } from './proc.mjs';
 import { shellSpec, spawnOptions } from './shell.mjs';
 
 /**
@@ -31,19 +41,123 @@ const slugify = (s) =>
     .slice(0, 40) || 'work';
 
 /**
+ * @typedef {object} BranchChoice
+ * @property {string} branch the name the worktree takes
+ * @property {string} wanted the name asked for
+ * @property {'free' | 'merged' | 'unmerged' | 'checked-out'} found what the wanted name held
+ * @property {'new' | 'reuse' | 'fresh'} chose a new branch under the wanted name, the existing
+ *   branch moved forward to the base's tip, or a new branch under a fresh name
+ * @property {string} note what was found and chosen, in a sentence
+ */
+
+/** The branches checked out in any worktree of the repository. @param {string} repoRoot */
+async function checkedOutBranches(repoRoot) {
+  const out = new Set();
+  for (const line of (await git(['worktree', 'list', '--porcelain'], repoRoot)).split('\n')) {
+    if (line.startsWith('branch refs/heads/')) out.add(line.slice('branch refs/heads/'.length));
+  }
+  return out;
+}
+
+/**
+ * The tips a branch name has: the local branch and any remote-tracking branch of that name. A
+ * remote's name may hold a slash, so a remote-tracking ref counts when it ends in /<name>, under
+ * whatever remote. That can count a tip that belongs to another name, which only makes the choice
+ * stricter (a fresh name instead of a reuse); it never misses one.
+ * @param {string} repoRoot @param {string} name
+ */
+async function tipsNamed(repoRoot, name) {
+  const refs = await git(
+    ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/remotes'],
+    repoRoot,
+  );
+  /** @type {string[]} */
+  const tips = [];
+  for (const line of refs.split('\n')) {
+    const [ref, sha] = line.split(' ');
+    if (!ref || !sha) continue;
+    const local = ref === `refs/heads/${name}`;
+    const remote = ref.startsWith('refs/remotes/') && ref.endsWith(`/${name}`);
+    if (local || remote) tips.push(sha);
+  }
+  return tips;
+}
+
+/**
+ * Which branch a new worktree takes (HITLD-194). An item dispatched again after an abandon wants
+ * the name its earlier dispatch used. When that branch exists and everything on it is already in
+ * `base` (local and remote-tracking tips alike) and no worktree has it checked out, it is reused:
+ * moved forward to the base's tip, which loses no commit. Otherwise (it holds unmerged commits, or
+ * a kept worktree still has it) it is left exactly as it is and the worktree takes the first free
+ * name of <wanted>-2, <wanted>-3, ...
+ * @param {string} repoRoot @param {string} wanted @param {string} base
+ * @returns {Promise<BranchChoice>}
+ */
+export async function chooseBranch(repoRoot, wanted, base) {
+  const checkedOut = await checkedOutBranches(repoRoot);
+  /** @param {string} name @returns {Promise<BranchChoice['found']>} */
+  const state = async (name) => {
+    const tips = await tipsNamed(repoRoot, name);
+    if (!tips.length) return 'free';
+    if (checkedOut.has(name)) return 'checked-out';
+    for (const tip of tips) {
+      if (!(await gitOk(['merge-base', '--is-ancestor', tip, base], repoRoot))) return 'unmerged';
+    }
+    return 'merged';
+  };
+  const found = await state(wanted);
+  if (found === 'free') {
+    return { branch: wanted, wanted, found, chose: 'new', note: `${wanted} is new` };
+  }
+  if (found === 'merged') {
+    return {
+      branch: wanted,
+      wanted,
+      found,
+      chose: 'reuse',
+      note: `${wanted} already exists with nothing unmerged on it; reusing it from the tip of ${base}`,
+    };
+  }
+  const why =
+    found === 'unmerged' ? `holds commits not in ${base}` : 'is checked out in another worktree';
+  for (let n = 2; n < 100; n++) {
+    const name = `${wanted}-${n}`;
+    if ((await state(name)) === 'free') {
+      return {
+        branch: name,
+        wanted,
+        found,
+        chose: 'fresh',
+        note: `${wanted} ${why}, so it is left as it is; this dispatch works on ${name}`,
+      };
+    }
+  }
+  throw new CodedError(
+    'branch-names-taken',
+    `${wanted} ${why}, and ${wanted}-2 to ${wanted}-99 are all taken; delete the ones that are merged or not wanted`,
+  );
+}
+
+/**
  * Cut a worktree from the tip of `base` (default: policy.json merge.main_branch) on a branch named
- * <branch_prefix>/<ID>-<slug>. Asking again for a holder that already has one returns it.
+ * <branch_prefix>/<ID>-<slug>, or on `branch` when the caller names it. When that name is taken,
+ * chooseBranch decides: reuse a branch with nothing unmerged, or take a fresh name. Asking again
+ * for a holder that already has one returns it.
  * @param {WorktreeContext} ctx
- * @param {{ holder: string, itemId: string, slug?: string, base?: string }} request
- * @returns {Promise<{ lease: WorktreeLease, existing: boolean }>}
+ * @param {{ holder: string, itemId: string, slug?: string, base?: string, branch?: string,
+ *   choice?: BranchChoice }} request choice: what the caller's own chooseBranch found for
+ *   `branch`, logged with the event so it says why that name was taken
+ * @returns {Promise<{ lease: WorktreeLease, existing: boolean, branch_choice?: BranchChoice }>}
  */
 export async function createWorktree(ctx, request) {
   const holder = checkHolder(request.holder);
   checkHolder(request.itemId);
   const base = request.base ?? ctx.settings.mainBranch ?? 'main';
-  const branch = `${ctx.settings.branchPrefix}/${request.itemId}-${slugify(request.slug ?? 'work')}`;
-  if (!(await gitOk(['check-ref-format', '--branch', branch], ctx.repoRoot))) {
-    throw new Error(`"${branch}" is not a valid branch name`);
+  const wanted =
+    request.branch ??
+    `${ctx.settings.branchPrefix}/${request.itemId}-${slugify(request.slug ?? 'work')}`;
+  if (!(await gitOk(['check-ref-format', '--branch', wanted], ctx.repoRoot))) {
+    throw new Error(`"${wanted}" is not a valid branch name`);
   }
   const path = resolve(worktreeRoot(ctx.settings, ctx.repoRoot, ctx.store.root), holder);
 
@@ -53,7 +167,14 @@ export async function createWorktree(ctx, request) {
     if (existsSync(path)) throw new Error(`${path} already exists and is not leased to ${holder}`);
     mkdirSync(dirname(path), { recursive: true });
     const tip = (await git(['rev-parse', '--verify', `${base}^{commit}`], ctx.repoRoot)).trim();
-    await git(['worktree', 'add', '-b', branch, path, tip], ctx.repoRoot);
+    const choice = await chooseBranch(ctx.repoRoot, wanted, base);
+    const branch = choice.branch;
+    const logged = request.choice?.branch === branch ? request.choice : choice;
+    // -B only for a branch chooseBranch found fully merged: moving it to the tip loses nothing.
+    await git(
+      ['worktree', 'add', choice.chose === 'reuse' ? '-B' : '-b', branch, path, tip],
+      ctx.repoRoot,
+    );
     /** @type {WorktreeLease} */
     const lease = {
       holder,
@@ -62,12 +183,22 @@ export async function createWorktree(ctx, request) {
       repo_root: realPath((await git(['rev-parse', '--show-toplevel'], ctx.repoRoot)).trim()),
       base,
       adopted: false,
+      // A name chooseBranch found free (new, or a fresh -N): this lease made the branch, so a
+      // failed setup may delete it. A reused branch existed before and is never deleted for it.
+      branch_created: choice.chose !== 'reuse',
       state: 'ready',
       created_at: new Date().toISOString(),
     };
     registry.worktrees[holder] = lease;
-    logEvent(ctx.store, 'worktree_created', { holder, branch, path: lease.path, base, tip });
-    return { lease, existing: false };
+    logEvent(ctx.store, 'worktree_created', {
+      holder,
+      branch,
+      path: lease.path,
+      base,
+      tip,
+      ...(logged.chose === 'new' ? {} : { branch_found: logged.found, branch_note: logged.note }),
+    });
+    return { lease, existing: false, branch_choice: choice };
   });
 }
 
@@ -106,6 +237,11 @@ export async function adoptWorktree(ctx, request) {
 }
 
 const TAIL = 2000;
+/**
+ * How much of a step's output is held until it is cut to TAIL: enough that any secret up to
+ * RAW_KEPT - TAIL characters long which reaches into the tail is whole when it is redacted.
+ */
+const RAW_KEPT = 64 * 1024;
 
 /**
  * Run one setup command through the shell in a directory: /bin/sh, or on Windows Git's bash
@@ -118,7 +254,8 @@ const TAIL = 2000;
  * policy that came through loadPolicy's trusted read (owner, mode, no link, inside the repository
  * root) in the primary checkout; runSetup takes no command from its caller.
  * @param {string} command @param {string} cwd @param {NodeJS.ProcessEnv} env @param {number} timeoutMs
- * @returns {Promise<{ exit_code: number | null, ms: number, output_tail: string }>}
+ * @returns {Promise<{ exit_code: number | null, ms: number, raw: string, note: string }>} raw: the
+ *   last RAW_KEPT characters of its output, which runSetup redacts (on failure) and cuts to TAIL
  */
 function runStep(command, cwd, env, timeoutMs) {
   return new Promise((resolveStep) => {
@@ -132,38 +269,47 @@ function runStep(command, cwd, env, timeoutMs) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const note = spec.note ? `note: ${spec.note}\n` : '';
-    /** @param {Buffer} d */
-    const take = (d) => {
-      out = (out + d.toString('utf8')).slice(-TAIL * 2);
+    // One decoder per stream: a character split across two reads is joined, not turned into
+    // U+FFFD, so a non-ASCII secret still matches the redactor (HITLD-934).
+    const decoders = { out: new StringDecoder('utf8'), err: new StringDecoder('utf8') };
+    /** @param {string} text */
+    const keep = (text) => {
+      out = (out + text).slice(-RAW_KEPT);
     };
-    child.stdout.on('data', take);
-    child.stderr.on('data', take);
+    child.stdout.on('data', (/** @type {Buffer} */ d) => keep(decoders.out.write(d)));
+    child.stderr.on('data', (/** @type {Buffer} */ d) => keep(decoders.err.write(d)));
     const timer = setTimeout(() => {
       if (process.platform === 'win32' && child.pid) killTree(child.pid);
       else child.kill('SIGTERM');
     }, timeoutMs);
     child.on('error', (e) => {
       clearTimeout(timer);
-      resolveStep({ exit_code: null, ms: Date.now() - started, output_tail: note + e.message });
+      resolveStep({ exit_code: null, ms: Date.now() - started, raw: e.message, note });
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolveStep({
-        exit_code: code,
-        ms: Date.now() - started,
-        output_tail: note + out.slice(-(TAIL - note.length)),
-      });
+      keep(decoders.out.end() + decoders.err.end());
+      resolveStep({ exit_code: code, ms: Date.now() - started, raw: out, note });
     });
   });
 }
+
+/** What a step records: its note, then the end of its output, TAIL characters in all. */
+const tailOf = (/** @type {string} */ note, /** @type {string} */ raw) =>
+  note + raw.slice(-(TAIL - note.length));
 
 /**
  * Run the project's declared setup in a holder's worktree and record the result. The first failing
  * command stops it. Setup gets no secrets: it runs with the environment it is given, which the
  * caller keeps free of them. The commands are policy's env.worktree_setup and nothing else: a
  * request cannot name its own.
+ *
+ * A failed setup's output goes into an error message and `hitld env status` (HITLD-934), so it
+ * passes through `redact` first: the manager's redactor for the secrets policy declares. Setup is
+ * never given them, so this only catches a value a command found on its own.
  * @param {WorktreeContext} ctx
- * @param {{ holder: string, env?: NodeJS.ProcessEnv, timeoutMs?: number }} request
+ * @param {{ holder: string, env?: NodeJS.ProcessEnv, timeoutMs?: number,
+ *   redact?: () => (text: string) => string }} request
  * @returns {Promise<SetupResult>}
  */
 export async function runSetup(ctx, request) {
@@ -173,18 +319,50 @@ export async function runSetup(ctx, request) {
   const commands = ctx.settings.worktreeSetup;
   /** @type {SetupResult} */
   const result = { ok: true, steps: [] };
+  // The git-ignored files `.worktreeinclude` lists, before the commands, which may need them.
+  // Paths only are recorded; a file's contents never reach the result or the log.
+  try {
+    result.included = await copyIncluded({ primary: lease.repo_root, worktree: lease.path });
+  } catch (e) {
+    result.included = {
+      listed: false,
+      copied: [],
+      skipped: [],
+      note: `the files ${INCLUDE_FILE} lists could not be copied: ${/** @type {Error} */ (e).message}`,
+    };
+  }
+  // The templates it marks, rendered with the holder's leased port (HITLD-744), which setup leases
+  // when there is a template: a lease is the holder's for as long as it lasts, so the server it
+  // starts later gets the same port. A template that fails is recorded and `hitld env check`
+  // reports it; like a file that could not be copied, it does not fail setup.
+  result.templates = await renderTemplates(ctx, holder, lease);
+  /** Each step's output before it is cut to its tail, and its note; never recorded. */
+  /** @type {string[]} */
+  const raws = [];
+  /** @type {string[]} */
+  const notes = [];
   for (const command of commands) {
-    const step = await runStep(
+    const { raw, note, ...step } = await runStep(
       command,
       lease.path,
       request.env ?? process.env,
       request.timeoutMs ?? 600_000,
     );
-    result.steps.push({ command, ...step });
+    raws.push(raw);
+    notes.push(note);
+    result.steps.push({ command, ...step, output_tail: tailOf(note, raw) });
     if (step.exit_code !== 0) {
       result.ok = false;
       break;
     }
+  }
+  // Redacted before the cut, so a value that straddles the start of the tail is still whole when
+  // the redactor looks for it, and no part of it is left in the tail (HITLD-934).
+  if (!result.ok && request.redact) {
+    const redact = request.redact();
+    result.steps.forEach((step, i) => {
+      step.output_tail = tailOf(notes[i] ?? '', redact(raws[i] ?? ''));
+    });
   }
   // Flag links that point out of the worktree, so the owner sees what cleanup will meet.
   try {
@@ -202,9 +380,45 @@ export async function runSetup(ctx, request) {
       ok: result.ok,
       steps: result.steps.length,
       links_out: result.links_out?.map((x) => x.path) ?? [],
+      included: result.included?.copied ?? [],
+      rendered: result.templates?.rendered ?? [],
+      templates_failed: result.templates?.failed.map((f) => f.template) ?? [],
     });
   });
   return result;
+}
+
+/**
+ * @param {WorktreeContext} ctx @param {string} holder @param {WorktreeLease} lease
+ * @returns {Promise<import('./include.mjs').TemplateResult | undefined>} undefined when nothing is marked
+ */
+async function renderTemplates(ctx, holder, lease) {
+  try {
+    if (realPath(lease.repo_root) === realPath(lease.path)) return undefined;
+    if (!(await listIncluded(lease.repo_root)).templates.length) return undefined;
+    /** @type {number | undefined} */
+    let port;
+    let note;
+    try {
+      port = (await leasePort({ store: ctx.store, range: ctx.settings.portRange }, { holder }))
+        .lease.port;
+    } catch (e) {
+      note = `no port could be leased for the templates: ${/** @type {Error} */ (e).message}`;
+    }
+    const out = await renderIncluded({
+      primary: lease.repo_root,
+      worktree: lease.path,
+      values: templateValues(port),
+    });
+    return { ...out, ...(port === undefined ? {} : { port }), ...(note ? { note } : {}) };
+  } catch (e) {
+    return {
+      rendered: [],
+      failed: [],
+      skipped: [],
+      note: `the templates ${INCLUDE_FILE} marks could not be rendered: ${/** @type {Error} */ (e).message}`,
+    };
+  }
 }
 
 /**
@@ -248,7 +462,10 @@ const realOr = (p) => {
  * Remove a worktree from disk, saving uncommitted work to its branch first. Returns what happened.
  * @param {WorktreeLease} lease
  * @param {boolean} deleteIfMerged
- * @param {{ lstat?: (path: string) => import('node:fs').Stats }} [seam] tests fake a mount point
+ * A mount point at or under the worktree refuses the removal before anything is saved, so the
+ * mounted files are never committed to the branch (HITLD-934).
+ * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string }} [seam]
+ *   tests fake a mount point
  */
 export async function removeFromDisk(lease, deleteIfMerged, seam = {}) {
   // Never the primary checkout, whatever a lease says.
@@ -259,17 +476,22 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}) {
   /** @type {{ saved: boolean, branch_deleted: boolean, branch: string, links_unlinked: string[] }} */
   const out = { saved: false, branch_deleted: false, branch: lease.branch, links_unlinked: [] };
   if (!gone) {
+    // Before the save: `git add -A` would commit what is mounted there into the branch.
+    const mounts = scanWorktree(lease.path, seam).mounts;
+    if (mounts.length) {
+      throw new Error(
+        `not removing ${lease.path}: ${mounts.join(', ')} is a mount point; nothing was saved or removed`,
+      );
+    }
     const saved = await saveUncommitted(lease);
     out.saved = saved.saved;
     out.branch = saved.branch;
     // Unlink every link that points outside the worktree first, so nothing below can reach a
     // target (design 13.2). Uncommitted work is already saved, so --force only lets git remove
     // what the unlinking changed (a tracked link) and the ignored files in the tree.
-    const links = unlinkOutsideLinks(lease.path, seam.lstat ? { lstat: seam.lstat } : undefined);
+    const links = unlinkOutsideLinks(lease.path, seam);
     if (links.mounts.length) {
-      throw new Error(
-        `not removing ${lease.path}: ${links.mounts.join(', ')} is a mount point (another device)`,
-      );
+      throw new Error(`not removing ${lease.path}: ${links.mounts.join(', ')} is a mount point`);
     }
     if (links.declined.length) {
       throw new Error(
@@ -292,6 +514,140 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}) {
     }
   }
   return out;
+}
+
+/**
+ * Take back a worktree whose setup failed before anyone worked in it (HITLD-934): remove it from
+ * disk without saving (what is in it is setup's output, not work) and delete its branch when this
+ * lease created it (`branch_created`) and it holds nothing beyond the base, so a retry takes the
+ * same name instead of <name>-2. A branch the worktree reused (chooseBranch's `reuse`) existed
+ * before and stays. The lease stays, marked `discarded_at`, so `hitld env status` still shows the
+ * setup's steps and output; teardown drops it once its dispatch is abandoned.
+ *
+ * Nothing is removed (`discarded: false`, with the reason) when the lease is adopted (the
+ * harness's), its setup did not fail, another lease names the same directory, a server the manager
+ * started still runs in it, or a link out of it could not be safely unlinked or a mount point is
+ * inside it.
+ * @param {WorktreeContext} ctx
+ * @param {{ holder: string, redact?: () => (text: string) => string }} request redact: the
+ *   manager's redactor for declared secrets, for the git errors the result and the lease carry
+ * When the worktree is removed but its branch cannot be deleted, the lease is still marked and the
+ * result says so (`branch_error`): what is reported is what is left.
+ * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string,
+ *   unlink?: (root: string, rel: string) => boolean, git?: typeof git }} [seam] tests fake a mount
+ *   point, an unlink that declines, or a branch deletion that fails
+ * @returns {Promise<{ discarded: boolean, reason?: string, path?: string, branch?: string,
+ *   branch_deleted?: boolean, branch_error?: string, branch_note?: string }>} branch_note: why
+ *   the branch stays, when it does
+ */
+export async function discardFailedSetup(ctx, request, seam = {}) {
+  const holder = checkHolder(request.holder);
+  return updateRegistry(ctx.store, async (registry) => {
+    const lease = registry.worktrees[holder];
+    const redact = request.redact ? request.redact() : (/** @type {string} */ t) => t;
+    /** @param {string} reason */
+    const kept = (reason) => ({ discarded: false, reason: redact(reason) });
+    if (!lease) return kept(`${holder} has no worktree`);
+    if (lease.adopted) return kept('the worktree was adopted from the harness');
+    if (lease.state !== 'setup-failed') return kept('its setup did not fail');
+    if (lease.discarded_at) return kept('it was already removed');
+    const here = realOr(lease.path);
+    if (here === realOr(lease.repo_root)) return kept('it is the primary checkout');
+    const other = Object.values(registry.worktrees).find(
+      (l) => l.holder !== holder && !l.discarded_at && realOr(l.path) === here,
+    );
+    if (other) return kept(`${other.holder} also holds ${lease.path}`);
+    const inside = (/** @type {string} */ p) => p === here || p.startsWith(here + sep);
+    const server = Object.values(registry.ports).find(
+      (p) => p.server && inside(realOr(p.server.cwd)) && matchProcess(p.server) === 'match',
+    );
+    if (server?.server) {
+      return kept(`a server (pid ${server.server.pid}) still runs in ${lease.path}`);
+    }
+    if (existsSync(lease.path)) {
+      let links;
+      try {
+        links = unlinkOutsideLinks(lease.path, seam);
+      } catch (e) {
+        return kept(/** @type {Error} */ (e).message);
+      }
+      if (links.mounts.length) return kept(`${links.mounts.join(', ')} is a mount point`);
+      if (links.declined.length) {
+        return kept(`could not safely unlink ${links.declined.map((l) => l.path).join(', ')}`);
+      }
+      try {
+        await git(['worktree', 'remove', '--force', lease.path], lease.repo_root);
+      } catch (e) {
+        // What is left is reported as it is: kept while the directory is there, else removed.
+        if (existsSync(lease.path)) {
+          return kept(`removing it failed: ${/** @type {Error} */ (e).message}`);
+        }
+        await gitOk(['worktree', 'prune'], lease.repo_root);
+      }
+    } else {
+      await gitOk(['worktree', 'prune'], lease.repo_root);
+    }
+    // From here the worktree is gone, so the lease is marked whatever happens to the branch.
+    let branchDeleted = false;
+    /** @type {string | undefined} */
+    let branchError;
+    /** Why the branch stays, when it does: what a retry will meet. */
+    let branchNote;
+    try {
+      if (lease.branch === 'HEAD') {
+        branchNote = 'it had no branch';
+      } else if (lease.branch_created !== true) {
+        branchNote = `its branch ${lease.branch} existed before this dispatch and stays`;
+      } else if (
+        !(await gitOk(
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${lease.branch}`],
+          lease.repo_root,
+        ))
+      ) {
+        branchNote = `its branch ${lease.branch} is already gone`;
+      } else if (
+        !(await gitOk(
+          ['rev-parse', '--verify', '--quiet', `${lease.base}^{commit}`],
+          lease.repo_root,
+        ))
+      ) {
+        branchNote = `its base ${lease.base} could not be resolved, so whether its branch ${lease.branch} holds anything beyond it is not known; it stays`;
+      } else if (
+        !(await gitOk(
+          ['merge-base', '--is-ancestor', `refs/heads/${lease.branch}`, lease.base],
+          lease.repo_root,
+        ))
+      ) {
+        branchNote = `its branch ${lease.branch} holds commits not in ${lease.base}, so it stays and a retry takes a fresh name`;
+      } else {
+        await (seam.git ?? git)(['branch', '-D', lease.branch], lease.repo_root);
+        branchDeleted = true;
+      }
+    } catch (e) {
+      // git's own words can carry anything a hook or a config printed: redacted like setup output.
+      branchError = redact(/** @type {Error} */ (e).message.trim().split('\n')[0] ?? '');
+      // It holds nothing beyond the base, so chooseBranch reuses it under the same name.
+      branchNote = `its branch ${lease.branch} could not be deleted (${branchError}); it holds nothing beyond ${lease.base}, so a retry reuses it under the same name`;
+    }
+    if (branchNote) branchNote = redact(branchNote);
+    lease.discarded_at = new Date().toISOString();
+    if (branchError) lease.branch_error = branchError;
+    logEvent(ctx.store, 'worktree_discarded', {
+      holder,
+      path: lease.path,
+      branch: lease.branch,
+      branch_deleted: branchDeleted,
+      ...(branchError ? { branch_error: branchError } : {}),
+    });
+    return {
+      discarded: true,
+      path: lease.path,
+      branch: lease.branch,
+      branch_deleted: branchDeleted,
+      ...(branchError ? { branch_error: branchError } : {}),
+      ...(branchNote ? { branch_note: branchNote } : {}),
+    };
+  });
 }
 
 /**

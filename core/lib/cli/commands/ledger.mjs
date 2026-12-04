@@ -15,6 +15,7 @@ import {
 import { TOKENS_FAR_ABOVE_ESTIMATE } from '../../run/protocol.mjs';
 import { inflight } from '../../ledger/inflight.mjs';
 import { summary } from '../../ledger/summary.mjs';
+import { readThroughIndex } from '../../store/index-db.mjs';
 import { LeaseError } from '../../run/lease.mjs';
 import { NO_SESSION, recordSession, resolveIdentity } from '../../run/identity.mjs';
 import {
@@ -23,6 +24,7 @@ import {
   handoverDue,
   latestHandover,
   leaseStatus,
+  pendingMergesLine,
   rebuildRun,
   releaseLease,
   reportingHere,
@@ -38,8 +40,14 @@ import { recordPrimaryCheckout } from '../../env/primary.mjs';
 import { executorSignal } from '../executor.mjs';
 import { SyncRefused, pullBeforeRun, pushingAfter } from '../../store/auto-sync.mjs';
 import { revertEvents } from '../../merge/owner.mjs';
+import { pendingMerges } from '../../merge/pending.mjs';
+import { decisionsAt } from '../../friction/friction.mjs';
 import { activePause } from '../../quota/pause.mjs';
+import { declaredFigureAsks } from '../../quota/inputs.mjs';
 import { diskCheck, diskWarning } from '../../machine/disk.mjs';
+import { awaitingMerge } from '../../dispatch/plan.mjs';
+import { backlogJson, branchChanges, mergeBacklog } from '../../dispatch/backlog.mjs';
+import { readPullState } from '../../merge/pull-request.mjs';
 import { readTrustEvents, recordTrustEvent } from '../../rights/trust.mjs';
 import { VersionDriftError, runVersionCheck } from '../../install/drift.mjs';
 import { CodedError } from '../errors.mjs';
@@ -49,7 +57,7 @@ const STORE = {
   name: 'store',
   type: 'string',
   description:
-    "The private store directory. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead",
+    "The private store directory. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead, else %LOCALAPPDATA%\\human-in-the-lead on Windows and ~/.local/share/human-in-the-lead elsewhere",
 };
 /** @type {import('../args.mjs').ArgSpec} */
 const SESSION = {
@@ -224,6 +232,9 @@ const RAW_APPEND_FIELDS = {
   ],
   merged: ['item', 'dispatch', 'branch', 'commit', 'notes', 'corrects'],
   reverted: ['item', 'dispatch', 'commit', 'notes', 'corrects'],
+  // The chief of staff's own sighting of friction (HITLD-595): marked self-recognized, with the
+  // decision count filled in here, so the independent reader's reading can be compared with it.
+  friction: ['friction_class', 'source', 'evidence', 'cause', 'notes'],
 };
 const RAW_APPEND_EVENTS = Object.keys(RAW_APPEND_FIELDS);
 /**
@@ -242,6 +253,87 @@ const OWN_FIELDS = [
   'tokens_source',
   'usage',
 ];
+/**
+ * The parts a completion's tokens are the sum of: the flag, the ledger's usage field, and what it
+ * is. Cache reads are kept apart and never counted (schemas/ledger-entry.schema.json, usage).
+ * @type {[string, 'input_tokens' | 'output_tokens' | 'cache_write_tokens', string][]}
+ */
+const TOKEN_PARTS = [
+  ['input-tokens', 'input_tokens', 'Uncached input, from the session record: a part of the total'],
+  ['output-tokens', 'output_tokens', 'Output, from the session record: a part of the total'],
+  [
+    'cache-write-tokens',
+    'cache_write_tokens',
+    'Input written to the cache, from the session record: a part of the total',
+  ],
+];
+
+/**
+ * The figure a correction records (HITLD-1125). Given the parts, the total is their sum, and a
+ * --tokens that disagrees with them is refused: a total typed by hand beside its parts was how
+ * HITLD-1054 came to read 330,997 for parts that sum to 210,997. Given no parts, --tokens alone.
+ * @param {Record<string, unknown>} input
+ * @returns {{ ok: true, tokens: number, usage: Record<string, number> | null } | { ok: false, error: string, message: string, [k: string]: unknown }}
+ */
+function correctedFigure(input) {
+  /** @param {unknown} v */
+  const whole = (v) => Number.isInteger(v) && /** @type {number} */ (v) >= 0;
+  const named = [...TOKEN_PARTS.map(([flag]) => flag), 'cache-read-tokens'];
+  const bad = ['tokens', ...named].filter((f) => input[f] !== undefined && !whole(input[f]));
+  if (bad.length) {
+    return {
+      ok: false,
+      error: 'usage',
+      message: `${bad.map((f) => `--${f}`).join(', ')} must be a whole number, 0 or more`,
+    };
+  }
+  const given = TOKEN_PARTS.filter(([flag]) => input[flag] !== undefined);
+  if (!given.length) {
+    if (input['cache-read-tokens'] !== undefined) {
+      return {
+        ok: false,
+        error: 'usage',
+        message: `--cache-read-tokens is kept beside the parts: give ${TOKEN_PARTS.map(([f]) => `--${f}`).join(', ')} with it`,
+      };
+    }
+    if (input.tokens === undefined) {
+      return {
+        ok: false,
+        error: 'usage',
+        message: `give the parts from the session record (${TOKEN_PARTS.map(([f]) => `--${f}`).join(', ')}), or --tokens when no record is available`,
+      };
+    }
+    return { ok: true, tokens: /** @type {number} */ (input.tokens), usage: null };
+  }
+  if (given.length < TOKEN_PARTS.length) {
+    const missing = TOKEN_PARTS.filter(([flag]) => input[flag] === undefined);
+    return {
+      ok: false,
+      error: 'usage',
+      message: `the total is the sum of every part: give ${missing.map(([f]) => `--${f}`).join(', ')} too (0 when the record has none)`,
+    };
+  }
+  /** @type {Record<string, number>} */
+  const usage = {};
+  let sum = 0;
+  for (const [flag, field] of TOKEN_PARTS) {
+    usage[field] = /** @type {number} */ (input[flag]);
+    sum += usage[field];
+  }
+  if (input['cache-read-tokens'] !== undefined) {
+    usage.cache_read_tokens = /** @type {number} */ (input['cache-read-tokens']);
+  }
+  if (input.tokens !== undefined && input.tokens !== sum) {
+    return {
+      ok: false,
+      error: 'tokens-disagree',
+      message: `--tokens ${input.tokens} disagrees with its parts, which sum to ${sum} (input ${usage.input_tokens} + output ${usage.output_tokens} + cache writes ${usage.cache_write_tokens}; cache reads are never counted); leave --tokens out and the total is computed`,
+      sum,
+    };
+  }
+  return { ok: true, tokens: sum, usage };
+}
+
 /**
  * What a correction of a dispatch's start estimate does not copy from it: its own, or set afresh.
  * A corrected estimate is typed by hand and rests on no completion (HITLD-450).
@@ -265,7 +357,7 @@ const table = [
   {
     name: 'ledger append',
     summary:
-      'Append an asked, sent, answered, logged, verified, merged or reverted event, as the session holding the lease (its ID, run and time are set here)',
+      'Append an asked, sent, answered, logged, verified, merged, reverted or friction event, as the session holding the lease (its ID, run and time are set here)',
     built_by: 'b',
     args: [
       {
@@ -346,6 +438,14 @@ const table = [
             };
           }
         }
+        if (fields.event === 'friction') {
+          fields.self_recognized = true;
+          const at = typeof fields.evidence?.at === 'string' ? fields.evidence.at : undefined;
+          fields.decisions = decisionsAt(
+            readLedger(s.store).events,
+            at ?? (ctx.now ? ctx.now() : new Date()).toISOString(),
+          );
+        }
         // An event no dispatch writes says which session and machine wrote it.
         const { event: written, appended } = run.record(
           fields.dispatch === undefined
@@ -373,14 +473,24 @@ const table = [
         positional: true,
         required: true,
         description:
-          "The ID of the reported event whose tokens are wrong (reported-D-<n> for a dispatch's completion), or of the correction that now stands for it",
+          "The ID of the reported event whose tokens are wrong (reported-<dispatch ID> for a dispatch's completion), or of the correction that now stands for it",
       },
       {
         name: 'tokens',
         type: 'integer',
-        required: true,
         description:
-          'What the dispatch cost: output tokens plus fresh input (uncached input and cache writes), never cache reads',
+          'What the dispatch cost: output tokens plus fresh input (uncached input and cache writes), never cache reads. With the parts, computed from them, and refused when it disagrees with them',
+      },
+      ...TOKEN_PARTS.map(([name, , description]) => ({
+        name,
+        type: /** @type {const} */ ('integer'),
+        description,
+      })),
+      {
+        name: 'cache-read-tokens',
+        type: 'integer',
+        description:
+          'Input read from the cache, from the same record: kept beside the parts, never counted in the total',
       },
       {
         name: 'why',
@@ -395,15 +505,10 @@ const table = [
     ],
     run: (input, ctx) =>
       guarded(() => {
-        const tokens = /** @type {number} */ (input.tokens);
         const why = String(input.why ?? '').trim();
-        if (!Number.isInteger(tokens) || tokens < 0) {
-          return {
-            ok: false,
-            error: 'usage',
-            message: '--tokens must be a whole number, 0 or more',
-          };
-        }
+        const figure = correctedFigure(input);
+        if (!figure.ok) return figure;
+        const { tokens, usage } = figure;
         if (!why)
           return { ok: false, error: 'usage', message: '--why must say why, in a sentence' };
         const s = setup(input, ctx);
@@ -459,6 +564,7 @@ const table = [
           ...kept,
           tokens,
           tokens_source: 'typed',
+          ...(usage ? { usage } : {}),
           corrects: id,
           notes: `${target.notes ? `${target.notes}; ` : ''}tokens corrected from ${before ?? 'none'} to ${tokens} by ${by.session}: ${why}`,
         });
@@ -477,7 +583,7 @@ const table = [
         positional: true,
         required: true,
         description:
-          'The ID of the dispatched event whose estimate is wrong (dispatched-D-<n>), or of the correction that now stands for it',
+          'The ID of the dispatched event whose estimate is wrong (dispatched-<dispatch ID>), or of the correction that now stands for it',
       },
       {
         name: 'tokens',
@@ -603,18 +709,25 @@ const table = [
   },
   {
     name: 'ledger tail',
-    summary: 'Show the latest ledger events',
+    summary:
+      "Show the latest ledger events, read through the local index, with this machine's display numbers for their dispatches",
     built_by: 'b',
     args: [{ name: 'limit', type: 'integer', description: 'How many events (default 10)' }, STORE],
-    run: (input, ctx) => {
+    run: async (input, ctx) => {
       const { store } = setup(input, ctx);
-      const { events, problems } = readLedger(store);
       const n = Math.max(1, /** @type {number | undefined} */ (input.limit) ?? 10);
+      // The index ingests the union of the writers' files and numbers new dispatches as it does.
+      const read = await readThroughIndex(store, { limit: n });
+      const shown = new Set(read.events.map((e) => e.dispatch).filter((d) => d !== undefined));
       return {
         ok: true,
-        total: events.length,
-        events: events.slice(-n),
-        ledger_problems: problems,
+        total: read.total,
+        events: read.events,
+        // This machine's numbers: short names for people, never written into trailers or briefs.
+        dispatch_numbers: Object.fromEntries(
+          read.numbers.filter((x) => shown.has(x.dispatch)).map((x) => [x.dispatch, x.number]),
+        ),
+        ledger_problems: readLedger(store).problems,
       };
     },
   },
@@ -816,8 +929,18 @@ const table = [
           reality,
         });
         const identity = remember(s.store, me, ctx);
+        // Merges the owner approved or was shown that have not happened: first, so the successor
+        // applies them before it starts anything (HITLD-823).
+        const events = readLedger(s.store).events;
+        const pending = pendingMerges(s.store, events, r.run.state.merge_queue.waiting);
         return {
           ok: true,
+          merges_pending: pending,
+          ...(pending.length
+            ? {
+                first: `${pendingMergesLine(pending)} Run hitld merge for them before you start anything.`,
+              }
+            : {}),
           identity,
           took_over: r.tookOver,
           recovered_from: r.recoveredFrom,
@@ -830,7 +953,7 @@ const table = [
           foreign: r.foreign,
           unverified: r.unverified,
           version: versionOut(r.drift),
-          handover: handOver(r.run.state, readLedger(s.store).events),
+          handover: handOver(r.run.state, events, pending),
           ...(pull ? { store_sync: { pull, rebuilt_state: rebuilt } } : {}),
         };
       }),
@@ -885,13 +1008,33 @@ const table = [
           .map((/** @type {any} */ d) => d.dispatch);
         const live = sessions.length ? sessions.join(',') : 'none';
         // Free disk, shown only when it nears the floor (machine/disk.mjs).
+        const repoRoot = findRepoRoot(s.cwd);
         const disk = diskWarning(
           diskCheck({
             env: ctx.env,
             ...(ctx.machine ? { sources: ctx.machine } : {}),
-            repoRoot: findRepoRoot(s.cwd) ?? s.cwd,
+            repoRoot: repoRoot ?? s.cwd,
             storeRoot: s.store.root,
             policy: s.policy,
+          }),
+        );
+        // A usage figure the owner declared that nears the reserve or has grown old (HITLD-164):
+        // the owner is asked for a fresh one. Dispatch waits for it only at the reserve.
+        const figures = declaredFigureAsks(s.store, {
+          cwd: s.cwd,
+          env: ctx.env,
+          now: (ctx.now ? ctx.now() : new Date()).getTime(),
+        });
+        // The merge backlog (HITLD-1046): the branches the ledger has waiting to merge, split by
+        // what each waits on, with the oldest of each; the plan reads the same split. Status reads
+        // no tracker, so a queued branch that still closes its item after its dispatch was
+        // abandoned, which the plan also counts (orchestrator awaitingOf), is not counted here.
+        const backlog = backlogJson(
+          mergeBacklog(awaitingMerge(events), {
+            policy: s.policy,
+            pulls: readPullState(s.store),
+            ...(repoRoot ? { changed: branchChanges(repoRoot, s.policy) } : {}),
+            now: (ctx.now ? ctx.now() : new Date()).getTime(),
           }),
         );
         return {
@@ -903,16 +1046,18 @@ const table = [
           own_sessions: sessions,
           decisions_open: state.decisions_open.length,
           waiting_to_merge: state.merge_queue.waiting.length,
+          merge_backlog: backlog,
           paused,
           wake_at: paused?.resets_at ?? null,
           handover,
           handover_file: file ? join(s.store.root, file) : null,
           ...(disk ? { disk } : {}),
+          ...(figures.length ? { ask_figure: figures } : {}),
           next: `${
             lease.free
               ? `the lease is free (${lease.released ? `released: ${lease.released.reason}` : 'expired'}): start a successor orchestrator session${file ? ` with the hand-over ${join(s.store.root, file)}` : ''}; it runs hitld run resume --live <of ${live}, the ones still running>`
               : `send wakes for this run to ${lease.harness_ref ?? `session ${lease.session}`}${handover.due ? `; its hand-over is due (${handover.reasons.join('; ')})` : ''}${paused ? `; dispatch is paused at ${paused.limit}${paused.resets_at ? `: schedule one wake for ${paused.resets_at}, the reset` : ', reset time unknown: the check-in looks again'}` : ''}`
-          }${disk ? `; tell the owner: ${disk.reason}` : ''}`,
+          }${disk ? `; tell the owner: ${disk.reason}` : ''}${figures.map((f) => `; ask the owner for a fresh usage figure for ${f.limit}, as their account shows it (${f.why}), and record it with hitld quota declare in their own turn`).join('')}`,
         };
       }),
   },
@@ -970,6 +1115,104 @@ const table = [
           // resume decides what is live, what has commits to continue, and what is abandoned.
           reported_to_it: waiting,
           next: 'start a successor orchestrator session; it runs hitld run resume (no --force needed)',
+        };
+      }),
+  },
+  {
+    name: 'run context',
+    summary:
+      "Record the share of its context the orchestrator holding the lease has used, as the chief of staff read it from the harness's record of that session. Past policy orchestrator.handover_context_share its hand-over is due and hitld dispatch start refuses. The chief of staff's, at each wake and check-in",
+    built_by: 'h',
+    args: [
+      {
+        name: 'holder',
+        type: 'string',
+        required: true,
+        description:
+          'The orchestrator session measured: the lease holder, by its session ID or its harness_ref, as hitld run status names it',
+      },
+      {
+        name: 'percent',
+        type: 'integer',
+        required: true,
+        description:
+          "The percentage of its context window that session has used, from the harness's record of it",
+      },
+      SESSION,
+      HOST,
+      STORE,
+    ],
+    run: (input, ctx) =>
+      guarded(() => {
+        const why = executorSignal(ctx.env, ctx.cwd);
+        if (why) {
+          return {
+            ok: false,
+            error: 'not-permitted',
+            message: `hitld run context is the chief of staff's, run in the primary checkout (${why}); an executor reports in its final message`,
+          };
+        }
+        const percent = /** @type {number} */ (input.percent);
+        if (!Number.isInteger(percent) || percent < 0 || percent > 100) {
+          return {
+            ok: false,
+            error: 'usage',
+            message: '--percent must be a whole number from 0 to 100',
+          };
+        }
+        const s = setup(input, ctx);
+        const loaded = loadState(s.store);
+        if (!loaded.state) {
+          return {
+            ok: false,
+            error: 'no-run',
+            message: `no run state (${loaded.problems.join('; ')}); nothing holds the lease to measure`,
+          };
+        }
+        const events = readLedger(s.store).events;
+        const state = absorb(structuredClone(loaded.state), events).state;
+        const l = state.lease;
+        const holder = String(input.holder);
+        // A measurement of a session that no longer holds the lease would make its successor's
+        // hand-over due: it is refused, and the chief of staff measures the session that holds it.
+        if (holder !== l.session && holder !== l.harness_ref) {
+          return {
+            ok: false,
+            error: 'lease-held',
+            message: `the lease on run ${state.run.id} is held by session ${l.harness_ref ?? l.session}, not ${holder}: measure the session hitld run status names`,
+          };
+        }
+        if (l.released) {
+          return {
+            ok: false,
+            error: 'lease-released',
+            message: `session ${holder} released the lease (${l.released.reason}): nothing to measure; start a successor`,
+          };
+        }
+        const by = who(input, ctx, s.store);
+        const { event } = appendEvent(
+          s.store,
+          {
+            event: 'context-measured',
+            run: state.run.id,
+            session: l.session,
+            host: l.host,
+            context_share: percent / 100,
+            by: by.session,
+          },
+          ctx.now ? { now: ctx.now } : {},
+        );
+        const handover = handoverDue(state, [...events, event], {
+          afterCompletions: s.orchestrator.handover_after_completions,
+          contextShare: s.orchestrator.handover_context_share,
+        });
+        return {
+          ok: true,
+          event,
+          handover,
+          next: handover.due
+            ? `its hand-over is due (${handover.reasons.join('; ')}): tell ${l.harness_ref ?? `session ${l.session}`} to hand over now (start nothing new; hitld handover once the work it started has reported); hitld dispatch start refuses with handover-due until it does`
+            : `below the hand-over threshold (${Math.round(handover.context_share * 100)}%): nothing to send for it`,
         };
       }),
   },
@@ -1048,5 +1291,5 @@ const table = [
   },
 ];
 
-/** `run checkpoint` and `run retire` end by pushing the store (design 0003, section 8). */
-export const commands = pushingAfter(table, ['run checkpoint', 'run retire']);
+/** `run checkpoint`, `run retire` and `run context` end by pushing the store (design 0003, section 8). */
+export const commands = pushingAfter(table, ['run checkpoint', 'run retire', 'run context']);

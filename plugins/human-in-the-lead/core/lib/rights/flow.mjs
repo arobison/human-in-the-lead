@@ -52,7 +52,7 @@ import {
 } from './format.mjs';
 import { enforceOffer, ownerOnly } from './offer.mjs';
 import { factsOf, fromLegacyQuestion, normalizeQuestion, routeQuestion } from './route.mjs';
-import { UNASSIGNED, readTrustEvents, recordTrustEvent } from './trust.mjs';
+import { UNASSIGNED, invalidTrustEvent, readTrustEvents, recordTrustEvent } from './trust.mjs';
 import {
   LOGGED_TEXT_MAX,
   decisionTimes,
@@ -100,7 +100,7 @@ export const OPEN_STATES = ['proposed', 'planned'];
  * recommendation taken for one, is ever applied.
  * The question as asked is kept too (title, question, context) with its check code, and, for a
  * question that applies an action when answered (a device decision), what that action is (binds).
- * @typedef {Authority & { options?: Record<string, any>[], recommendation?: Record<string, any>, text?: string, reversibility?: 'two-way' | 'one-way', default_if_unanswered?: { option: string, deadline: string }, never_default?: boolean, title?: string, question?: string, context?: string, binds?: Record<string, string>, check?: string }} AskedRecord
+ * @typedef {Authority & { options?: Record<string, any>[], recommendation?: Record<string, any>, text?: string, reversibility?: 'two-way' | 'one-way', default_if_unanswered?: { option: string, deadline: string }, never_default?: boolean, title?: string, question?: string, context?: string, binds?: Record<string, string>, check?: string, parent?: string, opened_from?: string[] }} AskedRecord
  */
 
 /** @param {string} id */
@@ -352,6 +352,56 @@ function create(deps, draft) {
 }
 
 /**
+ * The decision item a question is filed as, before the tracker writes it: the rights flow's one
+ * writer of an asked decision (askQuestion), and of the same item again from its ask record alone,
+ * whose fields carry these names (a merge checks a decision a branch adds against it, HITLD-871).
+ * @param {{ title: string, classification: string, area?: string | null, question: string,
+ *   context: string, options: Record<string, any>[], recommendation: Record<string, any>,
+ *   offer?: Record<string, any> | null, deciders: string[], basis?: string | null,
+ *   reversibility?: string, default_if_unanswered?: { option: string, deadline: string },
+ *   opened_from?: string[], parent?: string }} q
+ * @returns {Record<string, any>}
+ */
+export function askedDraft(q) {
+  return {
+    schema_version: 1,
+    kind: 'decision',
+    title: q.title,
+    state: 'planned',
+    classification: q.classification,
+    ...(q.area ? { area: q.area } : {}),
+    question: q.question,
+    context: q.context,
+    options: q.options,
+    recommendation: q.recommendation,
+    ...(q.offer ? { precedent_offer: q.offer } : {}),
+    decider: q.deciders.join(', '),
+    ...(q.basis ? { rights_basis: q.basis } : {}),
+    ...(q.reversibility ? { reversibility: q.reversibility } : {}),
+    ...(q.default_if_unanswered ? { default_if_unanswered: q.default_if_unanswered } : {}),
+    ...(q.opened_from ? { opened_from: q.opened_from } : {}),
+    ...(q.parent ? { parent: q.parent } : {}),
+  };
+}
+
+/**
+ * The fields an answer writes on its decision (answerDecision), before the decision is set done.
+ * @param {{ answer: string, at: string, via?: string | null, by?: string | null,
+ *   rationale?: string | null, precedent?: string | null }} a precedent: the one the answer made
+ * @returns {Record<string, string>}
+ */
+export function answeredFields(a) {
+  return {
+    answer: a.answer,
+    answered_at: a.at,
+    answered_via: a.via ?? 'main-session',
+    answered_by: a.by ?? 'owner',
+    ...(a.rationale ? { rationale: a.rationale } : {}),
+    ...(a.precedent ? { precedent: a.precedent } : {}),
+  };
+}
+
+/**
  * Whether the question has what a decider needs to answer from a phone.
  * @param {Record<string, any>} q @returns {string[]} what is missing
  */
@@ -451,7 +501,13 @@ export function askQuestion(deps, given, options = {}) {
   const at = options.at ?? nowOf(deps);
   const classification = question.classification ?? 'internal';
   const area = areaLabel(route.areas);
-  const facts = factsOf(question, route);
+  // A question with no structured attributes (no areas, paths, tags, item kind or rule that
+  // fired) has no facts, and its trust event carries none: the schema takes no empty facts.
+  const structured = factsOf(question, route);
+  const facts = Object.keys(structured).length ? { facts: structured } : {};
+  // The trust event is checked with the rest, before the decision item is created, so a refusal
+  // leaves no trace (HITLD-160). Its subject is the ID the item will get.
+  const placeholder = `${deps.policy.project.key}-1`;
 
   if (resolved) {
     const p = resolved.precedent;
@@ -483,24 +539,24 @@ export function askQuestion(deps, given, options = {}) {
     };
     const problem = invalidDraft(deps, { ...draft, ...answered });
     if (problem) return fail('invalid-decision', problem);
+    /** @param {string} subject */
+    const application = (subject) => ({
+      kind: 'application',
+      area: area ?? UNASSIGNED,
+      subject,
+      decider: route.deciders.join(', '),
+      ...(route.basis ? { basis: route.basis } : {}),
+      precedent: p.id,
+      ...facts,
+    });
+    const invalidEvent = invalidTrustEvent(application(placeholder), at);
+    if (invalidEvent) return fail('invalid-trust-event', invalidEvent);
     const made = create(deps, { ...draft, state: 'planned' });
     if (typeof made !== 'string') return made;
     const id = made;
     deps.tracker.update(id, answered, versionOf(deps.tracker.get(id)));
     deps.tracker.transition(id, 'done', `resolved by precedent ${p.id}`, {});
-    recordTrustEvent(
-      deps.store,
-      {
-        kind: 'application',
-        area: area ?? UNASSIGNED,
-        subject: id,
-        decider: route.deciders.join(', '),
-        ...(route.basis ? { basis: route.basis } : {}),
-        precedent: p.id,
-        facts,
-      },
-      at,
-    );
+    recordTrustEvent(deps.store, application(id), at);
     return {
       ok: true,
       outcome: 'precedent',
@@ -552,30 +608,38 @@ export function askQuestion(deps, given, options = {}) {
     if ('error' in enforced) warnings.push(`offer-not-permitted: ${enforced.error}`);
     else offer = enforced.offer;
   }
-  /** @type {Record<string, any>} */
-  const draft = {
-    schema_version: 1,
-    kind: 'decision',
+  const draft = askedDraft({
     title: question.title ?? question.question,
-    state: 'planned',
     classification,
-    ...(area ? { area } : {}),
+    area: area ?? null,
     question: question.question,
     context: question.context + cite,
     options: question.options,
     recommendation: question.recommendation,
-    ...(offer ? { precedent_offer: offer } : {}),
-    decider: route.deciders.join(', '),
-    ...(route.basis ? { rights_basis: route.basis } : {}),
+    offer,
+    deciders: route.deciders,
+    basis: route.basis ?? null,
     ...(question.reversibility ? { reversibility: question.reversibility } : {}),
     ...(question.default_if_unanswered
       ? { default_if_unanswered: question.default_if_unanswered }
       : {}),
     ...(question.opened_from ? { opened_from: question.opened_from } : {}),
     ...(question.parent ? { parent: question.parent } : {}),
-  };
+  });
   const problem = invalidDraft(deps, draft);
   if (problem) return fail('invalid-decision', problem);
+  /** @param {string} subject */
+  const askedEvent = (subject) => ({
+    kind: 'asked',
+    area: area ?? UNASSIGNED,
+    subject,
+    decider: route.deciders.join(', '),
+    ...(route.basis ? { basis: route.basis } : {}),
+    ...(remaining.length ? { candidates: remaining.map((c) => c.id) } : {}),
+    ...facts,
+  });
+  const invalidEvent = invalidTrustEvent(askedEvent(placeholder), at);
+  if (invalidEvent) return fail('invalid-trust-event', invalidEvent);
   const made = create(deps, draft);
   if (typeof made !== 'string') return made;
   const id = made;
@@ -599,24 +663,16 @@ export function askQuestion(deps, given, options = {}) {
     ...(draft.default_if_unanswered ? { default_if_unanswered: draft.default_if_unanswered } : {}),
     ...(options.ownerOnly ? { never_default: true } : {}),
     ...(binds ? { binds } : {}),
+    // Where it was filed, so the decision item can be written again from this record alone
+    // (askedDraft): a merge checks a decision a branch adds against it (HITLD-871).
+    ...(draft.parent ? { parent: draft.parent } : {}),
+    ...(draft.opened_from ? { opened_from: draft.opened_from } : {}),
     check,
     text,
   };
   deps.store.write(askedKey(id), canonicalJson(record) + '\n');
   for (const blocked of question.blocks ?? []) deps.tracker.link(blocked, 'needs', id);
-  recordTrustEvent(
-    deps.store,
-    {
-      kind: 'asked',
-      area: area ?? UNASSIGNED,
-      subject: id,
-      decider: route.deciders.join(', '),
-      ...(route.basis ? { basis: route.basis } : {}),
-      ...(remaining.length ? { candidates: remaining.map((c) => c.id) } : {}),
-      facts,
-    },
-    at,
-  );
+  recordTrustEvent(deps.store, askedEvent(id), at);
   recordDecisionEvent(deps.store, 'asked', id, at, { who: deps.who });
   if (options.send || options.recorded) {
     recordDecisionEvent(deps.store, 'sent', id, at, { delivery: 'interrupt', who: deps.who });
@@ -872,17 +928,16 @@ export function answerDecision(deps, input) {
     }
   }
 
-  /** @type {Record<string, any>} */
-  const patch = {
+  // Answers come only from the owner's own turns (Q21); an area owner's ID, once signed answers
+  // exist, is checked against the deciders above.
+  const patch = answeredFields({
     answer: answerText,
-    answered_at: at,
-    answered_via: input.via ?? 'main-session',
-    // Answers come only from the owner's own turns (Q21); an area owner's ID, once signed answers
-    // exist, is checked against the deciders above.
-    answered_by: input.by ?? 'owner',
-    ...(parsed.rationale && parsed.option !== null ? { rationale: parsed.rationale } : {}),
-    ...(precedent ? { precedent: precedent.id } : {}),
-  };
+    at,
+    via: input.via,
+    by: input.by,
+    rationale: parsed.rationale && parsed.option !== null ? parsed.rationale : null,
+    precedent: precedent ? precedent.id : null,
+  });
   const area = entity.area ?? asked?.area ?? UNASSIGNED;
   // How long the decider took: from the question being shown, else from its being asked (the
   // ledger first, then the trust record, which an earlier version wrote alone).

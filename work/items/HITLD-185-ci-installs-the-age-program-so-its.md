@@ -2,10 +2,12 @@
 id: HITLD-185
 title: CI installs the age program so its interoperability tests run, and the job reports which tests it skipped
 kind: work
-state: planned
+state: done
 created: 2026-11-16
 project: HITLD-15
 needs: [HITLD-131]
+constraint_of: [HITLD-189 c1]
+claimed_by: D-51
 ---
 
 ## Why

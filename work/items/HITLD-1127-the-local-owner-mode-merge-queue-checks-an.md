@@ -1,0 +1,25 @@
+---
+id: HITLD-1127
+title: The local owner-mode merge queue checks an added or answered decision the way --tracker-only does
+kind: work
+state: planned
+created: 2026-11-29
+project: HITLD-15
+constraint_of: [HITLD-67 c?]
+---
+
+## Done when
+
+- A local (non-pull-request) owner-mode queue merge of a branch that adds a decision, or answers one already on main, applies the same regenerated-file answer check as `hitld merge --tracker-only` (the answer text comes from the ledger, the file must equal what the rights flow's writers make), or refuses the branch.
+- A test covers a local owner-mode branch with a decision that differs from its recorded answer.
+- `hitld work check` and `npm run check` pass.
+
+## Why
+
+HITLD-871 (PR 661) closes the answer check on the tracker-only path and the pull-request path. The local owner-mode queue is a third path that reads the branch itself and still trusts the file.
+
+## Notes
+
+Owner-held: merge path. The owner chose on 2026-11-29 to file this before PR 661 merges. Also fold in the stale duplicate-id and conflict check for local branches if it shares the code.
+
+Checked: searched work/items for owner-mode queue, answer check and tracker-only; HITLD-871 and HITLD-1077 do not cover the local owner-mode path.

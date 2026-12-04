@@ -9,7 +9,18 @@
 // owner settles; remove asks the same for a removal. `hitld rights answer`, in the owner's own
 // turn, applies the answer. The first device of an empty store asks for itself (the bootstrap).
 
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadPolicy } from '../../policy/policy.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { openStore, privateStorePath } from '../../store/store.mjs';
@@ -45,6 +56,7 @@ import {
   remoteDir,
 } from '../../store/remote-git.mjs';
 import { ensureRepo } from '../../store/git.mjs';
+import { siblingEntry } from '../../store/data-home.mjs';
 import { recordDevice } from '../../store/private-terms.mjs';
 import { executorSignal } from '../executor.mjs';
 
@@ -59,7 +71,7 @@ const STORE = {
   name: 'store',
   type: 'string',
   description:
-    "The private store directory, where the owner's device answers are recorded. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead",
+    "The private store directory, where the owner's device answers are recorded. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead, else %LOCALAPPDATA%\\human-in-the-lead on Windows and ~/.local/share/human-in-the-lead elsewhere",
 };
 /** @type {import('../args.mjs').ArgSpec} */
 const PARENT = {
@@ -282,6 +294,202 @@ const firstKey = (text) => {
   );
 };
 
+/** Where `init --cloud` keeps the keys it makes: beside the private stores, never inside one. */
+export const KEY_FILES_ENTRY = '_device-keys';
+
+/**
+ * Where `init --cloud` writes a new private key: the file given with --key-file, or
+ * <data directory>/_device-keys/<project id>.<name>.key. A file inside the project's checkout or
+ * the private store is refused, since a commit or a push would carry it.
+ * @param {ReturnType<typeof project>} p @param {Ctx} ctx @param {string} name
+ * @param {unknown} given
+ */
+function keyFilePath(p, ctx, name, given) {
+  const own = typeof given !== 'string';
+  const file = own
+    ? join(
+        siblingEntry(p.storeRoot, KEY_FILES_ENTRY, { env: ctx.env }),
+        `${p.projectId}.${name}.key`,
+      )
+    : resolve(ctx.cwd, given);
+  // Compared by real path, so a link to the checkout or the store is seen for what it is. The
+  // file's own name is not followed: a link there is refused when it is read (readKeyFile).
+  const real = join(realExisting(dirname(file)), basename(file));
+  for (const root of [p.repoRoot, p.storeRoot]) {
+    if (isInside(realExisting(root), real)) {
+      throw new DevicesError(
+        'device-key-file-inside',
+        `${file} is inside ${root === p.repoRoot ? "the project's checkout" : 'the private store'}, where a commit or a push would carry it; give a --key-file outside both`,
+      );
+    }
+  }
+  return { file, own };
+}
+
+/** Whether a path is the directory or under it. @param {string} dir @param {string} path */
+function isInside(dir, path) {
+  const rel = relative(dir, path);
+  return !(rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * What the key file's containment check reads: whether a path exists, and its canonical real
+ * path. realpathSync.native returns the case the file system stores, so on a case-insensitive
+ * file system (macOS) /x/REPO resolves to /x/repo; the JavaScript realpathSync keeps the case it
+ * was given, which would let a key in the checkout pass as outside it.
+ */
+export const KEY_PATH_FS = { exists: existsSync, realpath: realpathSync.native };
+
+/**
+ * A path with its nearest existing ancestor resolved to its canonical real path (links followed,
+ * case as stored); the parts that do not exist yet are kept as given.
+ * @param {string} path @param {{ exists: (p: string) => boolean, realpath: (p: string) => string }} [fs]
+ */
+export function realExisting(path, fs = KEY_PATH_FS) {
+  let head = resolve(path);
+  /** @type {string[]} */
+  const rest = [];
+  while (!fs.exists(head) && dirname(head) !== head) {
+    rest.unshift(basename(head));
+    head = dirname(head);
+  }
+  return join(fs.exists(head) ? fs.realpath(head) : head, ...rest);
+}
+
+/**
+ * Refuse a directory, holding a key file the owner named, that other users can write: they could
+ * rename or replace the key. A sticky directory the user owns is allowed, since only a file's
+ * owner may rename or remove it there. Windows has no mode bits to check. @param {string} dir
+ */
+function checkKeyParent(dir) {
+  if (process.platform === 'win32') return;
+  const st = statSync(dir);
+  const shared = (st.mode & 0o022) !== 0;
+  const stickyOwn = (st.mode & 0o1000) !== 0 && st.uid === process.getuid?.();
+  if (shared && !stickyOwn) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${dir}, which holds the key file, can be written by other users (mode ${(st.mode & 0o7777).toString(8)}), so they could rename or replace the key; give a --key-file in a directory only you can write, or run chmod go-w on it`,
+    );
+  }
+}
+
+/** Group and other permission bits; Windows has none to check. @param {number} mode */
+const loose = (mode) => process.platform !== 'win32' && (mode & 0o077) !== 0;
+
+/**
+ * Make the default key directory, or tighten an existing one to 0700. @param {string} dir
+ */
+function secureKeyDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw new DevicesError('device-key-file-unsafe', `${dir} is not a directory`);
+  }
+  if (loose(st.mode)) {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      throw new DevicesError(
+        'device-key-file-unsafe',
+        `${dir} can be read by other users and could not be set to mode 0700; run chmod 700 on it`,
+      );
+    }
+  }
+}
+
+/**
+ * The private key in an existing key file, or null when there is no file. Only a regular file,
+ * not a link, that no other user can read is used. A message names the file, never its contents.
+ * @param {string} file
+ */
+function readKeyFile(file) {
+  /** @type {import('node:fs').Stats} */
+  let st;
+  try {
+    st = lstatSync(file);
+  } catch (e) {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return null;
+    throw new DevicesError('device-key-file-unreadable', `${file} cannot be read`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${file} is a symbolic link; init reads a key only from a regular file`,
+    );
+  }
+  if (st.isDirectory()) {
+    throw new DevicesError('device-key-file-unreadable', `${file} is a directory, not a key file`);
+  }
+  if (!st.isFile()) {
+    throw new DevicesError('device-key-file-unsafe', `${file} is not a regular file`);
+  }
+  if (loose(st.mode)) {
+    throw new DevicesError(
+      'device-key-file-unsafe',
+      `${file} can be read by other users (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 on it, or give another --key-file`,
+    );
+  }
+  /** @type {string} */
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    throw new DevicesError('device-key-file-unreadable', `${file} cannot be read`);
+  }
+  try {
+    return firstKey(text);
+  } catch {
+    throw new DevicesError(
+      'device-key-file-invalid',
+      `${file} holds no private key hitld can read; move it aside, or give another --key-file`,
+    );
+  }
+}
+
+/**
+ * Write a new private key to a file that must not exist yet, with mode 0600. Another writer that
+ * got there first is refused, never overwritten. @param {string} file
+ */
+export function createKeyFile(file) {
+  const made = generateIdentity();
+  try {
+    writeFileSync(file, `${made.identity}\n`, { mode: 0o600, flag: 'wx' });
+    chmodSync(file, 0o600);
+  } catch (e) {
+    const code = /** @type {NodeJS.ErrnoException} */ (e).code;
+    if (code === 'EEXIST') {
+      throw new DevicesError(
+        'device-key-file-exists',
+        `${file} appeared while init was making a key (another init, or another process); run init again to use the key in it`,
+      );
+    }
+    throw new DevicesError('device-key-file-unwritable', `${file} could not be written (${code})`);
+  }
+  return made;
+}
+
+/**
+ * The private key in the key file, made there first when there is none: written once with mode
+ * 0600, never overwritten, and never put in a result or a log. Run again, init reads the same key.
+ * @param {{ file: string, own: boolean }} where @param {() => void} beforeMaking
+ * @returns {{ identity: string, recipient: string, created: boolean }}
+ */
+function keyFromFile(where, beforeMaking) {
+  const parent = dirname(where.file);
+  if (where.own) secureKeyDir(parent);
+  else if (existsSync(parent)) checkKeyParent(parent);
+  const existing = readKeyFile(where.file);
+  if (existing) return { identity: existing, recipient: recipientOf(existing), created: false };
+  beforeMaking();
+  if (!where.own) {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    checkKeyParent(parent);
+  }
+  const made = createKeyFile(where.file);
+  return { identity: made.identity, recipient: made.recipient, created: true };
+}
+
 /**
  * Refuse a name another key uses, approved or asking, before a new key is made, so a refusal
  * leaves no orphan key behind.
@@ -301,7 +509,7 @@ export const deviceCommands = [
   {
     name: 'store device init',
     summary:
-      "Make this device's key pair for the private store: the private key in the OS keychain (or, with --cloud, printed once for the cloud environment's HITLD_STORE_IDENTITY), and the device's request (name and public key) put on the store repository's hitld-devices branch, where it waits for the owner's approval. The first device of an empty store asks the owner itself. The device's name goes on the private term list (owner only)",
+      "Make this device's key pair for the private store: the private key in the OS keychain (or, with --cloud, in a file of mode 0600 whose path is printed, for the cloud environment's HITLD_STORE_IDENTITY; the key itself is never printed), and the device's request (name and public key) put on the store repository's hitld-devices branch, where it waits for the owner's approval. The first device of an empty store asks the owner itself. The device's name goes on the private term list (owner only)",
     built_by: 'consumer-live',
     mcp: false,
     args: [
@@ -314,7 +522,12 @@ export const deviceCommands = [
       {
         name: 'cloud',
         type: 'boolean',
-        description: `The device is a cloud environment: write nothing to disk or the keychain. With ${IDENTITY_ENV} already set, ask for that key and print nothing secret; otherwise print a new private key once for the owner to set as ${IDENTITY_ENV} in that environment's settings (one device per environment)`,
+        description: `The device is a cloud environment, or a machine with no keychain: nothing goes in the keychain. With ${IDENTITY_ENV} already set, ask for that key and print nothing secret; otherwise write a new private key to a file of mode 0600 (--key-file, or one beside the private stores) and print only its path, for the owner to set as ${IDENTITY_ENV} in that environment's settings (one device per environment). Run again, init uses the key already in that file`,
+      },
+      {
+        name: 'key-file',
+        type: 'string',
+        description: `With --cloud: the file to write the new private key to, outside the project's checkout and the private store. Default: <data directory>/${KEY_FILES_ENTRY}/<project id>.<name>.key`,
       },
       PARENT,
     ],
@@ -332,6 +545,25 @@ export const deviceCommands = [
         );
       }
       checkName(name);
+      // --key-file is refused where it would do nothing, before anything is written.
+      const keyFileGiven = input['key-file'];
+      if (keyFileGiven !== undefined) {
+        if (typeof keyFileGiven !== 'string' || !keyFileGiven.trim()) {
+          throw new DevicesError('device-key-file-empty', '--key-file needs a path');
+        }
+        if (!cloud) {
+          throw new DevicesError(
+            'device-key-file-unused',
+            '--key-file applies only with --cloud: on a machine with a keychain the key goes there',
+          );
+        }
+        if (ctx.env[IDENTITY_ENV]?.trim()) {
+          throw new DevicesError(
+            'device-key-file-unused',
+            `${IDENTITY_ENV} is set in this shell, so init uses that key and writes no file; unset it to make a key in --key-file`,
+          );
+        }
+      }
       // The device's name is private from here on (design 10.3, rule 7), whatever happens next.
       const terms = recordDevice(openStore(p.storeRoot), name, ctx.now).map((t) => ({
         id: t.id,
@@ -343,8 +575,8 @@ export const deviceCommands = [
       const approved = approvedDevices(records);
       const taken = [...approved, ...list.requests];
 
-      /** @type {string | null} */
-      let identity = null;
+      /** @type {string | null} the file this run's key is in (--cloud with no key set) */
+      let keyFile = null;
       /** @type {string | null} this device's private key, to open the remote's head with */
       let own = null;
       /** @type {string} */
@@ -359,10 +591,12 @@ export const deviceCommands = [
           own = firstKey(existing);
           recipient = recipientOf(own);
         } else {
-          checkNameFree(taken, name, null);
-          ({ identity, recipient } = generateIdentity());
-          own = identity;
-          created = true;
+          const where = keyFilePath(p, ctx, name, input['key-file']);
+          keyFile = where.file;
+          const k = keyFromFile(where, () => checkNameFree(taken, name, null));
+          own = k.identity;
+          recipient = k.recipient;
+          created = k.created;
         }
       } else {
         const kc = deviceKeychain(p.projectId, { env: ctx.env });
@@ -404,12 +638,13 @@ export const deviceCommands = [
       warnings.push(...legacyWarnings(p.repoRoot));
       const fp = fingerprint(recipient);
       const key = cloud
-        ? { where: 'environment', variable: IDENTITY_ENV }
+        ? { where: 'environment', variable: IDENTITY_ENV, ...(keyFile ? { file: keyFile } : {}) }
         : { where: 'keychain', service: keychainService(p.projectId), account: KEYCHAIN_ACCOUNT };
-      const secret = identity
+      // Only the key file's path is shown: the key itself is never in a result or a log.
+      const secret = keyFile
         ? {
-            identity,
-            message: `This is the device's private key. hitld keeps no copy and does not show it again. Set it as ${IDENTITY_ENV} in the cloud environment's settings (the owner's personal environment, one device per environment).`,
+            identity_file: keyFile,
+            message: `The device's private key is in ${keyFile} (mode 0600); hitld does not print it. Set the file's contents as ${IDENTITY_ENV} in the cloud environment's settings (the owner's personal environment, one device per environment), then delete the file. On a machine with no keychain, keep the file and set ${IDENTITY_ENV} from it in the shell that runs hitld.`,
           }
         : {};
 
@@ -480,9 +715,9 @@ export const deviceCommands = [
         private_terms: terms,
         key_created: created,
         key,
-        ...(identity ? { identity: secret.identity, message: secret.message } : {}),
+        ...secret,
         ...(warnings.length ? { warnings } : {}),
-        next: identity ? `set ${IDENTITY_ENV} as above; then ${next}` : next,
+        next: keyFile ? `set ${IDENTITY_ENV} from ${keyFile} as above; then ${next}` : next,
       };
     }),
   },

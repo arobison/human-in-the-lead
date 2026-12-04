@@ -9,6 +9,7 @@ import { commands as foundation } from './commands/foundation.mjs';
 import { commands as guard } from './commands/guard.mjs';
 import { commands as tracker } from './commands/tracker.mjs';
 import { commands as workPublish } from './commands/work-publish.mjs';
+import { commands as sighting } from './commands/sighting.mjs';
 import { commands as ledger } from './commands/ledger.mjs';
 import { commands as env } from './commands/env.mjs';
 import { commands as contract } from './commands/contract.mjs';
@@ -18,6 +19,7 @@ import { commands as quota } from './commands/quota.mjs';
 import { commands as evals } from './commands/eval.mjs';
 import { commands as orchestrator } from './commands/orchestrator.mjs';
 import { commands as watchdog } from './commands/watchdog.mjs';
+import { commands as reconcile } from './commands/reconcile.mjs';
 import { commands as release } from './commands/release.mjs';
 import { commands as store } from './commands/store.mjs';
 import { commands as security } from './commands/security.mjs';
@@ -29,6 +31,11 @@ import { commands as later } from './commands/later.mjs';
 import { commands as quarantine } from './commands/quarantine.mjs';
 import { commands as upgrade } from './commands/upgrade.mjs';
 import { commands as privateTerms } from './commands/private.mjs';
+import { commands as friction } from './commands/friction.mjs';
+import { commands as adversary } from './commands/adversary.mjs';
+import { commands as kb } from './commands/kb.mjs';
+import { commands as reproduce } from './commands/reproduce.mjs';
+import { commands as forge } from './commands/forge.mjs';
 
 /**
  * @typedef {import('./args.mjs').ArgSpec} ArgSpec
@@ -45,6 +52,9 @@ import { commands as privateTerms } from './commands/private.mjs';
  * @property {(repo: string) => import('../merge/github.mjs').GitHub} [github] the GitHub API for a
  *   repository (owner/name), for merge.via pull-request; tests and offline evals pass a fake,
  *   everything else leaves it unset for `gh api` with the session's own sign-in
+ * @property {(token: string) => import('../forge/check.mjs').ForgeGet} [forge] the forge's REST
+ *   API with a read-only token, for `hitld check forge`; tests pass a fake, everything else leaves
+ *   it unset for GitHub's API
  *
  * @typedef {{ ok: boolean } & Record<string, unknown>} CommandResult
  *   JSON out. ok false means the command ran and found a problem (exit code 1).
@@ -90,6 +100,7 @@ export const COMMANDS = Object.freeze([
   ...foundation,
   ...tracker,
   ...workPublish,
+  ...sighting,
   ...ledger,
   ...env,
   ...contract,
@@ -100,12 +111,18 @@ export const COMMANDS = Object.freeze([
   ...evals,
   ...orchestrator,
   ...watchdog,
+  ...reconcile,
   ...release,
   ...store,
   ...privateTerms,
   ...security,
+  ...adversary,
   ...config,
   ...feedback,
+  ...friction,
+  ...kb,
+  ...reproduce,
+  ...forge,
   ...machine,
   ...cadence,
   ...later,

@@ -7,10 +7,12 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, connect } from 'node:net';
@@ -20,12 +22,15 @@ import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { openStore } from '../lib/store/store.mjs';
 import { machineRootFor, openEnv } from '../lib/env/manager.mjs';
 import { isAlive, sleep } from '../lib/env/proc.mjs';
-import { findOutsideLinks, scanWorktree, unlinkLink } from '../lib/env/links.mjs';
-import { removeFromDisk } from '../lib/env/worktree.mjs';
+import { findOutsideLinks, mountPointsUnder, scanWorktree, unlinkLink } from '../lib/env/links.mjs';
+import { setupFailedMessage } from '../lib/cli/commands/orchestrator.mjs';
+import { discardFailedSetup, removeFromDisk } from '../lib/env/worktree.mjs';
+import { updateRegistry } from '../lib/env/registry.mjs';
 import { withMutex } from '../lib/env/mutex.mjs';
 import { createRedactor, splitCommand } from '../lib/env/secrets.mjs';
 import { gitBash, programSpec, shellSpec, spawnOptions } from '../lib/env/shell.mjs';
 import { taskEnv } from '../lib/env/tasks.mjs';
+import { renderTemplate } from '../lib/env/template.mjs';
 import { hostname } from 'node:os';
 import { Run, startRun } from '../lib/run/run.mjs';
 import { loadState } from '../lib/run/checkpoint.mjs';
@@ -127,8 +132,8 @@ const dir = (label) => {
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 
 /** A repository with one commit on its main branch (default main). */
-function makeRepo(mainBranch = 'main') {
-  const root = dir('repo');
+function makeRepo(mainBranch = 'main', label = 'repo') {
+  const root = dir(label);
   git(['init', '-q', '-b', mainBranch], root);
   git(['config', 'user.name', 'Test'], root);
   git(['config', 'user.email', 'test@example.com'], root);
@@ -171,7 +176,7 @@ async function freeRange(size, from) {
 /**
  * @param {{ repoRoot: string, env?: Record<string, any>, read?: import('../lib/env/secrets.mjs').SecretReader,
  *   machineRoot?: string, range?: { min: number, max: number }, callerEnv?: NodeJS.ProcessEnv,
- *   merge?: Record<string, any> }} o
+ *   merge?: Record<string, any>, capacity?: Record<string, number> }} o
  */
 async function makeEnv(o) {
   const range = o.range ?? (await freeRange(20));
@@ -195,6 +200,7 @@ async function makeEnv(o) {
     env: o.callerEnv ?? { ...process.env },
     machineRoot,
     secretReader: o.read,
+    capacity: o.capacity,
   });
   return {
     store,
@@ -361,6 +367,471 @@ test('setup failure is reported, stops at the first failing command, and keeps t
   await env.releaseHolder({ holder: 'D-9', result: 'abandoned' });
 });
 
+test('a failed setup is discarded with its branch, but never a branch with commits or an adopted worktree (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({
+    repoRoot,
+    env: { worktree_setup: ['echo dirt > dirt.txt; exit 1'] },
+  });
+  // Ready worktrees are not discarded.
+  assert.equal((await env.discardFailedSetup({ holder: 'D-0' })).discarded, false);
+  const a = await env.createWorktree({ holder: 'D-1', itemId: 'W-1' });
+  assert.equal((await env.runSetup({ holder: 'D-1' })).ok, false);
+  const gone = await env.discardFailedSetup({ holder: 'D-1' });
+  assert.deepEqual([gone.discarded, gone.branch_deleted], [true, true]);
+  assert.ok(!existsSync(a.lease.path), 'removed, dirt and all');
+  assert.equal(git(['branch', '--list', a.lease.branch], repoRoot).trim(), '');
+  assert.ok(env.registry().worktrees['D-1'].discarded_at, 'the record stays for env status');
+  assert.equal((await env.discardFailedSetup({ holder: 'D-1' })).discarded, false, 'once only');
+  // Teardown's release of the kept record finds nothing on disk and drops it.
+  await env.releaseHolder({ holder: 'D-1', result: 'abandoned' });
+  assert.equal(env.registry().worktrees['D-1'], undefined);
+
+  // A branch that holds a commit beyond the base stays.
+  const b = await env.createWorktree({ holder: 'D-2', itemId: 'W-2' });
+  writeFileSync(join(b.lease.path, 'kept.txt'), 'x\n');
+  git(['add', 'kept.txt'], b.lease.path);
+  git(['commit', '-q', '-m', 'kept'], b.lease.path);
+  assert.equal((await env.runSetup({ holder: 'D-2' })).ok, false);
+  const kept = await env.discardFailedSetup({ holder: 'D-2' });
+  assert.deepEqual([kept.discarded, kept.branch_deleted], [true, false]);
+  assert.notEqual(git(['branch', '--list', b.lease.branch], repoRoot).trim(), '');
+
+  // An adopted worktree is the harness's: never discarded.
+  const other = dir('adopted');
+  git(['worktree', 'add', '-q', '-b', 'harness-branch', other], repoRoot);
+  await env.adoptWorktree({ holder: 'D-3', path: other });
+  assert.equal((await env.runSetup({ holder: 'D-3' })).ok, false);
+  assert.equal((await env.discardFailedSetup({ holder: 'D-3' })).discarded, false);
+  assert.ok(existsSync(other));
+});
+
+test('a failed setup never deletes a branch it reused: one that existed before stays (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  // An earlier dispatch's branch, fully merged: chooseBranch reuses it under the wanted name.
+  const name = 'hitld/W-5-work';
+  git(['branch', name], repoRoot);
+  const { env } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const made = await env.createWorktree({ holder: 'D-5', itemId: 'W-5' });
+  assert.equal(made.branch_choice?.chose, 'reuse');
+  assert.equal(made.lease.branch_created, false);
+  assert.equal((await env.runSetup({ holder: 'D-5' })).ok, false);
+  const gone = await env.discardFailedSetup({ holder: 'D-5' });
+  assert.deepEqual([gone.discarded, gone.branch_deleted], [true, false]);
+  assert.ok(!existsSync(made.lease.path));
+  assert.equal(git(['branch', '--list', name], repoRoot).trim(), name);
+});
+
+test('a failed setup keeps the worktree when a link out of it cannot be unlinked safely, another lease names it, or a server runs in it (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const other = makeOtherCheckout();
+  const { env, store } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const { lease } = await env.createWorktree({ holder: 'D-6', itemId: 'W-6' });
+  mkdirSync(join(lease.path, 'mnt'));
+  dirLink(join(other, 'node_modules'), join(lease.path, 'mnt', 'link'));
+  assert.equal((await env.runSetup({ holder: 'D-6' })).ok, false);
+  const mnt = join(lease.path, 'mnt');
+  /** @param {string} p */
+  const lstat = (p) => {
+    const st = lstatSync(p);
+    return p === mnt
+      ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: st.dev + 1 })
+      : st;
+  };
+  const ctx = { store, repoRoot, settings: env.settings };
+  const kept = await discardFailedSetup(ctx, { holder: 'D-6' }, { lstat });
+  assert.equal(kept.discarded, false);
+  assert.match(String(kept.reason), /mnt is a mount point/);
+  assert.ok(existsSync(lease.path), 'the worktree is kept');
+  assert.ok(lstatSync(join(mnt, 'link')).isSymbolicLink(), 'nothing was unlinked');
+  assert.ok(git(['rev-parse', '--verify', `refs/heads/${lease.branch}`], repoRoot).trim());
+  assert.ok(otherIntact(other));
+  assert.equal(env.registry().worktrees['D-6'].discarded_at, undefined);
+
+  // A second lease naming the same directory holds it too.
+  await updateRegistry(store, (r) => {
+    r.worktrees['D-7'] = { ...r.worktrees['D-6'], holder: 'D-7', state: 'ready' };
+  });
+  const shared = await env.discardFailedSetup({ holder: 'D-6' });
+  assert.deepEqual([shared.discarded, shared.reason], [false, `D-7 also holds ${lease.path}`]);
+  assert.ok(existsSync(lease.path));
+  await updateRegistry(store, (r) => {
+    delete r.worktrees['D-7'];
+  });
+
+  // So does a server the manager started that still runs in it.
+  await env.leasePort({ holder: 'D-6' });
+  const started = await env.startServer({
+    holder: 'D-6',
+    argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'],
+    cwd: lease.path,
+  });
+  const pid = /** @type {number} */ (started.server?.pid);
+  children.add(/** @type {any} */ ({ pid, kill: (/** @type {any} */ s) => process.kill(pid, s) }));
+  const busy = await env.discardFailedSetup({ holder: 'D-6' });
+  assert.equal(busy.discarded, false);
+  assert.match(String(busy.reason), /a server \(pid \d+\) still runs/);
+  assert.ok(existsSync(lease.path));
+  await env.releasePort({ holder: 'D-6' });
+  await env.releaseHolder({ holder: 'D-6', result: 'abandoned' });
+});
+
+test('a failed setup in a repository whose path has spaces is discarded with its branch (HITLD-934)', async () => {
+  const repoRoot = makeRepo('main', 'repo with spaces');
+  const { env } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const { lease } = await env.createWorktree({ holder: 'D-8', itemId: 'W-8' });
+  assert.ok(lease.path.includes(' ') || repoRoot.includes(' '));
+  assert.equal((await env.runSetup({ holder: 'D-8' })).ok, false);
+  const gone = await env.discardFailedSetup({ holder: 'D-8' });
+  assert.deepEqual([gone.discarded, gone.branch_deleted], [true, true]);
+  assert.ok(!existsSync(lease.path));
+  assert.equal(git(['branch', '--list', lease.branch], repoRoot).trim(), '');
+});
+
+test("a failed setup's output is redacted for the secrets policy declares (HITLD-934)", async () => {
+  const repoRoot = makeRepo();
+  const SECRET = 's3cr3t-934-value';
+  const { env } = await makeEnv({
+    repoRoot,
+    env: {
+      // The command finds the value on its own; it is not in policy's text.
+      worktree_setup: ['echo token=s3cr3t-$((900+34))-value >&2; exit 1'],
+      secret_tasks: [
+        { task: 'publish', roles: ['executor'], secrets: ['NPM_TOKEN'], argv: ['/bin/true'] },
+      ],
+    },
+    read: (name) => (name === 'NPM_TOKEN' ? SECRET : null),
+  });
+  await env.createWorktree({ holder: 'D-9', itemId: 'W-9' });
+  const setup = await env.runSetup({ holder: 'D-9' });
+  assert.equal(setup.ok, false);
+  assert.ok(!setup.steps[0].output_tail.includes(SECRET));
+  assert.match(setup.steps[0].output_tail, /token=\[REDACTED:NPM_TOKEN\]/);
+  assert.ok(
+    !JSON.stringify(env.registry().worktrees['D-9']).includes(SECRET),
+    'nor in the record env status reads',
+  );
+  await env.releaseHolder({ holder: 'D-9', result: 'abandoned' });
+});
+
+test('a secret that straddles the start of the output tail is redacted whole, with no part of it left (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const SECRET = 's3cr3t-934-straddle';
+  // The value, then 1990 characters: the 2000-character tail starts ten characters into it.
+  const { env } = await makeEnv({
+    repoRoot,
+    env: {
+      worktree_setup: [
+        "printf 'token=s3cr3t-%s-straddle' $((900+34)); head -c 1990 /dev/zero | tr '\\0' x; exit 1",
+      ],
+      secret_tasks: [
+        { task: 'publish', roles: ['executor'], secrets: ['NPM_TOKEN'], argv: ['/bin/true'] },
+      ],
+    },
+    read: (name) => (name === 'NPM_TOKEN' ? SECRET : null),
+  });
+  await env.createWorktree({ holder: 'D-1', itemId: 'W-1' });
+  const setup = await env.runSetup({ holder: 'D-1' });
+  assert.equal(setup.ok, false);
+  const tail = setup.steps[0].output_tail;
+  assert.equal(tail.length, 2000);
+  assert.ok(tail.endsWith('x'.repeat(1990)));
+  for (let n = 4; n <= SECRET.length; n++) {
+    assert.ok(!tail.includes(SECRET.slice(-n)), `no ${n}-character end of the secret is left`);
+  }
+  assert.ok(tail.startsWith('NPM_TOKEN]'), 'the cut falls inside the marker instead');
+  const message = setupFailedMessage(setup, 'D-1', { discarded: false });
+  assert.ok(!message.includes('934-straddle'), 'nor in the message');
+  await env.releaseHolder({ holder: 'D-1', result: 'abandoned' });
+});
+
+test('the kernel mount table names a same-device bind mount, and one on the worktree root (HITLD-934)', () => {
+  const root = '/w/D 1';
+  const table = [
+    '22 1 0:21 / / rw - overlay overlay rw',
+    '30 22 0:21 /cache /w/D\\0401/node_modules rw - overlay overlay rw',
+    '31 22 0:22 / /w/D\\0401 rw - tmpfs tmpfs rw',
+    '32 22 0:23 / /w/D\\04012 rw - tmpfs tmpfs rw',
+    '33 22 0:24 / /elsewhere rw - tmpfs tmpfs rw',
+    '',
+  ].join('\n');
+  assert.deepEqual(
+    mountPointsUnder(root, () => table),
+    ['.', 'node_modules'],
+  );
+  assert.deepEqual(
+    mountPointsUnder(root, () => {
+      throw new Error('no such file');
+    }),
+    [],
+    'no table (macOS, Windows): none, and the st_dev check is what is left',
+  );
+});
+
+test('a failed setup keeps the worktree when the mount table shows a bind mount in it or on it (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const { env, store } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const { lease } = await env.createWorktree({ holder: 'D-2', itemId: 'W-2' });
+  mkdirSync(join(lease.path, 'cache'));
+  writeFileSync(join(lease.path, 'cache', 'shared.txt'), 'not ours\n');
+  assert.equal((await env.runSetup({ holder: 'D-2' })).ok, false);
+  const ctx = { store, repoRoot, settings: env.settings };
+  const esc = (/** @type {string} */ p) => p.replace(/ /g, '\\040');
+  for (const [point, shown] of [
+    [join(lease.path, 'cache'), 'cache'],
+    [lease.path, '.'],
+  ]) {
+    const mountinfo = () => `40 1 0:21 /src ${esc(point)} rw - ext4 /dev/sda1 rw\n`;
+    const kept = await discardFailedSetup(ctx, { holder: 'D-2' }, { mountinfo });
+    assert.deepEqual([kept.discarded, kept.reason], [false, `${shown} is a mount point`]);
+    assert.ok(existsSync(join(lease.path, 'cache', 'shared.txt')), 'nothing under it is removed');
+  }
+  await env.releaseHolder({ holder: 'D-2', result: 'abandoned' });
+});
+
+test('a failed setup keeps the worktree when a link out of it cannot be unlinked (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const other = makeOtherCheckout();
+  const { env, store } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const { lease } = await env.createWorktree({ holder: 'D-3', itemId: 'W-3' });
+  dirLink(join(other, 'node_modules'), join(lease.path, 'node_modules'));
+  assert.equal((await env.runSetup({ holder: 'D-3' })).ok, false);
+  const ctx = { store, repoRoot, settings: env.settings };
+  const kept = await discardFailedSetup(ctx, { holder: 'D-3' }, { unlink: () => false });
+  assert.deepEqual([kept.discarded, kept.reason], [false, 'could not safely unlink node_modules']);
+  assert.ok(existsSync(lease.path));
+  assert.ok(lstatSync(join(lease.path, 'node_modules')).isSymbolicLink());
+  assert.ok(otherIntact(other));
+  assert.equal(env.registry().worktrees['D-3'].discarded_at, undefined);
+  await env.releaseHolder({ holder: 'D-3', result: 'abandoned' });
+  assert.ok(otherIntact(other));
+});
+
+test('a worktree removed whose branch then cannot be deleted is marked removed, and the message says so (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const { env, store } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const { lease } = await env.createWorktree({ holder: 'D-4', itemId: 'W-4' });
+  const setup = await env.runSetup({ holder: 'D-4' });
+  assert.equal(setup.ok, false);
+  const ctx = { store, repoRoot, settings: env.settings };
+  /** @type {any} */
+  const failingGit = async (/** @type {string[]} */ args) => {
+    if (args[0] === 'branch') throw new Error('cannot lock ref\nmore');
+    return '';
+  };
+  const gone = await discardFailedSetup(ctx, { holder: 'D-4' }, { git: failingGit });
+  assert.deepEqual(
+    [gone.discarded, gone.branch_deleted, gone.branch_error],
+    [true, false, 'cannot lock ref'],
+  );
+  assert.ok(!existsSync(lease.path), 'the worktree is gone');
+  const recorded = env.registry().worktrees['D-4'];
+  assert.ok(recorded.discarded_at, 'and the lease says so');
+  assert.equal(recorded.branch_error, 'cannot lock ref', 'with the error env status shows');
+  const message = setupFailedMessage(setup, 'D-4', gone);
+  assert.match(
+    message,
+    /The worktree was removed; its branch hitld\/W-4-work could not be deleted \(cannot lock ref\); it holds nothing beyond main, so a retry reuses it under the same name/,
+  );
+  assert.doesNotMatch(message, /kept|fresh name/);
+  // And that is what a retry does.
+  const retry = await env.createWorktree({ holder: 'D-5', itemId: 'W-4' });
+  assert.deepEqual([retry.branch_choice?.chose, retry.lease.branch], ['reuse', lease.branch]);
+  await env.releaseHolder({ holder: 'D-5', result: 'abandoned' });
+  await env.releaseHolder({ holder: 'D-4', result: 'abandoned' });
+});
+
+test("the message names why a removed worktree's branch stays: commits beyond the base, or it existed before (HITLD-934)", async () => {
+  const repoRoot = makeRepo();
+  git(['branch', 'hitld/W-7-work'], repoRoot);
+  const { env } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const a = await env.createWorktree({ holder: 'D-6', itemId: 'W-6' });
+  writeFileSync(join(a.lease.path, 'kept.txt'), 'x\n');
+  git(['add', 'kept.txt'], a.lease.path);
+  git(['commit', '-q', '-m', 'kept'], a.lease.path);
+  const setupA = await env.runSetup({ holder: 'D-6' });
+  const goneA = await env.discardFailedSetup({ holder: 'D-6' });
+  const messageA = setupFailedMessage(setupA, 'D-6', goneA);
+  assert.match(
+    messageA,
+    /The worktree was removed; its branch hitld\/W-6-work holds commits not in main, so it stays and a retry takes a fresh name/,
+  );
+  assert.doesNotMatch(messageA, /existed before/);
+
+  await env.createWorktree({ holder: 'D-7', itemId: 'W-7' });
+  const setupB = await env.runSetup({ holder: 'D-7' });
+  const goneB = await env.discardFailedSetup({ holder: 'D-7' });
+  assert.match(
+    setupFailedMessage(setupB, 'D-7', goneB),
+    /The worktree was removed; its branch hitld\/W-7-work existed before this dispatch and stays/,
+  );
+  await env.releaseHolder({ holder: 'D-6', result: 'abandoned' });
+  await env.releaseHolder({ holder: 'D-7', result: 'abandoned' });
+});
+
+test('releasing a worktree with a bind mount in it refuses before saving anything to its branch (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-8', itemId: 'W-8' });
+  mkdirSync(join(lease.path, 'cache'));
+  writeFileSync(join(lease.path, 'cache', 'mounted.txt'), 'outside files\n');
+  const tip = git(['rev-parse', lease.branch], repoRoot).trim();
+  const esc = (/** @type {string} */ p) => p.replace(/ /g, '\\040');
+  for (const point of [join(lease.path, 'cache'), lease.path]) {
+    const mountinfo = () => `40 1 0:21 /src ${esc(point)} rw - ext4 /dev/sda1 rw\n`;
+    await assert.rejects(
+      removeFromDisk(lease, false, { mountinfo }),
+      (/** @type {Error} */ e) =>
+        /is a mount point; nothing was saved or removed/.test(e.message) &&
+        !/another device/.test(e.message),
+    );
+    assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip, 'the branch is untouched');
+    assert.match(
+      git(['status', '--porcelain'], lease.path),
+      /\?\? cache\//,
+      'nothing was committed',
+    );
+    assert.ok(existsSync(join(lease.path, 'cache', 'mounted.txt')));
+  }
+  await env.releaseHolder({ holder: 'D-8', result: 'abandoned' });
+});
+
+test("git's error for a branch that cannot be deleted is redacted before the lease, the event and the message carry it (HITLD-934)", async () => {
+  const SECRET = 'S3CRETDIR934';
+  const repoRoot = makeRepo();
+  const { env, store } = await makeEnv({
+    repoRoot,
+    env: {
+      worktree_setup: ['exit 1'],
+      secret_tasks: [
+        { task: 'publish', roles: ['executor'], secrets: ['NPM_TOKEN'], argv: ['/bin/true'] },
+      ],
+    },
+    read: (name) => (name === 'NPM_TOKEN' ? SECRET : null),
+  });
+  // A branch whose name holds a declared secret: git names the branch in its error.
+  const { lease } = await env.createWorktree({
+    holder: 'D-1',
+    itemId: 'W-1',
+    branch: `hitld/W-1-${SECRET}`,
+  });
+  const setup = await env.runSetup({ holder: 'D-1' });
+  // A stale lock on the branch's ref: git refuses to delete it.
+  writeFileSync(join(repoRoot, '.git', 'refs', 'heads', `${lease.branch}.lock`), '');
+  const gone = await env.discardFailedSetup({ holder: 'D-1' });
+  assert.equal(gone.discarded, true);
+  assert.match(String(gone.branch_error), /could not (remove|delete) reference|cannot lock ref/);
+  assert.match(String(gone.branch_error), /\[REDACTED:NPM_TOKEN\]/);
+  const event = env.events().findLast((e) => e.kind === 'worktree_discarded');
+  for (const [where, text] of [
+    ['the result', gone.branch_error],
+    ['the note', gone.branch_note],
+    ['the lease', env.registry().worktrees['D-1'].branch_error],
+    ['the event', event?.branch_error],
+    ['the message', setupFailedMessage(setup, 'D-1', gone)],
+  ]) {
+    assert.ok(text, `${where} carries it`);
+    assert.ok(!String(text).includes(SECRET), `${where} holds no secret`);
+  }
+  rmSync(join(repoRoot, '.git', 'refs', 'heads', `${lease.branch}.lock`));
+  await env.releaseHolder({ holder: 'D-1', result: 'abandoned' });
+  assert.ok(store);
+});
+
+test('a branch already gone, or a base that cannot be resolved, is named as that, not as commits beyond the base (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const { env, store } = await makeEnv({ repoRoot, env: { worktree_setup: ['exit 1'] } });
+  const a = await env.createWorktree({ holder: 'D-2', itemId: 'W-2' });
+  await env.runSetup({ holder: 'D-2' });
+  // Someone removed the worktree and its branch by hand first.
+  git(['worktree', 'remove', '--force', a.lease.path], repoRoot);
+  git(['branch', '-D', a.lease.branch], repoRoot);
+  const goneA = await env.discardFailedSetup({ holder: 'D-2' });
+  assert.deepEqual(
+    [goneA.discarded, goneA.branch_deleted, goneA.branch_note],
+    [true, false, `its branch ${a.lease.branch} is already gone`],
+  );
+
+  const b = await env.createWorktree({ holder: 'D-3', itemId: 'W-3' });
+  await env.runSetup({ holder: 'D-3' });
+  await updateRegistry(store, (r) => {
+    r.worktrees['D-3'].base = 'no-such-base';
+  });
+  const goneB = await env.discardFailedSetup({ holder: 'D-3' });
+  assert.equal(goneB.branch_deleted, false);
+  assert.match(String(goneB.branch_note), /its base no-such-base could not be resolved/);
+  assert.doesNotMatch(String(goneB.branch_note), /holds commits/);
+  assert.ok(git(['rev-parse', '--verify', `refs/heads/${b.lease.branch}`], repoRoot).trim());
+  await env.releaseHolder({ holder: 'D-2', result: 'abandoned' });
+  await env.releaseHolder({ holder: 'D-3', result: 'abandoned' });
+});
+
+test('a truncated multi-byte sequence at the end of the output is flushed as U+FFFD, and the secret before it stays redacted (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const SECRET = 'é'.repeat(8) + '-Kp4';
+  const script = join(dir('trunc'), 'trunc.cjs');
+  writeFileSync(
+    script,
+    [
+      `process.stderr.write('token=' + ${JSON.stringify(SECRET)} + ' then ');`,
+      // The first byte of a two-byte character, and then the program ends.
+      'process.stderr.write(Buffer.from([0xc3]));',
+      'process.exitCode = 1;',
+    ].join('\n'),
+  );
+  const { env } = await makeEnv({
+    repoRoot,
+    env: {
+      worktree_setup: [`"${process.execPath}" "${script}"`],
+      secret_tasks: [
+        { task: 'publish', roles: ['executor'], secrets: ['NPM_TOKEN'], argv: ['/bin/true'] },
+      ],
+    },
+    read: (name) => (name === 'NPM_TOKEN' ? SECRET : null),
+  });
+  await env.createWorktree({ holder: 'D-4', itemId: 'W-4' });
+  const setup = await env.runSetup({ holder: 'D-4' });
+  assert.equal(setup.ok, false);
+  assert.equal(setup.steps[0].output_tail, 'token=[REDACTED:NPM_TOKEN] then �');
+  await env.releaseHolder({ holder: 'D-4', result: 'abandoned' });
+});
+
+test('a non-ASCII secret split across two pipe reads is still redacted (HITLD-934)', async () => {
+  const repoRoot = makeRepo();
+  const SECRET = 'é'.repeat(19) + '-Zq9';
+  const bytes = Buffer.from(SECRET, 'utf8');
+  // Writes the secret's bytes in two parts, cut inside the fifth "é", with a pause between, so
+  // they arrive in two reads.
+  const script = join(dir('split'), 'split.cjs');
+  writeFileSync(
+    script,
+    [
+      `const b = Buffer.from(${JSON.stringify([...bytes])});`,
+      "process.stderr.write('x'.repeat(100) + 'token=');",
+      'process.stderr.write(b.subarray(0, 9));',
+      'setTimeout(() => { process.stderr.write(b.subarray(9)); process.exitCode = 1; }, 300);',
+    ].join('\n'),
+  );
+  const { env } = await makeEnv({
+    repoRoot,
+    env: {
+      worktree_setup: [`"${process.execPath}" "${script}"`],
+      secret_tasks: [
+        { task: 'publish', roles: ['executor'], secrets: ['NPM_TOKEN'], argv: ['/bin/true'] },
+      ],
+    },
+    read: (name) => (name === 'NPM_TOKEN' ? SECRET : null),
+  });
+  await env.createWorktree({ holder: 'D-9', itemId: 'W-9' });
+  const setup = await env.runSetup({ holder: 'D-9' });
+  assert.equal(setup.ok, false);
+  const tail = setup.steps[0].output_tail;
+  assert.ok(!tail.includes('�'), 'no character was broken at the read boundary');
+  assert.match(tail, /token=\[REDACTED:NPM_TOKEN\]$/);
+  assert.ok(!tail.includes('Zq9') && !tail.includes('éé'));
+  await env.releaseHolder({ holder: 'D-9', result: 'abandoned' });
+});
+
 test('setup runs only the commands policy declares; a request cannot add its own', async () => {
   const repoRoot = makeRepo();
   const { env } = await makeEnv({ repoRoot, env: { worktree_setup: ['echo owner > owner.txt'] } });
@@ -405,6 +876,90 @@ test('cleanup never loses uncommitted work; failed worktrees are kept up to the 
   assert.ok(existsSync(second.lease.path));
   assert.equal(git(['show', `${first.lease.branch}:evidence.txt`], repoRoot), 'x');
   await env.releaseWorktree({ holder: 'D-3', result: 'abandoned' });
+});
+
+test('an item dispatched again after an abandon gets a worktree, and unmerged work is never touched (HITLD-194)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const commit = (/** @type {string} */ path, /** @type {string} */ file) => {
+    writeFileSync(join(path, file), `${file}\n`);
+    git(['add', file], path);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', file], path);
+  };
+
+  // Abandoned with nothing on its branch: the second dispatch reuses the name, from main's tip.
+  const first = await env.createWorktree({ holder: 'D-1', itemId: 'W-1', slug: 'task' });
+  assert.equal(first.branch_choice?.chose, 'new');
+  await env.releaseWorktree({ holder: 'D-1', result: 'abandoned' });
+  commit(repoRoot, 'main-moved.txt');
+  const again = await env.createWorktree({ holder: 'D-2', itemId: 'W-1', slug: 'task' });
+  assert.equal(again.lease.branch, first.lease.branch);
+  assert.deepEqual([again.branch_choice?.found, again.branch_choice?.chose], ['merged', 'reuse']);
+  assert.equal(git(['rev-parse', 'HEAD'], again.lease.path), git(['rev-parse', 'main'], repoRoot));
+
+  // Abandoned with a commit on it: that branch keeps its tip, and the next dispatch takes -2.
+  commit(again.lease.path, 'work.txt');
+  const kept = git(['rev-parse', again.lease.branch], repoRoot).trim();
+  await env.releaseWorktree({ holder: 'D-2', result: 'abandoned' });
+  const third = await env.createWorktree({ holder: 'D-3', itemId: 'W-1', slug: 'task' });
+  assert.equal(third.lease.branch, `${first.lease.branch}-2`);
+  assert.deepEqual([third.branch_choice?.found, third.branch_choice?.chose], ['unmerged', 'fresh']);
+  assert.match(
+    String(third.branch_choice?.note),
+    /holds commits not in main, so it is left as it is/,
+  );
+  assert.equal(
+    git(['rev-parse', first.lease.branch], repoRoot).trim(),
+    kept,
+    'the unmerged branch is untouched',
+  );
+  assert.equal(git(['rev-parse', 'HEAD'], third.lease.path), git(['rev-parse', 'main'], repoRoot));
+
+  // -2 is still checked out in a kept worktree (a failed dispatch), so the next takes -3.
+  await env.releaseWorktree({ holder: 'D-3', result: 'failed' });
+  const fourth = await env.createWorktree({ holder: 'D-4', itemId: 'W-1', slug: 'task' });
+  assert.equal(fourth.lease.branch, `${first.lease.branch}-3`);
+  assert.ok(existsSync(third.lease.path), 'the failed worktree is kept');
+
+  // A branch with nothing on it but checked out in a kept worktree is not reused either.
+  await env.createWorktree({ holder: 'D-6', itemId: 'W-3', slug: 'task' });
+  await env.releaseWorktree({ holder: 'D-6', result: 'failed' });
+  const held = await env.createWorktree({ holder: 'D-7', itemId: 'W-3', slug: 'task' });
+  assert.equal(held.lease.branch, 'hitld/W-3-task-2');
+  assert.deepEqual(
+    [held.branch_choice?.found, held.branch_choice?.chose],
+    ['checked-out', 'fresh'],
+  );
+
+  // A remote-tracking branch of the name with commits not on main counts as unmerged too.
+  git(['update-ref', 'refs/remotes/origin/hitld/W-2-task', kept], repoRoot);
+  const remote = await env.createWorktree({ holder: 'D-5', itemId: 'W-2', slug: 'task' });
+  assert.equal(remote.lease.branch, 'hitld/W-2-task-2');
+  // A remote-tracking tip already in main is no obstacle: the name is reused.
+  const root = git(['rev-list', '--max-parents=0', 'main'], repoRoot).trim();
+  git(['update-ref', 'refs/remotes/origin/hitld/W-4-task', root], repoRoot);
+  const merged = await env.createWorktree({ holder: 'D-8', itemId: 'W-4', slug: 'task' });
+  assert.deepEqual([merged.lease.branch, merged.branch_choice?.chose], ['hitld/W-4-task', 'reuse']);
+
+  // A remote whose name holds a slash: its unmerged tip still counts.
+  git(['update-ref', 'refs/remotes/my/remote/hitld/W-5-task', kept], repoRoot);
+  const slashed = await env.createWorktree({ holder: 'D-9', itemId: 'W-5', slug: 'task' });
+  assert.equal(slashed.lease.branch, 'hitld/W-5-task-2');
+
+  // When every fresh name is taken too, a coded refusal, and no worktree.
+  for (let n = 1; n < 100; n++) {
+    git(['branch', n === 1 ? 'hitld/W-6-task' : `hitld/W-6-task-${n}`, kept], repoRoot);
+  }
+  await assert.rejects(
+    env.createWorktree({ holder: 'D-10', itemId: 'W-6', slug: 'task' }),
+    (/** @type {any} */ e) =>
+      e.code === 'branch-names-taken' && /-2 to .*-99 are all taken/.test(e.message),
+  );
+  assert.equal(env.registry().worktrees['D-10'], undefined);
+
+  for (const holder of ['D-3', 'D-4', 'D-5', 'D-6', 'D-7', 'D-8', 'D-9']) {
+    await env.releaseWorktree({ holder, result: 'abandoned' });
+  }
 });
 
 test('a harness-created worktree is adopted, set up, and never removed by cleanup', async () => {
@@ -640,10 +1195,8 @@ test('a lock that is held fails at once without wait, and a wait can time out', 
   });
   assert.equal(t.acquired, false);
   assert.equal(!t.acquired && t.timed_out, true);
-  assert.deepEqual(env.releaseLock({ resource: 'gpu', holder: 'D-2' }), {
-    released: false,
-    held_by: 'D-1',
-  });
+  // D-2 holds nothing: nothing goes, and D-1's hold is not this release's to name.
+  assert.deepEqual(env.releaseLock({ resource: 'gpu', holder: 'D-2' }), { released: false });
   assert.ok(a.handle.release());
   assert.ok((await env.acquireLock({ resource: 'gpu', holder: 'D-2' })).acquired);
   env.releaseLock({ resource: 'gpu', holder: 'D-2' });
@@ -696,9 +1249,29 @@ test('a lock whose holder process is gone is taken over; a live holder is not', 
   env.releaseLock({ resource: 'gpu', holder: 'D-NEW' });
 });
 
-test('a lock past its expiry without renewal is stale; renewing keeps it', async (t) => {
+/**
+ * Make the lock records under a machine directory ones whose holder's liveness cannot be checked:
+ * no start time, as a copy that could not read it writes them. Their expiry is then the limit.
+ * @param {string} machineRoot
+ */
+function withoutStartTimes(machineRoot) {
+  const locks = join(machineRoot, 'locks');
+  const files = readdirSync(locks).flatMap((n) =>
+    n.endsWith('.lock')
+      ? [join(locks, n)]
+      : n.endsWith('.holders')
+        ? readdirSync(join(locks, n)).map((h) => join(locks, n, h))
+        : [],
+  );
+  for (const f of files) {
+    const r = JSON.parse(readFileSync(f, 'utf8'));
+    writeFileSync(f, JSON.stringify({ ...r, pid_start: null, start: null }) + '\n');
+  }
+}
+
+test('a live holder past its expiry keeps its lock; one whose liveness cannot be checked is stale past it', async (t) => {
   const repoRoot = makeRepo();
-  const { env } = await makeEnv({ repoRoot });
+  const { env, machineRoot } = await makeEnv({ repoRoot });
   // Only Date is mocked: the lock reads the clock, and its expiry passes without a real wait.
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const a = await env.acquireLock({
@@ -709,12 +1282,616 @@ test('a lock past its expiry without renewal is stale; renewing keeps it', async
   });
   assert.ok(a.acquired);
   t.mock.timers.tick(1200);
+  // Its process is this one, alive, and its start time says it is the very one: the clock never
+  // revokes it (HITLD-1052), and another caller is refused, past the pid-reuse window too.
+  assert.equal(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale, null);
+  t.mock.timers.tick(20_000);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale, null);
+  const other = await env.acquireLock({ resource: 'benchmark', holder: 'D-2', autoRenew: false });
+  assert.equal(other.acquired, false);
+  // Without a start time to compare, the expiry is the limit.
+  withoutStartTimes(machineRoot);
   assert.match(String(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale), /expired/);
   // the same holder asking again renews, so it is no longer stale
   const again = await env.acquireLock({ resource: 'benchmark', holder: 'D-1', ttlSeconds: 60 });
   assert.ok(again.acquired);
   assert.equal(env.lockStatus().find((l) => l.resource === 'benchmark')?.stale, null);
   env.releaseLock({ resource: 'benchmark', holder: 'D-1' });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Capacities (HITLD-41, design 13.4): a resource takes weight up to its capacity
+
+test('a resource with capacity takes several light holders or one heavy one', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  const lights = [];
+  for (const holder of ['D-1', 'D-2', 'D-3', 'D-4']) {
+    const r = await env.acquireLock({ resource: 'gpu', holder, weight: 1 });
+    assert.ok(r.acquired, `${holder} fits`);
+    lights.push(r);
+  }
+  const fifth = await env.acquireLock({ resource: 'gpu', holder: 'D-5', weight: 1 });
+  assert.equal(fifth.acquired, false, 'four light holders fill a capacity of 4');
+  const status = env.lockStatus().find((l) => l.resource === 'gpu');
+  assert.equal(status?.capacity, 4);
+  assert.equal(status?.used, 4);
+  assert.deepEqual(status?.holders.map((h) => h.holder).sort(), ['D-1', 'D-2', 'D-3', 'D-4']);
+  for (const l of lights) if (l.acquired) assert.ok(l.handle.release());
+  const heavy = await env.acquireLock({ resource: 'gpu', holder: 'D-6', weight: 4 });
+  assert.ok(heavy.acquired, 'a heavy holder takes the whole capacity');
+  const light = await env.acquireLock({ resource: 'gpu', holder: 'D-7' });
+  assert.equal(light.acquired, false, 'nothing fits beside a heavy holder');
+  assert.equal(!light.acquired && light.held_by?.holder, 'D-6');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.held_by, 'D-6');
+  const released = await env.releaseHolder({ holder: 'D-6', result: 'merged' });
+  assert.deepEqual(released.locks, ['gpu']);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.used, 0);
+  await assert.rejects(
+    () => env.acquireLock({ resource: 'gpu', holder: 'D-8', weight: 5 }),
+    /more than gpu's capacity of 4/,
+  );
+  await assert.rejects(
+    () => env.acquireLock({ resource: 'benchmark', holder: 'D-8', weight: 2 }),
+    /more than benchmark's capacity of 1/,
+    'a resource with no capacity entry is serial',
+  );
+});
+
+test('a waiting heavy holder is not overtaken by light ones that arrive after it', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  const gpu = () => /** @type {any} */ (env.lockStatus().find((l) => l.resource === 'gpu'));
+  /** @param {() => boolean} cond @param {string} what */
+  const until = async (cond, what) => {
+    for (let i = 0; i < 400 && !cond(); i++) await sleep(5);
+    assert.ok(cond(), `timed out waiting until ${what}`);
+  };
+  /** @type {Set<string>} */
+  const inside = new Set();
+  /** @param {string} holder @param {number} weight */
+  const take = (holder, weight) =>
+    // A timeout, so a failed assertion cannot leave a waiter polling after the test ends.
+    env
+      .acquireLock({ resource: 'gpu', holder, weight, wait: true, pollMs: 5, timeoutMs: 5000 })
+      .then((r) => {
+        assert.ok(r.acquired);
+        inside.add(holder);
+        return r;
+      });
+  // Two light holders hold 2 of 4 units. A heavy holder arrives and queues; then two light ones
+  // that would fit in the 2 free units arrive, and queue behind it. Each step waits for the queue
+  // on disk, not for time to pass.
+  const d1 = await take('D-1', 1);
+  const d2 = await take('D-2', 1);
+  const d3 = take('D-3', 4);
+  await until(() => gpu().waiting.includes('D-3'), 'D-3 queues');
+  const heavyAt = Date.now();
+  await until(() => Date.now() > heavyAt, 'the clock moves on');
+  // One after the other, in different milliseconds: a queue ticket is named by the millisecond it
+  // was made, so two made in the same one have no order between them.
+  const d4 = take('D-4', 1);
+  await until(() => gpu().waiting.includes('D-4'), 'D-4 queues behind D-3');
+  const queuedAt = Date.now();
+  await until(() => Date.now() > queuedAt, 'the clock moves on');
+  const d5 = take('D-5', 1);
+  await until(() => gpu().waiting.length === 3, 'D-5 queues behind D-4');
+  assert.deepEqual(gpu().waiting, ['D-3', 'D-4', 'D-5'], 'in arrival order');
+  await sleep(50);
+  assert.deepEqual([...inside], ['D-1', 'D-2'], 'two units are free, yet nobody overtook D-3');
+  assert.equal(gpu().used, 2);
+  if (d1.acquired) d1.handle.release();
+  if (d2.acquired) d2.handle.release();
+  const heavy = await d3;
+  assert.ok(!inside.has('D-4') && !inside.has('D-5'), 'the heavy holder went first');
+  assert.equal(gpu().used, 4);
+  if (heavy.acquired) heavy.handle.release();
+  for (const r of await Promise.all([d4, d5])) if (r.acquired) r.handle.release();
+  assert.equal(env.lockWaits().gpu.waits, 3, 'the heavy holder and the two behind it waited');
+});
+
+test('a weighted holder whose process is gone, or that expired, is taken over', async (t) => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const { env } = await makeEnv({ repoRoot, machineRoot, capacity: { gpu: 2 } });
+  const code = `
+    import { acquireLock } from ${JSON.stringify(pathToFileURL(LOCKS_MJS).href)};
+    const r = await acquireLock({ machineRoot: ${JSON.stringify(machineRoot)}, capacity: { gpu: 2 } }, { resource: 'gpu', holder: 'D-OLD', weight: 2, autoRenew: false });
+    console.log(r.acquired ? 'held' : 'failed');
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  children.add(child);
+  await new Promise((resolve, reject) => {
+    child.stdout.once('data', (d) =>
+      String(d).includes('held') ? resolve(undefined) : reject(new Error(String(d))),
+    );
+    child.once('error', reject);
+  });
+  const blocked = await env.acquireLock({ resource: 'gpu', holder: 'D-NEW' });
+  assert.equal(blocked.acquired, false, 'its holder is alive');
+  child.kill('SIGKILL');
+  await new Promise((r) => child.once('exit', r));
+  assert.match(String(env.lockStatus().find((l) => l.resource === 'gpu')?.stale), /is gone/);
+  const taken = await env.acquireLock({ resource: 'gpu', holder: 'D-NEW', weight: 2 });
+  assert.ok(taken.acquired);
+  const takeover = env.events().find((e) => e.kind === 'lock_takeover');
+  assert.equal(takeover?.previous_holder, 'D-OLD');
+  env.releaseLock({ resource: 'gpu', holder: 'D-NEW' });
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const a = await env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-1',
+    ttlSeconds: 1,
+    autoRenew: false,
+  });
+  assert.ok(a.acquired);
+  t.mock.timers.tick(1200);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.stale, null, 'a live holder');
+  withoutStartTimes(machineRoot);
+  assert.match(String(env.lockStatus().find((l) => l.resource === 'gpu')?.stale), /expired/);
+  const again = await env.acquireLock({ resource: 'gpu', holder: 'D-1', ttlSeconds: 60 });
+  assert.ok(again.acquired, 'asking again as the holder renews');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.stale, null);
+  assert.equal(
+    env.lockStatus().find((l) => l.resource === 'gpu')?.used,
+    1,
+    'renewing adds no weight',
+  );
+  assert.deepEqual(env.releaseLock({ resource: 'gpu', holder: 'D-1' }), { released: true });
+});
+
+test('a weight that is not a whole number of at least 1 is refused; the merge queue stays serial', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4, 'merge-queue': 4 } });
+  for (const weight of [0, 1.5, NaN, -1]) {
+    await assert.rejects(
+      () => env.acquireLock({ resource: 'gpu', holder: 'D-1', weight }),
+      /not a whole number of at least 1/,
+      `weight ${weight}`,
+    );
+  }
+  const a = await env.acquireLock({ resource: 'merge-queue', holder: 'D-1' });
+  assert.ok(a.acquired);
+  const b = await env.acquireLock({ resource: 'merge-queue', holder: 'D-2' });
+  assert.equal(b.acquired, false, 'a capacity entry for the merge queue has no effect');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'merge-queue')?.capacity, 1);
+  await assert.rejects(
+    () => env.acquireLock({ resource: 'merge-queue', holder: 'D-2', weight: 2 }),
+    /capacity of 1/,
+  );
+  env.releaseLock({ resource: 'merge-queue', holder: 'D-1' });
+});
+
+test('a holder asking again with another weight renews and keeps the weight it holds', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  assert.ok((await env.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 1 })).acquired);
+  const again = await env.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 3 });
+  assert.ok(again.acquired);
+  assert.equal(again.acquired && again.record.weight, 1);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.used, 1);
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Asking again as the holder (HITLD-1050): a renewal never queues, and a holder name is one
+// process's
+
+/**
+ * Holder A holds, holder B waits behind it, and A asks again with wait and a short timeout: A's
+ * request is renewed at once, ahead of the queue, and B stays queued until A releases.
+ * @param {{ capacity?: Record<string, number>, weightA: number, weightB: number }} o
+ */
+async function askAgainWhileOthersWait(o) {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: o.capacity });
+  const gpu = () => env.lockStatus().find((l) => l.resource === 'gpu');
+  const a = await env.acquireLock({ resource: 'gpu', holder: 'D-A', weight: o.weightA });
+  assert.ok(a.acquired);
+  const b = env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-B',
+    weight: o.weightB,
+    wait: true,
+    timeoutMs: 10_000,
+    pollMs: 10,
+  });
+  for (let i = 0; i < 200 && !gpu()?.waiting.includes('D-B'); i++) await sleep(5);
+  assert.deepEqual(gpu()?.waiting, ['D-B'], 'B waits for A');
+  const again = await env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-A',
+    weight: o.weightA,
+    wait: true,
+    timeoutMs: 1000,
+    pollMs: 10,
+  });
+  assert.equal(again.acquired, true, "A's second request is not queued behind B");
+  assert.equal(again.acquired && again.renewed, true);
+  assert.equal(again.acquired && again.record.acquired_at, a.record.acquired_at);
+  assert.ok(again.waited_ms < 500, `renewed at once, not after ${again.waited_ms} ms`);
+  assert.deepEqual(gpu()?.waiting, ['D-B'], 'B stays queued');
+  assert.equal(gpu()?.used, o.capacity ? o.weightA : 1, 'renewing adds no weight');
+  const renewedEvent = env
+    .events()
+    .findLast((e) => e.kind === 'lock_acquired' && e.holder === 'D-A');
+  assert.equal(renewedEvent?.renewed, true);
+  // The two requests share one grant (HITLD-1052): one handle's release leaves the other's hold.
+  assert.equal(again.acquired && again.handle.token, a.handle.token, 'the same grant');
+  assert.ok(a.handle.release());
+  assert.equal(a.handle.release(), false, 'a second release of one handle gives up nothing');
+  assert.equal(gpu()?.held_by, 'D-A', "the other handle's hold stays");
+  assert.deepEqual(gpu()?.waiting, ['D-B']);
+  assert.ok(again.acquired && again.handle.release());
+  const got = await b;
+  assert.ok(got.acquired, 'B takes it once A releases');
+  assert.equal(got.acquired && got.renewed, false);
+  got.acquired && got.handle.release();
+}
+
+test('a holder asking again while another waits is renewed at once, and the waiter stays queued', async () => {
+  await askAgainWhileOthersWait({ weightA: 1, weightB: 1 });
+});
+
+test('a weighted holder asking again while a heavier one waits is renewed at once', async () => {
+  await askAgainWhileOthersWait({ capacity: { gpu: 4 }, weightA: 3, weightB: 2 });
+});
+
+/**
+ * A separate process that takes a lock and keeps it until it is killed.
+ * @param {Record<string, unknown>} ctxValue @param {Record<string, unknown>} request
+ */
+async function holdInChild(ctxValue, request) {
+  const code = `
+    import { acquireLock } from ${JSON.stringify(pathToFileURL(LOCKS_MJS).href)};
+    const r = await acquireLock(${JSON.stringify(ctxValue)}, ${JSON.stringify(request)});
+    console.log(r.acquired ? 'held' : 'failed');
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  children.add(child);
+  await new Promise((resolve, reject) => {
+    child.stdout.once('data', (d) =>
+      String(d).includes('held') ? resolve(undefined) : reject(new Error(String(d))),
+    );
+    child.once('error', reject);
+  });
+  return child;
+}
+
+/** @param {import('node:child_process').ChildProcess} child */
+const killChild = async (child) => {
+  child.kill('SIGKILL');
+  await new Promise((r) => child.once('exit', r));
+};
+
+test('another process asking under a live holder name is refused with the holder named, at once', async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const { env } = await makeEnv({ repoRoot, machineRoot });
+  const child = await holdInChild(
+    { machineRoot },
+    { resource: 'gpu', holder: 'D-1', autoRenew: false },
+  );
+  const now = await env.acquireLock({ resource: 'gpu', holder: 'D-1' });
+  assert.equal(now.acquired, false, 'not let in as a renewal');
+  assert.equal(!now.acquired && now.held_by?.holder, 'D-1');
+  assert.equal(!now.acquired && now.held_by?.pid, child.pid);
+  const waited = await env.acquireLock({
+    resource: 'gpu',
+    holder: 'D-1',
+    wait: true,
+    timeoutMs: 3000,
+    pollMs: 10,
+  });
+  assert.equal(waited.acquired, false);
+  assert.equal(!waited.acquired && waited.timed_out, false, 'refused, not queued');
+  assert.ok(waited.waited_ms < 1500, `refused at once, not after ${waited.waited_ms} ms`);
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.held_by, 'D-1');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.record?.pid, child.pid);
+
+  // Once that process is gone, its lock is stale and the name is taken over like any other.
+  await killChild(child);
+  const taken = await env.acquireLock({ resource: 'gpu', holder: 'D-1' });
+  assert.ok(taken.acquired);
+  assert.equal(taken.acquired && taken.renewed, false);
+  assert.equal(taken.acquired && taken.record.pid, process.pid);
+  assert.equal(env.events().findLast((e) => e.kind === 'lock_takeover')?.previous_holder, 'D-1');
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+});
+
+test('another process asking under a live weighted holder name is refused; the room stays for others', async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const capacity = { gpu: 4 };
+  const { env } = await makeEnv({ repoRoot, machineRoot, capacity });
+  const child = await holdInChild(
+    { machineRoot, capacity },
+    { resource: 'gpu', holder: 'D-1', weight: 1, autoRenew: false },
+  );
+  for (const wait of [false, true]) {
+    const r = await env.acquireLock({
+      resource: 'gpu',
+      holder: 'D-1',
+      weight: 2,
+      wait,
+      timeoutMs: 3000,
+    });
+    assert.equal(r.acquired, false, `wait ${wait}: not let in as a renewal`);
+    assert.equal(!r.acquired && r.held_by?.holder, 'D-1');
+    assert.equal(!r.acquired && r.timed_out, false);
+  }
+  const other = await env.acquireLock({ resource: 'gpu', holder: 'D-2', weight: 3 });
+  assert.ok(other.acquired, 'the rest of the capacity is still free');
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.used, 4);
+  other.acquired && other.handle.release();
+  await killChild(child);
+  const taken = await env.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 2 });
+  assert.ok(taken.acquired);
+  assert.equal(taken.acquired && taken.record.weight, 2, 'a new hold, not the dead one renewed');
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+});
+
+test("a second merge under the merge queue's holder name is refused while the first holds it", async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const { env } = await makeEnv({ repoRoot, machineRoot });
+  const child = await holdInChild(
+    { machineRoot, repoRoot: real(repoRoot) },
+    { resource: 'merge-queue', holder: 'merge-queue' },
+  );
+  // As the orchestrator's merge asks for it.
+  const second = await env.acquireLock({
+    resource: 'merge-queue',
+    holder: 'merge-queue',
+    wait: false,
+  });
+  assert.equal(second.acquired, false, 'two merges never run at once');
+  assert.equal(!second.acquired && second.held_by?.holder, 'merge-queue');
+  assert.equal(!second.acquired && second.held_by?.pid, child.pid);
+  await killChild(child);
+  const next = await env.acquireLock({
+    resource: 'merge-queue',
+    holder: 'merge-queue',
+    wait: false,
+  });
+  assert.ok(next.acquired);
+  next.acquired && next.handle.release();
+});
+
+test('the process a lock follows is its identity: the same pid renews, another is refused', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  // As the command line takes it: following the caller's parent, a process that outlives this ask.
+  const first = await env.acquireLock({
+    resource: 'benchmark',
+    holder: 'D-1',
+    pid: process.ppid,
+    autoRenew: false,
+  });
+  assert.ok(first.acquired);
+  const same = await env.acquireLock({
+    resource: 'benchmark',
+    holder: 'D-1',
+    pid: process.ppid,
+    autoRenew: false,
+  });
+  assert.equal(same.acquired && same.renewed, true);
+  const other = await env.acquireLock({ resource: 'benchmark', holder: 'D-1', autoRenew: false });
+  assert.equal(other.acquired, false);
+  assert.equal(!other.acquired && other.held_by?.pid, process.ppid);
+  // Released by name for another process: left alone, and that process named; for its own, gone.
+  assert.deepEqual(env.releaseLock({ resource: 'benchmark', holder: 'D-1' }), {
+    released: false,
+    held_by: 'D-1',
+    pid: process.ppid,
+  });
+  assert.deepEqual(env.releaseLock({ resource: 'benchmark', holder: 'D-1', pid: process.ppid }), {
+    released: true,
+  });
+});
+
+test('holders whose names differ only by case keep separate records', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  assert.ok((await env.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 1 })).acquired);
+  assert.ok((await env.acquireLock({ resource: 'gpu', holder: 'd-1', weight: 2 })).acquired);
+  const status = env.lockStatus().find((l) => l.resource === 'gpu');
+  assert.equal(status?.used, 3);
+  assert.deepEqual(status?.holders.map((h) => h.holder).sort(), ['D-1', 'd-1']);
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+  assert.equal(env.lockStatus().find((l) => l.resource === 'gpu')?.used, 2);
+  env.releaseLock({ resource: 'gpu', holder: 'd-1' });
+});
+
+test('status names a live holder when the oldest weighted one is stale, so the planner waits', async (t) => {
+  const repoRoot = makeRepo();
+  const { env, machineRoot } = await makeEnv({ repoRoot, capacity: { gpu: 4 } });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const old = { resource: 'gpu', holder: 'D-1', ttlSeconds: 1, autoRenew: false };
+  assert.ok((await env.acquireLock(old)).acquired);
+  // D-1's liveness cannot be checked, so its expiry is its limit.
+  withoutStartTimes(machineRoot);
+  t.mock.timers.tick(10);
+  const live = { resource: 'gpu', holder: 'D-2', ttlSeconds: 60, autoRenew: false };
+  assert.ok((await env.acquireLock(live)).acquired);
+  t.mock.timers.tick(1200);
+  const status = env.lockStatus().find((l) => l.resource === 'gpu');
+  assert.equal(status?.held_by, 'D-2');
+  assert.equal(status?.stale, null);
+  assert.equal(status?.used, 1);
+  assert.match(String(status?.holders.find((h) => h.holder === 'D-1')?.stale), /expired/);
+  env.releaseLock({ resource: 'gpu', holder: 'D-1' });
+  env.releaseLock({ resource: 'gpu', holder: 'D-2' });
+});
+
+test('an unreadable lock record shows as stale once it has stayed so, with or without a capacity', async () => {
+  for (const capacity of [undefined, { benchmark: 4 }]) {
+    const repoRoot = makeRepo();
+    const machineRoot = dir('machine');
+    const { env } = await makeEnv({ repoRoot, machineRoot, capacity });
+    mkdirSync(join(machineRoot, 'locks'), { recursive: true });
+    const path = join(machineRoot, 'locks', 'benchmark.lock');
+    writeFileSync(path, '{not json');
+    // Just written: a copy that creates the file and then writes it is seen half-written between
+    // the two (HITLD-1051), so it is held for a moment, not taken over.
+    const fresh = env.lockStatus().find((l) => l.resource === 'benchmark');
+    assert.equal(fresh?.stale, null, `capacity ${JSON.stringify(capacity)}`);
+    assert.equal(fresh?.record, null);
+    assert.equal(fresh?.used, capacity ? 4 : 1);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
+    const status = env.lockStatus().find((l) => l.resource === 'benchmark');
+    assert.equal(status?.stale, 'its record is unreadable', `capacity ${JSON.stringify(capacity)}`);
+    assert.equal(status?.record, null);
+    assert.equal(status?.used, 0);
+  }
+});
+
+test('a capacity changed under live holders never lets both kinds hold beyond it', async () => {
+  const repoRoot = makeRepo();
+  const machineRoot = dir('machine');
+  const wide = (await makeEnv({ repoRoot, machineRoot, capacity: { gpu: 4 } })).env;
+  const narrow = (await makeEnv({ repoRoot, machineRoot })).env;
+  const gpu = (/** @type {typeof wide} */ e) => e.lockStatus().find((l) => l.resource === 'gpu');
+  // Lowered: two weighted holders stay; a caller that sees capacity 1 waits for them.
+  assert.ok((await wide.acquireLock({ resource: 'gpu', holder: 'D-1', weight: 2 })).acquired);
+  assert.ok((await wide.acquireLock({ resource: 'gpu', holder: 'D-2', weight: 2 })).acquired);
+  const refused = await narrow.acquireLock({ resource: 'gpu', holder: 'D-3' });
+  assert.equal(refused.acquired, false);
+  assert.equal(!refused.acquired && refused.held_by?.holder, 'D-1');
+  assert.equal(gpu(narrow)?.used, 4, 'the holders are shown as they are, beyond capacity 1');
+  assert.equal(gpu(narrow)?.held_by, 'D-1');
+  // A weighted holder asking through the narrow view renews its hold, and takes no second one.
+  const renewed = await narrow.acquireLock({ resource: 'gpu', holder: 'D-1' });
+  assert.ok(renewed.acquired && renewed.record.weight === 2);
+  assert.ok(!existsSync(join(machineRoot, 'locks', 'gpu.lock')), 'no single lock beside it');
+  assert.ok(narrow.releaseLock({ resource: 'gpu', holder: 'D-1' }).released);
+  assert.ok(narrow.releaseLock({ resource: 'gpu', holder: 'D-2' }).released);
+  // Raised: a single lock taken at capacity 1 fills the resource for a caller that sees 4.
+  assert.ok((await narrow.acquireLock({ resource: 'gpu', holder: 'D-3' })).acquired);
+  const full = await wide.acquireLock({ resource: 'gpu', holder: 'D-4', weight: 1 });
+  assert.equal(full.acquired, false);
+  assert.equal(!full.acquired && full.held_by?.holder, 'D-3');
+  assert.equal(gpu(wide)?.used, 4);
+  // The single lock's holder asking through the wide view renews it, and takes no weighted hold.
+  const again = await wide.acquireLock({ resource: 'gpu', holder: 'D-3', weight: 1 });
+  assert.ok(again.acquired && again.record.weight === undefined);
+  assert.equal(gpu(wide)?.holders.length, 1);
+  assert.ok(wide.releaseLock({ resource: 'gpu', holder: 'D-3' }).released);
+  assert.equal(gpu(wide)?.used, 0);
+  assert.ok(!existsSync(join(machineRoot, 'locks', 'gpu.lock')), 'released, not orphaned');
+});
+
+/**
+ * A child process that takes a lock and marks itself inside while it holds. A marker's name
+ * carries its weight, so one directory listing gives what is held at that moment.
+ * @param {string} body the loop, given acquireLock, ctx, mark(name, weight), unmark(name) and sleep
+ * @param {Record<string, unknown>} ctxValue
+ */
+const lockChild = (body, ctxValue) => `
+  import { acquireLock } from ${JSON.stringify(pathToFileURL(LOCKS_MJS).href)};
+  import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+  import { join } from 'node:path';
+  const ctx = ${JSON.stringify(ctxValue)};
+  const inside = join(ctx.machineRoot, 'inside');
+  mkdirSync(inside, { recursive: true });
+  const mark = (name, weight) => writeFileSync(join(inside, name + '.' + weight), '');
+  const unmark = (name, weight) => rmSync(join(inside, name + '.' + weight), { force: true });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  ${body}`;
+
+/** @param {string} code @returns {Promise<string>} the child's output */
+const runChild = (code) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    children.add(child);
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.once('error', reject);
+    child.once('exit', (c) => (c === 0 ? resolve(out) : reject(new Error(`exit ${c}: ${out}`))));
+  });
+
+test('holders in separate processes never hold more than the capacity', async () => {
+  const machineRoot = dir('machine');
+  const capacity = 4;
+  const inside = join(machineRoot, 'inside');
+  mkdirSync(inside, { recursive: true });
+  const held = () => readdirSync(inside).reduce((n, f) => n + Number(f.split('.').at(-1)), 0);
+  let max = 0;
+  let running = true;
+  const watch = (async () => {
+    while (running) {
+      max = Math.max(max, held());
+      await sleep(1);
+    }
+  })();
+  const weights = [1, 1, 2, 2, 3, 4];
+  const outs = await Promise.all(
+    weights.map((w, i) =>
+      runChild(
+        lockChild(
+          `for (let n = 0; n < 12; n++) {
+            const r = await acquireLock(ctx, { resource: 'gpu', holder: 'D-${i}', weight: ${w}, wait: true, pollMs: 2 });
+            if (!r.acquired) throw new Error('not acquired');
+            mark('D-${i}', ${w});
+            await sleep(Math.floor(Math.random() * 4));
+            unmark('D-${i}', ${w});
+            r.handle.release();
+          }
+          console.log('done');`,
+          { machineRoot, capacity: { gpu: capacity } },
+        ),
+      ),
+    ),
+  ).finally(() => {
+    running = false;
+  });
+  await watch;
+  assert.deepEqual(
+    outs.map((o) => o.trim()),
+    weights.map(() => 'done'),
+  );
+  assert.ok(max <= capacity, `held ${max} of ${capacity}`);
+  assert.ok(max > 1, `holders shared the resource (at most ${max} held at once)`);
+});
+
+test('two processes that see different capacities never both hold at once', async () => {
+  const machineRoot = dir('machine');
+  const trials = 40;
+  const slotMs = 40;
+  const t0 = Date.now() + 600;
+  /** @param {string} name @param {Record<string, number> | undefined} capacity */
+  const side = (name, capacity) =>
+    runChild(
+      lockChild(
+        `const got = [];
+        for (let i = 0; i < ${trials}; i++) {
+          const at = ${t0} + i * ${slotMs};
+          if (at - Date.now() > 3) await sleep(at - Date.now() - 3);
+          while (Date.now() < at) {}
+          const r = await acquireLock(ctx, { resource: 'gpu', holder: '${name}', autoRenew: false });
+          if (!r.acquired) continue;
+          got.push(i);
+          await sleep(${Math.floor(slotMs / 2)});
+          r.handle.release();
+        }
+        console.log(JSON.stringify(got));`,
+        { machineRoot, ...(capacity ? { capacity } : {}) },
+      ),
+    );
+  const [serial, weighted] = (
+    await Promise.all([side('D-1', undefined), side('D-2', { gpu: 4 })])
+  ).map((o) => /** @type {number[]} */ (JSON.parse(o)));
+  const both = serial.filter((i) => weighted.includes(i));
+  assert.deepEqual(both, [], 'trials in which both held the resource');
+  assert.ok(serial.length + weighted.length >= trials / 2, `${serial.length} + ${weighted.length}`);
 });
 
 test('the mutex takes over one whose owner is dead', async () => {
@@ -1359,6 +2536,26 @@ test('hitld env: setup, port, lock, exec and cleanup through the command line', 
   const busy = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-8']);
   assert.equal(busy.code, 1);
   assert.equal(busy.json.held_by, 'D-7');
+  // Asking again as the holder, for the same process, renews; for another process it is refused.
+  const renewal = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7', '--wait']);
+  assert.equal(renewal.code, 0, renewal.out);
+  assert.equal(renewal.json.holder, 'D-7');
+  assert.equal(renewal.json.renewed, true);
+  assert.equal(lock.json.renewed, false);
+  const pid = String(process.pid);
+  const elsewhere = await hitld([
+    'env',
+    'lock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    pid,
+  ]);
+  assert.equal(elsewhere.code, 1);
+  assert.equal(elsewhere.json.held_by, 'D-7');
+  assert.match(elsewhere.json.message, /held by D-7 for another process \(pid \d+\)/);
 
   const status = await hitld(['env', 'status']);
   assert.equal(status.json.worktrees.length, 1);
@@ -1367,6 +2564,137 @@ test('hitld env: setup, port, lock, exec and cleanup through the command line', 
     status.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').held_by,
     'D-7',
   );
+
+  // Unlock (HITLD-1052): for another process the hold stays, named, and the message says how to
+  // go on without inviting a borrowed --pid; --force takes no --pid; --force ends it, logged; and
+  // unlocking a name that holds nothing is not a failure.
+  const holderPid = status.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').record
+    .pid;
+  const notMine = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    pid,
+  ]);
+  assert.equal(notMine.code, 1, notMine.out);
+  assert.equal(notMine.json.error, 'lock-held-elsewhere');
+  assert.equal(notMine.json.pid, holderPid);
+  assert.match(
+    notMine.json.message,
+    /if that process is yours, pass --pid \d+; to end someone else's hold use --force \(logged\)/,
+  );
+  const both = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--force',
+    '--pid',
+    String(holderPid),
+  ]);
+  assert.notEqual(both.code, 0);
+  assert.equal(both.json.error, 'usage');
+  assert.match(both.json.message, /--force takes no --pid/);
+  const stillHeld = await hitld(['env', 'status']);
+  assert.equal(
+    stillHeld.json.locks.find((/** @type {any} */ l) => l.resource === 'gpu').held_by,
+    'D-7',
+  );
+  const forced = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--force',
+  ]);
+  assert.equal(forced.code, 0, forced.out);
+  assert.deepEqual([forced.json.ok, forced.json.released], [true, true]);
+  const noop = await hitld(['env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(noop.code, 0, noop.out);
+  assert.deepEqual([noop.json.ok, noop.json.released, noop.json.held_by], [true, false, undefined]);
+  // Taken for the caller's parent (the default), and released with no --pid from a caller with
+  // that same parent; the same command run by a process with another parent is refused.
+  const retake = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(retake.code, 0, retake.out);
+  const bin = fileURLToPath(new URL('../bin/hitld.mjs', import.meta.url));
+  const otherParent = spawnSync(
+    process.execPath,
+    [bin, 'env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7'],
+    { cwd: repoRoot, env, encoding: 'utf8' },
+  );
+  assert.equal(otherParent.status, 1, otherParent.stdout + otherParent.stderr);
+  assert.equal(JSON.parse(otherParent.stdout).error, 'lock-held-elsewhere');
+  assert.equal(JSON.parse(otherParent.stdout).pid, holderPid);
+  const mine = await hitld(['env', 'unlock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.deepEqual([mine.code, mine.json.released], [0, true]);
+  // A caller whose identity cannot be read (as /proc hides another user's process): the CLI,
+  // run with its parent's /proc entry hidden, takes the lock with no identity, takes it again as
+  // a renewal rather than a conflict, and releases it by name. Linux only (the start tick).
+  if (existsSync(`/proc/${process.pid}/stat`)) {
+    const preload = fileURLToPath(new URL('./helpers/hide-identity.mjs', import.meta.url));
+    /** @param {string[]} argv */
+    const hiddenCli = (argv) => {
+      const r = spawnSync(process.execPath, ['--import', preload, bin, ...argv], {
+        cwd: repoRoot,
+        env: { ...env, HIDE_IDENTITY_PIDS: String(process.pid) },
+        encoding: 'utf8',
+      });
+      return { code: r.status, out: r.stdout + r.stderr, json: JSON.parse(r.stdout) };
+    };
+    const gpuLock = ['--resource', 'gpu', '--dispatch', 'D-7'];
+    const hiddenLock = hiddenCli(['env', 'lock', ...gpuLock]);
+    assert.equal(hiddenLock.code, 0, hiddenLock.out);
+    assert.equal(hiddenLock.json.renewed, false);
+    const unread = (await hitld(['env', 'status'])).json.locks.find(
+      (/** @type {any} */ l) => l.resource === 'gpu',
+    ).record;
+    assert.deepEqual([unread.pid, unread.start], [process.pid, null], 'held with no identity');
+    const hiddenAgain = hiddenCli(['env', 'lock', ...gpuLock]);
+    assert.equal(hiddenAgain.code, 0, hiddenAgain.out);
+    assert.equal(hiddenAgain.json.renewed, true);
+    const hiddenUnlock = hiddenCli(['env', 'unlock', ...gpuLock]);
+    assert.deepEqual([hiddenUnlock.code, hiddenUnlock.json.released], [0, true], hiddenUnlock.out);
+    assert.equal(
+      (await hitld(['env', 'status'])).json.locks.find(
+        (/** @type {any} */ l) => l.resource === 'gpu',
+      ).held_by,
+      null,
+    );
+  }
+  const relock = await hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', 'D-7']);
+  assert.equal(relock.code, 0, relock.out);
+  // Held for the very pid the release asks for, under another kind of identity (not verified, so
+  // live until its expiry): kept, and the message never suggests the --pid already given.
+  const gpuFile = readdirSync(xdg, { recursive: true, encoding: 'utf8' })
+    .map((f) => join(xdg, f))
+    .find((f) => f.endsWith('.lock') && JSON.parse(readFileSync(f, 'utf8')).resource === 'gpu');
+  assert.ok(gpuFile);
+  const held = JSON.parse(readFileSync(gpuFile, 'utf8'));
+  writeFileSync(gpuFile, JSON.stringify({ ...held, start: 'utc:another kind' }) + '\n');
+  const sameAsked = await hitld([
+    'env',
+    'unlock',
+    '--resource',
+    'gpu',
+    '--dispatch',
+    'D-7',
+    '--pid',
+    String(held.pid),
+  ]);
+  assert.equal(sameAsked.code, 1, sameAsked.out);
+  assert.equal(sameAsked.json.error, 'lock-held-elsewhere');
+  assert.equal(sameAsked.json.pid, held.pid);
+  assert.doesNotMatch(sameAsked.json.message, /pass --pid/);
+  assert.match(sameAsked.json.message, /--pid cannot release it; .* --force \(logged\)/);
+  writeFileSync(gpuFile, JSON.stringify(held) + '\n');
 
   // the executor's dispatch may run the declared task
   const exec = await asExecutor(['env', 'exec', 'publish'], 'D-7');
@@ -1639,4 +2967,454 @@ test('a holders file under its name before HITLD-82 (registry.json, with status)
   const reg = readRegistry(store);
   assert.equal(reg.worktrees['D-1'].state, 'setup-failed');
   assert.equal('status' in reg.worktrees['D-1'], false);
+});
+
+test('hitld env lock takes the capacity from the machine profile and a weight per holder', async () => {
+  const repoRoot = makeRepo();
+  mkdirSync(join(repoRoot, '.human-in-the-lead'));
+  writeFileSync(
+    join(repoRoot, '.human-in-the-lead', 'policy.json'),
+    JSON.stringify({ schema_version: 1, project: { id: 'cap-fixture', key: 'W' } }),
+    { mode: 0o600 },
+  );
+  git(['add', '-f', '.human-in-the-lead/policy.json'], repoRoot);
+  git(['commit', '-q', '-m', 'policy'], repoRoot);
+  const xdg = dir('xdg');
+  const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+  const machineDir = join(xdg, 'human-in-the-lead', '_machine');
+  mkdirSync(machineDir, { recursive: true });
+  writeFileSync(
+    join(machineDir, 'machine.json'),
+    JSON.stringify({ schema_version: 1, capacity: { gpu: 4 } }),
+    { mode: 0o600 },
+  );
+  /** @param {string[]} argv */
+  const hitld = async (argv) => {
+    let out = '';
+    const code = await main(argv, { out: (t) => (out += t), err: () => {}, cwd: repoRoot, env });
+    return { code, out, json: JSON.parse(out) };
+  };
+  const lock = (/** @type {string} */ d, /** @type {number} */ w) =>
+    hitld(['env', 'lock', '--resource', 'gpu', '--dispatch', d, '--weight', String(w)]);
+  const light = await lock('D-1', 1);
+  assert.equal(light.code, 0, light.out);
+  assert.equal(light.json.weight, 1);
+  const heavy = await lock('D-2', 3);
+  assert.equal(heavy.code, 0, heavy.out);
+  const full = await lock('D-3', 1);
+  assert.equal(full.code, 1, 'the profile gives gpu 4 units, all taken');
+  assert.equal(full.json.error, 'lock-held');
+  const status = (await hitld(['env', 'status'])).json.locks.find(
+    (/** @type {any} */ l) => l.resource === 'gpu',
+  );
+  assert.equal(status.capacity, 4);
+  assert.equal(status.used, 4);
+  // a resource the profile gives no capacity stays serial
+  const bench = await hitld(['env', 'lock', '--resource', 'benchmark', '--dispatch', 'D-1']);
+  assert.equal(bench.code, 0, bench.out);
+  assert.equal(bench.json.weight, undefined);
+  for (const [r, d] of [
+    ['gpu', 'D-1'],
+    ['gpu', 'D-2'],
+    ['benchmark', 'D-1'],
+  ]) {
+    assert.equal((await hitld(['env', 'unlock', '--resource', r, '--dispatch', d])).code, 0);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Git-ignored files .worktreeinclude lists (HITLD-743)
+
+const INCLUDED_SECRET = 'included-file-contents-must-never-be-printed';
+
+/**
+ * A repository whose .worktreeinclude lists an ignored file, an ignored directory, a tracked file,
+ * an untracked file git does not ignore and (where links to files are allowed) an ignored link to a
+ * file outside the repository.
+ */
+function makeIncludeRepo() {
+  const repoRoot = makeRepo();
+  writeFileSync(
+    join(repoRoot, '.gitignore'),
+    'setup.txt\nready.txt\nadopted.txt\n.env.local\nlocal/\nlinked.env\n',
+  );
+  writeFileSync(
+    join(repoRoot, '.worktreeinclude'),
+    '.env.local\nlocal/\nconfig.json\nloose.txt\nlinked.env\n',
+  );
+  writeFileSync(join(repoRoot, 'config.json'), '{"tracked":true}\n');
+  git(['add', '.gitignore', '.worktreeinclude', 'config.json'], repoRoot);
+  git(['commit', '-q', '-m', 'include list'], repoRoot);
+  writeFileSync(join(repoRoot, '.env.local'), `${INCLUDED_SECRET}\n`, { mode: 0o600 });
+  mkdirSync(join(repoRoot, 'local'));
+  writeFileSync(join(repoRoot, 'local', 'settings.json'), `{"k":"${INCLUDED_SECRET}"}\n`);
+  writeFileSync(join(repoRoot, 'loose.txt'), 'untracked and not ignored\n');
+  const outside = join(dir('outside'), 'outside.env');
+  writeFileSync(outside, `${INCLUDED_SECRET}\n`);
+  if (canLinkFiles) symlinkSync(outside, join(repoRoot, 'linked.env'));
+  return repoRoot;
+}
+
+test('setup copies the git-ignored files .worktreeinclude lists, and skips tracked, unignored and outside ones', async () => {
+  const repoRoot = makeIncludeRepo();
+  const { env, store } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-1', itemId: 'W-1' });
+  const setup = await env.runSetup({ holder: 'D-1' });
+  assert.ok(setup.ok);
+  const included = /** @type {import('../lib/env/include.mjs').IncludeResult} */ (setup.included);
+  assert.equal(included.listed, true);
+  assert.deepEqual(included.copied, ['.env.local', 'local/settings.json']);
+  const reasons = Object.fromEntries(included.skipped.map((s) => [s.path, s.reason]));
+  assert.equal(reasons['config.json'], 'tracked');
+  assert.equal(reasons['loose.txt'], 'not-ignored');
+  if (canLinkFiles) assert.equal(reasons['linked.env'], 'outside');
+  assert.equal(existsSync(join(lease.path, 'loose.txt')), false);
+  assert.equal(existsSync(join(lease.path, 'linked.env')), false);
+  assert.equal(readFileSync(join(lease.path, 'config.json'), 'utf8'), '{"tracked":true}\n');
+  assert.equal(
+    readFileSync(join(lease.path, '.env.local'), 'utf8'),
+    readFileSync(join(repoRoot, '.env.local'), 'utf8'),
+  );
+  if (!WIN) assert.equal(lstatSync(join(lease.path, '.env.local')).mode & 0o777, 0o600);
+  // The copies stay git-ignored, so nothing (cleanup's git add -A included) commits them.
+  assert.equal(git(['status', '--porcelain'], lease.path), '');
+  // Paths only: no contents in the result, the registry or the event log.
+  assert.equal(JSON.stringify(setup).includes(INCLUDED_SECRET), false);
+  for (const key of ['env/holders.json', 'env/events.jsonl']) {
+    assert.equal(readFileSync(join(store.root, key), 'utf8').includes(INCLUDED_SECRET), false);
+  }
+  // Removing the worktree saves uncommitted work to its branch; the copies are not in it.
+  const released = await env.releaseWorktree({ holder: 'D-1', result: 'abandoned' });
+  assert.equal(released.saved_uncommitted, false);
+  assert.equal(git(['log', '--format=%H', `main..${lease.branch}`], repoRoot), '');
+});
+
+test('setup never overwrites a file the worktree has, never writes through a link, and drops a copy the worktree does not ignore', async () => {
+  const repoRoot = makeIncludeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const path = join(dir('harness'), 'wt');
+  git(['worktree', 'add', '-q', '-b', 'harness/include', path, 'main'], repoRoot);
+  writeFileSync(join(path, '.env.local'), 'the harness copied this one already\n');
+  const elsewhere = dir('elsewhere');
+  dirLink(elsewhere, join(path, 'local'));
+  await env.adoptWorktree({ holder: 'D-2', path });
+  const included = /** @type {any} */ ((await env.runSetup({ holder: 'D-2' })).included);
+  const reasons = Object.fromEntries(
+    included.skipped.map((/** @type {any} */ s) => [s.path, s.reason]),
+  );
+  assert.deepEqual(included.copied, []);
+  assert.equal(reasons['.env.local'], 'exists');
+  assert.equal(reasons['local/settings.json'], 'unsafe-destination');
+  assert.equal(
+    readFileSync(join(path, '.env.local'), 'utf8'),
+    'the harness copied this one already\n',
+  );
+  assert.deepEqual(readdirSync(elsewhere), []);
+  rmSync(join(path, 'local'));
+  git(['worktree', 'remove', '--force', path], repoRoot);
+
+  // The primary checkout ignores .env.local only in its uncommitted .gitignore; a worktree cut
+  // from main does not, so the copy would be committable there and is removed.
+  const other = makeRepo();
+  writeFileSync(join(other, '.worktreeinclude'), '.env.local\n');
+  git(['add', '.worktreeinclude'], other);
+  git(['commit', '-q', '-m', 'include list'], other);
+  writeFileSync(join(other, '.gitignore'), 'setup.txt\nready.txt\nadopted.txt\n.env.local\n');
+  writeFileSync(join(other, '.env.local'), `${INCLUDED_SECRET}\n`);
+  const second = await makeEnv({ repoRoot: other });
+  const { lease } = await second.env.createWorktree({ holder: 'D-3', itemId: 'W-3' });
+  const dropped = /** @type {any} */ ((await second.env.runSetup({ holder: 'D-3' })).included);
+  assert.deepEqual(dropped.copied, []);
+  assert.deepEqual(dropped.skipped, [{ path: '.env.local', reason: 'not-ignored-in-worktree' }]);
+  assert.equal(existsSync(join(lease.path, '.env.local')), false);
+  await second.env.releaseWorktree({ holder: 'D-3', result: 'merged' });
+});
+
+test('hitld env setup copies the listed files and hitld env check names one that is missing, never its contents', async () => {
+  const repoRoot = makeIncludeRepo();
+  mkdirSync(join(repoRoot, '.human-in-the-lead'));
+  writeFileSync(
+    join(repoRoot, '.human-in-the-lead', 'policy.json'),
+    JSON.stringify({ schema_version: 1, project: { id: 'include-fixture', key: 'W' } }),
+    { mode: 0o600 },
+  );
+  git(['add', '-f', '.human-in-the-lead/policy.json'], repoRoot);
+  git(['commit', '-q', '-m', 'policy'], repoRoot);
+  const xdg = dir('xdg');
+  const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+  /** @param {string[]} argv @param {string} [cwd] */
+  const hitld = async (argv, cwd = repoRoot) => {
+    let out = '';
+    const code = await main(argv, { out: (t) => (out += t), err: () => {}, cwd, env });
+    return { code, out, json: JSON.parse(out) };
+  };
+  const setup = await hitld(['env', 'setup', '--dispatch', 'D-1', '--item', 'W-1']);
+  assert.equal(setup.code, 0, setup.out);
+  assert.deepEqual(setup.json.setup.included.copied, ['.env.local', 'local/settings.json']);
+  assert.equal(setup.out.includes(INCLUDED_SECRET), false);
+  const wt = setup.json.path;
+
+  const whole = await hitld(['env', 'check', '--dispatch', 'D-1']);
+  assert.equal(whole.code, 0, whole.out);
+  assert.deepEqual(whole.json.include.missing, []);
+
+  rmSync(join(wt, 'local', 'settings.json'));
+  for (const [argv, cwd] of [
+    [['env', 'check', '--dispatch', 'D-1'], repoRoot],
+    [['env', 'check'], join(wt, 'local')],
+  ]) {
+    const check = await hitld(/** @type {string[]} */ (argv), /** @type {string} */ (cwd));
+    assert.equal(check.code, 1, check.out);
+    assert.equal(check.json.error, 'include-missing');
+    assert.deepEqual(check.json.include.missing, ['local/settings.json']);
+    assert.match(check.json.message, /local\/settings\.json/);
+    assert.equal(check.out.includes(INCLUDED_SECRET), false);
+  }
+  // The primary checkout has every file it lists.
+  assert.equal((await hitld(['env', 'check'])).code, 0);
+  assert.equal((await hitld(['env', 'check', '--dispatch', 'D-9'])).json.error, 'no-worktree');
+  assert.equal(
+    (await hitld(['env', 'cleanup', '--dispatch', 'D-1', '--result', 'merged'])).code,
+    0,
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Templates .worktreeinclude marks, rendered with the leased port (HITLD-744)
+
+const OWNER_SECRET = 'owner-only-entry-must-never-reach-a-worktree';
+const MAIN_PORT = '3999';
+
+const LAUNCH_TEMPLATE = `{
+  "port": \${HITLD_PORT},
+  "cwd": "\${workspaceFolder}",
+  // hitld:owner-only-begin
+  "token": "${OWNER_SECRET}",
+  "debugPort": \${HITLD_DEBUG_PORT},
+  // hitld:owner-only-end
+  "url": "http://localhost:\${HITLD_PORT}/"
+}
+`;
+const launchFor = (/** @type {number} */ port) => `{
+  "port": ${port},
+  "cwd": "\${workspaceFolder}",
+  "url": "http://localhost:${port}/"
+}
+`;
+
+/**
+ * A repository whose .worktreeinclude marks a tracked template for .vscode/launch.json and also
+ * lists .vscode/ plainly, while the primary checkout has its own launch.json with its own port and
+ * an owner-only token.
+ */
+function makeTemplateRepo() {
+  const repoRoot = makeRepo();
+  writeFileSync(
+    join(repoRoot, '.gitignore'),
+    'setup.txt\nready.txt\nadopted.txt\n.vscode/launch.json\n.env.local\n',
+  );
+  writeFileSync(
+    join(repoRoot, '.worktreeinclude'),
+    '.env.local\n.vscode/\n# hitld:template .vscode/launch.json.template\n',
+  );
+  mkdirSync(join(repoRoot, '.vscode'));
+  writeFileSync(join(repoRoot, '.vscode', 'launch.json.template'), LAUNCH_TEMPLATE);
+  git(['add', '.'], repoRoot);
+  git(['commit', '-q', '-m', 'template'], repoRoot);
+  writeFileSync(
+    join(repoRoot, '.vscode', 'launch.json'),
+    `{"port": ${MAIN_PORT}, "token": "${OWNER_SECRET}"}\n`,
+  );
+  writeFileSync(join(repoRoot, '.env.local'), `${INCLUDED_SECRET}\n`);
+  return repoRoot;
+}
+
+test('a template renders only HITLD placeholders, drops owner-only lines, and fails on a missing value or an unbalanced block', () => {
+  const values = { HITLD_PORT: '4123' };
+  const ok = renderTemplate(LAUNCH_TEMPLATE, values);
+  assert.deepEqual(ok, { ok: true, text: launchFor(4123) });
+  assert.deepEqual(renderTemplate('a: 1 # hitld:owner-only\nb: ${HITLD_PORT}', values), {
+    ok: true,
+    text: 'b: 4123',
+  });
+  const missing = renderTemplate('host: ${HITLD_HOST}\nport: ${HITLD_PORT}\n', values);
+  assert.deepEqual(missing, {
+    ok: false,
+    reason: 'missing-value',
+    detail: 'no value for HITLD_HOST',
+  });
+  const noPort = renderTemplate('port: ${HITLD_PORT}\n', {});
+  assert.equal(noPort.ok, false);
+  assert.match(
+    /** @type {any} */ (noPort).detail,
+    /HITLD_PORT \(the worktree has no leased port\)/,
+  );
+  for (const [text, reason] of [
+    [`x\n# hitld:owner-only-begin\n${OWNER_SECRET}\n`, 'owner-only-unclosed'],
+    [`x\n# hitld:owner-only-end\n`, 'owner-only-unopened'],
+    [`# hitld:owner-only-begin\n# hitld:owner-only-begin\n${OWNER_SECRET}\n`, 'owner-only-nested'],
+  ]) {
+    const out = renderTemplate(text, values);
+    assert.equal(out.ok, false);
+    assert.equal(/** @type {any} */ (out).reason, reason);
+    assert.equal(JSON.stringify(out).includes(OWNER_SECRET), false);
+  }
+});
+
+test("setup renders a marked template with the leased port, leaves out owner-only entries, and never copies the primary checkout's own file", async () => {
+  const repoRoot = makeTemplateRepo();
+  const { env, store } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-1', itemId: 'W-1' });
+  const setup = await env.runSetup({ holder: 'D-1' });
+  assert.ok(setup.ok);
+  const port = Object.values(env.registry().ports).find((p) => p.holder === 'D-1')?.port;
+  assert.equal(typeof port, 'number');
+  const templates = /** @type {import('../lib/env/include.mjs').TemplateResult} */ (
+    setup.templates
+  );
+  assert.deepEqual(templates, { rendered: ['.vscode/launch.json'], failed: [], skipped: [], port });
+  const launch = readFileSync(join(lease.path, '.vscode', 'launch.json'), 'utf8');
+  assert.equal(launch, launchFor(/** @type {number} */ (port)));
+  assert.equal(launch.includes(MAIN_PORT), false);
+  assert.equal(launch.includes(OWNER_SECRET), false);
+  // The plain list (.vscode/) still copies, but never the file a template renders.
+  assert.deepEqual(/** @type {any} */ (setup.included).copied, ['.env.local']);
+  // A server leased later gets the same port; the rendered file stays ignored and uncommitted.
+  assert.equal((await env.leasePort({ holder: 'D-1' })).lease.port, port);
+  assert.equal(git(['status', '--porcelain'], lease.path), '');
+  // Paths only: no rendered text in the result, the registry or the event log.
+  assert.equal(JSON.stringify(setup).includes(OWNER_SECRET), false);
+  for (const key of ['env/holders.json', 'env/events.jsonl']) {
+    const text = readFileSync(join(store.root, key), 'utf8');
+    assert.equal(text.includes(OWNER_SECRET), false);
+    assert.equal(text.includes('localhost'), false);
+  }
+  // A second setup leaves the rendered file as it is.
+  const again = await env.runSetup({ holder: 'D-1' });
+  assert.deepEqual(/** @type {any} */ (again.templates).skipped, [
+    { path: '.vscode/launch.json', reason: 'exists' },
+  ]);
+  await env.releaseWorktree({ holder: 'D-1', result: 'merged' });
+  await env.releasePort({ holder: 'D-1' });
+});
+
+test('setup records a template that does not render and drops a rendered file the worktree would not ignore', async () => {
+  const repoRoot = makeRepo();
+  writeFileSync(
+    join(repoRoot, '.worktreeinclude'),
+    [
+      '#hitld:template app.env.template',
+      '#hitld:template served.env.template',
+      '#hitld:template gone.conf.template',
+      '#hitld:template ../escape.template',
+      '#hitld:template no-suffix.conf',
+      '',
+    ].join('\n'),
+  );
+  writeFileSync(join(repoRoot, '.gitignore'), 'setup.txt\nready.txt\nadopted.txt\napp.env\n');
+  writeFileSync(join(repoRoot, 'app.env.template'), 'HOST=${HITLD_HOST}\nPORT=${HITLD_PORT}\n');
+  writeFileSync(join(repoRoot, 'served.env.template'), 'PORT=${HITLD_PORT}\n');
+  git(['add', '.'], repoRoot);
+  git(['commit', '-q', '-m', 'templates'], repoRoot);
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-4', itemId: 'W-4' });
+  const setup = await env.runSetup({ holder: 'D-4' });
+  assert.ok(setup.ok, 'a template that fails does not fail setup');
+  const templates = /** @type {import('../lib/env/include.mjs').TemplateResult} */ (
+    setup.templates
+  );
+  assert.deepEqual(templates.rendered, []);
+  assert.deepEqual(
+    templates.failed.map((f) => [f.template, f.reason]),
+    [
+      ['app.env.template', 'missing-value'],
+      ['gone.conf.template', 'template-missing'],
+      ['../escape.template', 'bad-template-path'],
+      ['no-suffix.conf', 'bad-template-path'],
+    ],
+  );
+  assert.match(templates.failed[0].detail, /HITLD_HOST/);
+  // served.env renders but nothing ignores it in the worktree, so it is removed, as a copy is.
+  assert.deepEqual(templates.skipped, [{ path: 'served.env', reason: 'not-ignored-in-worktree' }]);
+  for (const f of ['app.env', 'served.env', 'gone.conf']) {
+    assert.equal(existsSync(join(lease.path, f)), false, f);
+  }
+  assert.equal(existsSync(join(dirname(lease.path), 'escape')), false);
+  assert.equal(git(['status', '--porcelain'], lease.path), '');
+  await env.releaseWorktree({ holder: 'D-4', result: 'merged' });
+  await env.releasePort({ holder: 'D-4' });
+});
+
+test('hitld env setup renders a template and hitld env check reports one that does not render, never its contents', async () => {
+  const repoRoot = makeTemplateRepo();
+  mkdirSync(join(repoRoot, '.human-in-the-lead'));
+  writeFileSync(
+    join(repoRoot, '.human-in-the-lead', 'policy.json'),
+    JSON.stringify({
+      schema_version: 1,
+      project: { id: 'template-fixture', key: 'W' },
+      env: { port_range: await freeRange(5) },
+    }),
+    { mode: 0o600 },
+  );
+  git(['add', '-f', '.human-in-the-lead/policy.json'], repoRoot);
+  git(['commit', '-q', '-m', 'policy'], repoRoot);
+  const xdg = dir('xdg');
+  const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+  /** @param {string[]} argv @param {string} [cwd] */
+  const hitld = async (argv, cwd = repoRoot) => {
+    let out = '';
+    const code = await main(argv, { out: (t) => (out += t), err: () => {}, cwd, env });
+    return { code, out, json: JSON.parse(out) };
+  };
+  const setup = await hitld(['env', 'setup', '--dispatch', 'D-1', '--item', 'W-1']);
+  assert.equal(setup.code, 0, setup.out);
+  assert.deepEqual(setup.json.setup.templates.rendered, ['.vscode/launch.json']);
+  const port = setup.json.setup.templates.port;
+  for (const secret of [OWNER_SECRET, INCLUDED_SECRET, 'localhost']) {
+    assert.equal(setup.out.includes(secret), false, secret);
+  }
+  const wt = setup.json.path;
+  assert.equal(readFileSync(join(wt, '.vscode', 'launch.json'), 'utf8'), launchFor(port));
+
+  for (const [argv, cwd] of [
+    [['env', 'check', '--dispatch', 'D-1'], repoRoot],
+    [['env', 'check'], wt],
+  ]) {
+    const check = await hitld(/** @type {string[]} */ (argv), /** @type {string} */ (cwd));
+    assert.equal(check.code, 0, check.out);
+    assert.equal(check.json.templates.port, port);
+  }
+
+  rmSync(join(wt, '.vscode', 'launch.json'));
+  const gone = await hitld(['env', 'check', '--dispatch', 'D-1']);
+  assert.equal(gone.code, 1, gone.out);
+  assert.equal(gone.json.error, 'include-missing');
+  assert.deepEqual(gone.json.templates.missing, ['.vscode/launch.json']);
+
+  // The template now names a placeholder with no value: check names it, never the text.
+  overwrite(
+    join(repoRoot, '.vscode', 'launch.json.template'),
+    LAUNCH_TEMPLATE.replace('"cwd"', '"host": "${HITLD_HOST}", "cwd"'),
+  );
+  const broken = await hitld(['env', 'check'], wt);
+  assert.equal(broken.code, 1, broken.out);
+  assert.equal(broken.json.error, 'include-missing');
+  assert.deepEqual(
+    broken.json.templates.failed.map((/** @type {any} */ f) => [f.template, f.reason]),
+    [['.vscode/launch.json.template', 'missing-value']],
+  );
+  assert.match(
+    broken.json.message,
+    /\.vscode\/launch\.json\.template \(missing-value: no value for HITLD_HOST\)/,
+  );
+  for (const secret of [OWNER_SECRET, 'localhost', 'workspaceFolder']) {
+    assert.equal(broken.out.includes(secret), false, secret);
+  }
+  // The primary checkout's own files are the owner's: check does not render there.
+  assert.equal((await hitld(['env', 'check'])).code, 0);
+  assert.equal(
+    (await hitld(['env', 'cleanup', '--dispatch', 'D-1', '--result', 'merged'])).code,
+    0,
+  );
 });

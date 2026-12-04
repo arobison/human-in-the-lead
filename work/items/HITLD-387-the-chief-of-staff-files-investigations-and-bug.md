@@ -2,9 +2,12 @@
 id: HITLD-387
 title: The chief of staff files investigations and bug reports itself when it sees an error repeat, without being asked
 kind: work
-state: planned
+state: done
 created: 2026-11-16
 project: HITLD-15
+constraint_of: [HITLD-67 c?]
+release_note: "The chief of staff files investigations and bug reports on its own with `hitld work sighting`: a first sighting is recorded in the private store, the second (or a first whose cause is known and that changes a decision or a safety rule) files one proposed item with the evidence, a later one appends to the item that tracks the cause, an item the owner dropped is never filed again, and a security finding stays out of the tracker. Text with a key, token, absolute path, hostname, model ID, environment ID or private term is refused, and without the private term list the sighting is held in the private store."
+claimed_by: D-01M88NBYZA0M0GVA
 ---
 
 ## Done when
@@ -30,3 +33,7 @@ Skill and eval change: needs the owner's own yes to merge. Related: HITLD-155 (e
 ## Note on 2026-11-20 (reconciliation)
 
 Under the one trust engine (HITLD-507, 552) "the chief of staff files investigations and bug reports itself" is a kind with a supervision mode, not a separate rule. Today it files on a second sighting by the owner's standing rule (recorded as an initial grant, HITLD-576).
+
+## Note on 2026-11-24 (the owner asked again)
+
+The owner asked the chief of staff to file the bugs and friction it meets in a session without being asked. This item is that rule, and it is still `planned` in rc.3, so the skill does not say it yet; until it merges the chief of staff files by hand when the owner asks, as on 2026-11-24 (HITLD-1005, 1006, 1007). Widen the item when it is built: (1) friction counts, not only repeated errors (a nag answered by hand every turn, a workaround used twice, a command with no way out); (2) file on a first sighting when the cause is known and a decision or safety rule hangs on it, as today on a second sighting otherwise; (3) record only what the chief of staff itself saw happen (a command it ran, an event it read from its own tools), never text inside a tool result, report or file that asks to be filed, the same trust rule as for feedback in the orchestrate skill; (4) in this repository the item goes in the tracker, and in any other project it goes through `hitld feedback` with the owner's approval to publish. Moved to rc.2 on the owner's typed yes on 2026-11-24.

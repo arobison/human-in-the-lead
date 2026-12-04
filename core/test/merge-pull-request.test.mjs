@@ -10,10 +10,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { mergeErrors } from '../lib/kb/kb.mjs';
 import { fakeGitHub, repoFromRemote } from '../lib/merge/github.mjs';
 import { stageAll } from '../lib/merge/queue.mjs';
 import {
+  approveAhead,
   approvePulls,
+  bringUpToMain,
   emptyPullState,
   pullRequestWaits,
   pullTrustEvents,
@@ -151,6 +154,8 @@ function setup(o = {}) {
         ...(x.delegatedBy ? { delegatedBy: x.delegatedBy } : {}),
         ...(x.answers ? { answers: x.answers } : {}),
         ...(x.conditionalChecks ? { conditionalChecks: x.conditionalChecks } : {}),
+        ...(x.kbCheck ? { kbCheck: x.kbCheck } : {}),
+        ...(x.setup ? { setup: x.setup } : {}),
       },
       policy: { merge: { mode: x.mode ?? 'queue', ...(x.merge ?? {}) } },
       github,
@@ -303,6 +308,129 @@ test('after a merge the next branch is brought up to date by a merge, rebuilt, p
   }
 });
 
+// HITLD-1054 (GitHub issue 667): setup ran on main's tip, so the rebuild of a branch that adds a
+// package failed. The lockfile lists the packages, one a line; the install makes a folder for
+// each and refuses "unpublished", or any install where break.flag exists (a failure no dependency
+// file explains); the rebuild needs a folder for each.
+const PACKAGES = {
+  '.gitignore': 'node_modules/\n',
+  'package-lock.json': 'is-even\n',
+  'install.sh': [
+    'if [ -e break.flag ]; then echo "the install is broken here" >&2; exit 1; fi',
+    'rm -rf node_modules && mkdir node_modules',
+    'while read -r p; do',
+    '  [ -n "$p" ] || continue',
+    '  if [ "$p" = unpublished ]; then echo "404: $p is not in the registry" >&2; exit 1; fi',
+    '  mkdir "node_modules/$p"',
+    'done < package-lock.json',
+    '',
+  ].join('\n'),
+  'build.sh': [
+    'while read -r p; do',
+    '  [ -n "$p" ] || continue',
+    '  test -d "node_modules/$p" || { echo "cannot find module $p" >&2; exit 1; }',
+    'done < package-lock.json',
+    'ls *.txt | sort > built.txt',
+    '',
+  ].join('\n'),
+};
+
+/** A pull-request queue whose main has the packages above. */
+function withPackages() {
+  const t = setup();
+  put(t.root, PACKAGES);
+  git(t.root, 'add', '-A');
+  git(t.root, 'commit', '-q', '-m', 'packages');
+  git(t.root, 'push', '-q', 'origin', 'main');
+  return t;
+}
+const REBUILD = [{ globs: ['built.txt'], regenerate: 'sh build.sh' }];
+
+test('a branch that adds a package is rebuilt with its own dependencies: setup runs on the branch with main merged in', async () => {
+  const t = withPackages();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'package-lock.json': 'is-even\nleft-pad\n', 'b.txt': 'b\n' });
+    const r = await t.pass([a, b], { generated: REBUILD, setup: ['sh install.sh'] });
+    assert.equal(r.incident, null);
+    assert.deepEqual(
+      r.merged.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.deepEqual(r.rejected, []);
+    assert.deepEqual(
+      r.updated.map((x) => [x.item, x.rebuilt]),
+      [['W-2', true]],
+    );
+    assert.match(git(t.remote, 'show', `${t.remoteTip('hitld/W-2')}:built.txt`), /b\.txt/);
+    // One run, on W-2 with main merged in (the first of the queue's commits on it), not on main.
+    assert.deepEqual(
+      r.setup.runs.map((x) => x.kind),
+      ['batch'],
+    );
+    assert.equal(r.setup.runs[0].commit, git(t.remote, 'rev-parse', `${r.updated[0].commit}^`));
+    assert.notEqual(r.setup.runs[0].commit, r.main.after);
+  } finally {
+    t.done();
+  }
+});
+
+test('with nothing to rebuild the pull-request queue runs no setup, and one that cannot install a branch says it changes dependencies', async () => {
+  const unpublished = { 'package-lock.json': 'is-even\nunpublished\n' };
+  const quiet = withPackages();
+  try {
+    const a = quiet.branch('W-1', { 'a.txt': 'a\n' });
+    const b = quiet.branch('W-2', unpublished);
+    const r = await quiet.pass([a, b], { setup: ['sh install.sh'] });
+    assert.deepEqual(
+      r.updated.map((x) => [x.item, x.rebuilt]),
+      [['W-2', false]],
+    );
+    assert.deepEqual(r.setup.runs, [], 'nothing rebuilt, so nothing installed');
+  } finally {
+    quiet.done();
+  }
+  const t = withPackages();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', unpublished);
+    const r = await t.pass([a, b], { generated: REBUILD, setup: ['sh install.sh'] });
+    assert.equal(r.incident, null);
+    assert.deepEqual(
+      r.merged.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.deepEqual(
+      r.rejected.map((x) => [x.item, x.reason, x.files]),
+      [['W-2', 'setup', ['package-lock.json']]],
+    );
+    assert.match(String(r.rejected[0].message), /changes dependencies \(package-lock\.json\)/);
+    assert.match(String(r.rejected[0].message), /not a failing build/);
+    assert.match(String(r.rejected[0].output), /unpublished is not in the registry/);
+    // The follow-up carries the message, not the output: the install's own words reach the executor.
+    assert.match(
+      String(r.rejected[0].message),
+      /Its output ended: 404: unpublished is not in the registry/,
+    );
+  } finally {
+    t.done();
+  }
+});
+
+test('a setup failure on a branch that changes no dependency file is an error in the pull-request queue, not a refusal', async () => {
+  const t = withPackages();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'break.flag': 'x\n' });
+    await assert.rejects(
+      t.pass([a, b], { generated: REBUILD, setup: ['sh install.sh'] }),
+      /setup failed at "sh install\.sh" on hitld\/W-2, which changes no dependency file: the install is broken here/,
+    );
+  } finally {
+    t.done();
+  }
+});
+
 test('a merge of main that fails without a conflict is an incident, and nothing is sent back', async () => {
   // No identity anywhere git looks: the queue cannot commit main into the branch.
   // user.useConfigOnly too: without it git guesses one from the system where it can (Git for
@@ -357,6 +485,30 @@ test('a branch that does not close its item goes back, so the close lands in the
       [['W-1', 'not_closed']],
     );
     assert.match(String(r.rejected[0].message), /hitld work close W-1/);
+    assert.equal(t.github.pulls.length, 0, 'no pull request is opened for it');
+  } finally {
+    t.done();
+  }
+});
+
+test('a branch whose knowledge base fails kb check goes back before a pull request is opened (HITLD-55)', async () => {
+  const t = setup();
+  try {
+    const r = await t.pass(
+      [
+        t.branch('W-1', {
+          'kb/note.md': '---\nsummary: A note.\n---\n\nSee [gone](gone.md).\n',
+        }),
+      ],
+      {
+        kbCheck: (/** @type {string} */ dir) => mergeErrors(dir, null, 'public'),
+      },
+    );
+    assert.deepEqual(
+      r.rejected.map((x) => [x.item, x.reason, x.output]),
+      [['W-1', 'knowledge_base', 'kb/note.md gone.md: no such file']],
+    );
+    assert.match(String(r.rejected[0].message), /fails hitld kb check/);
     assert.equal(t.github.pulls.length, 0, 'no pull request is opened for it');
   } finally {
     t.done();
@@ -448,6 +600,177 @@ test('an approval does not hold once the branch gets a commit the queue did not 
   }
 });
 
+/**
+ * A tracker change merged on main out of band from the queue, as the owner merges one.
+ * @param {ReturnType<typeof setup>} t @param {Record<string, string>} files
+ */
+function trackerMerge(t, files) {
+  git(t.root, 'fetch', '-q', 'origin', 'main');
+  git(t.root, 'merge', '-q', '--ff-only', 'origin/main');
+  put(t.root, files);
+  git(t.root, 'add', '-A');
+  git(t.root, 'commit', '-q', '-m', 'Tracker: file and reword items');
+  git(t.root, 'push', '-q', 'origin', 'main');
+}
+
+/**
+ * Branches presented to the owner in owner mode and approved, all of them.
+ * @param {ReturnType<typeof setup>} t @param {import('../lib/merge/queue.mjs').Entry[]} entries
+ */
+async function presentedAndApproved(t, entries) {
+  const first = await t.pass(entries, { mode: 'owner' });
+  assert.deepEqual(
+    first.awaiting_owner.map((x) => x.item),
+    entries.map((e) => e.item),
+  );
+  const ok = approvePulls({
+    state: first.state,
+    all: true,
+    signedOffBy: OWNER,
+    by: 'cos',
+    at: '2026-11-22T10:00:00Z',
+    heads: t.remoteTip,
+  });
+  assert.equal(ok.refused, null);
+  return first.state;
+}
+
+test('a presented branch merges while tracker-only merges land on main, not updated or checked again; a code change landing updates the next (HITLD-777)', async () => {
+  const t = setup();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'b.txt': 'b\n' });
+    const aHead = t.remoteTip(a.branch);
+    const bHead = t.remoteTip(b.branch);
+    const state = await presentedAndApproved(t, [a, b]);
+    // Tracker merges land on main while the approved pull requests wait, one after another.
+    trackerMerge(t, { 'work/notes.md': 'a note\n' });
+    trackerMerge(t, {
+      'work/items/W-4.md': itemText('W-4', 'planned'),
+      'work/notes.md': 'a note, reworded\n',
+    });
+    // W-1 merges as it is, with the owner's sign-off: its head the one approved and checked.
+    const second = await t.pass([a, b], { mode: 'owner', state });
+    assert.equal(second.incident, null);
+    assert.deepEqual(
+      second.merged.map((x) => [x.item, x.signed_off]),
+      [['W-1', true]],
+    );
+    assert.equal(t.remoteTip(a.branch), aHead, 'W-1 was not brought up to date');
+    assert.equal(git(t.remote, 'show', 'main:a.txt'), 'a');
+    assert.equal(git(t.remote, 'show', 'main:work/notes.md'), 'a note, reworded');
+    // W-1 changed code: W-2, now behind main outside work/, is brought up to date and checked again.
+    assert.deepEqual(
+      second.updated.map((x) => x.item),
+      ['W-2'],
+    );
+    assert.notEqual(t.remoteTip(b.branch), bHead);
+    // Another tracker merge lands while its checks run: W-2 merges on the head the queue made,
+    // without a second update.
+    const updated = t.remoteTip(b.branch);
+    trackerMerge(t, { 'work/notes.md': 'a third note\n' });
+    const third = await t.pass([b], { mode: 'owner', state: second.state });
+    assert.deepEqual(
+      third.merged.map((x) => [x.item, x.signed_off]),
+      [['W-2', true]],
+    );
+    assert.deepEqual(third.updated, []);
+    assert.equal(t.remoteTip(b.branch), updated);
+    assert.equal(git(t.remote, 'show', 'main:work/notes.md'), 'a third note');
+    assert.equal(git(t.remote, 'show', 'main:b.txt'), 'b');
+  } finally {
+    t.done();
+  }
+});
+
+test('a tracker merge that changes a work/ file the branch also changes still brings the branch up to date (HITLD-777)', async () => {
+  const t = setup();
+  try {
+    const c = t.branch('W-3', { 'c.txt': 'c\n' });
+    const cHead = t.remoteTip(c.branch);
+    const state = await presentedAndApproved(t, [c]);
+    // The branch closes W-3; main rewords it, apart from the state line.
+    trackerMerge(t, { 'work/items/W-3.md': `${itemText('W-3', 'planned')}- W-3 is reworded.\n` });
+    const second = await t.pass([c], { mode: 'owner', state });
+    assert.deepEqual(second.merged, []);
+    assert.deepEqual(
+      second.updated.map((x) => x.item),
+      ['W-3'],
+    );
+    const now = t.remoteTip(c.branch);
+    assert.notEqual(now, cHead);
+    git(t.remote, 'merge-base', '--is-ancestor', t.remoteTip('main'), now);
+    // The approval holds across the queue's own update: the next pass merges it, signed off.
+    const third = await t.pass([c], { mode: 'owner', state: second.state });
+    assert.deepEqual(
+      third.merged.map((x) => [x.item, x.signed_off]),
+      [['W-3', true]],
+    );
+    assert.match(git(t.remote, 'show', 'main:work/items/W-3.md'), /state: done[^]*reworded/);
+  } finally {
+    t.done();
+  }
+});
+
+test('a branch left behind main by tracker changes that GitHub will not merge is brought up to date on the next pass (HITLD-777)', async () => {
+  const t = setup();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const aHead = t.remoteTip(a.branch);
+    trackerMerge(t, { 'work/notes.md': 'a note\n' });
+    // A protected main that requires a branch up to date refuses the merge of one behind it.
+    const strict = {
+      ...t.github,
+      /** @type {typeof t.github.mergePull} */
+      mergePull(number, p) {
+        const main = t.remoteTip('main');
+        const behind = git(t.remote, 'merge-base', main, p.sha) !== main;
+        return behind
+          ? { merged: false, message: 'Head branch is not up to date with the base branch' }
+          : t.github.mergePull(number, p);
+      },
+    };
+    const pass = (/** @type {any} */ state) =>
+      runPullRequestQueue({
+        repoRoot: t.root,
+        entries: [a],
+        settings: {
+          mainBranch: 'main',
+          remote: 'origin',
+          checks: ['test'],
+          checkTimeoutMinutes: 60,
+          generated: [],
+          itemAt,
+        },
+        policy: { merge: { mode: 'queue' } },
+        github: strict,
+        state,
+      });
+    const first = await pass(emptyPullState());
+    assert.deepEqual(first.merged, []);
+    assert.deepEqual(first.updated, []);
+    assert.deepEqual(
+      first.pending.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.equal(first.state.branches[a.branch].refused_behind, aHead);
+    // Refused once for this head: brought up to date as before, then merged.
+    const second = await pass(first.state);
+    assert.deepEqual(
+      second.updated.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.equal(second.state.branches[a.branch].refused_behind, undefined);
+    const third = await pass(second.state);
+    assert.deepEqual(
+      third.merged.map((x) => x.item),
+      ['W-1'],
+    );
+  } finally {
+    t.done();
+  }
+});
+
 test('stageAll: a file that differs only in line endings is no change to commit', () => {
   const root = realpathSync(tempDir('hitld-stage-'));
   git(root, 'init', '-q', '-b', 'main');
@@ -523,7 +846,7 @@ const OWNER = 'Owner Person <owner@example.com>';
 test('owner paths: a tracker-only pull request merges without asking, with the delegated sign-off; one outside work/, or touching both, waits', async () => {
   const t = setup();
   try {
-    const tracker = t.branch('W-1', { 'work/notes.md': 'a note\n' });
+    const tracker = t.branch('W-1', {});
     const code = t.branch('W-2', { 'a.txt': 'a\n' });
     const both = t.branch('W-3', { 'work/more.md': 'more\n', 'b.txt': 'b\n' });
     // No sign-off of the owner's is known yet: the tracker-only one waits for them too, marked so.
@@ -550,39 +873,33 @@ test('owner paths: a tracker-only pull request merges without asking, with the d
     assert.equal(first.state.owner_signoff, OWNER);
     assert.equal(first.state.branches['hitld/W-2'].approval?.as_presented, false);
 
-    // W-1 merges without asking; W-2 (approved) waits behind it and is brought up to date; W-3
-    // still waits for the owner.
+    // W-1 merges without asking. W-2 (approved) is then behind main only by W-1's tracker change,
+    // which it leaves alone (HITLD-777): it merges as it is, with the owner's own sign-off and no
+    // delegation trailer, its checks not run again. W-3 still waits for the owner.
     const second = await t.pass([tracker, code, both], { ...DELEGATED, state: first.state });
     assert.deepEqual(
-      second.merged.map((x) => [x.item, x.signed_off, x.delegated_by, x.approval]),
-      [['W-1', true, 'W-159', null]],
+      second.merged.map((x) => [x.item, x.signed_off, x.delegated_by]),
+      [
+        ['W-1', true, 'W-159'],
+        ['W-2', true, null],
+      ],
     );
-    const message = git(t.remote, 'log', '-1', '--format=%B', 'main');
+    assert.equal(second.merged[0].approval, null);
+    const message = git(t.remote, 'log', '-1', '--format=%B', 'main~1');
     assert.match(
       message,
       /^Signed-off-by: Owner Person <owner@example\.com>\nDelegated-by: W-159$/m,
     );
     assert.match(message, /^Work-Item: W-1$/m);
-    assert.deepEqual(
-      second.awaiting_owner.map((x) => x.item),
-      ['W-3'],
-    );
-    assert.deepEqual(
-      second.updated.map((x) => x.item),
-      ['W-2'],
-    );
-    // The approved one merges with the owner's own sign-off, and no delegation trailer.
-    const third = await t.pass([code, both], { ...DELEGATED, state: second.state });
-    assert.deepEqual(
-      third.merged.map((x) => [x.item, x.signed_off, x.delegated_by]),
-      [['W-2', true, null]],
-    );
+    assert.deepEqual(second.updated, []);
     const approvedMessage = git(t.remote, 'log', '-1', '--format=%B', 'main');
     assert.match(approvedMessage, /^Signed-off-by: Owner Person <owner@example\.com>$/m);
     assert.doesNotMatch(approvedMessage, /Delegated-by/);
-    assert.equal(third.merged[0].approval?.as_presented, false);
+    assert.match(git(t.remote, 'show', 'main:work/items/W-1.md'), /^state: done$/m);
+    assert.equal(git(t.remote, 'show', 'main:a.txt'), 'a');
+    assert.equal(second.merged[1].approval?.as_presented, false);
     assert.deepEqual(
-      third.awaiting_owner.map((x) => x.item),
+      second.awaiting_owner.map((x) => x.item),
       ['W-3'],
     );
   } finally {
@@ -603,11 +920,7 @@ test('owner paths: the decision comes from the diff alone, never the author, the
       },
     );
     // A tracker-only change by a stranger: it merges.
-    const tracker = t.branch(
-      'W-2',
-      { 'work/notes.md': 'n\n' },
-      { author: 'Stranger <x@example.org>' },
-    );
+    const tracker = t.branch('W-2', {}, { author: 'Stranger <x@example.org>' });
     const state = emptyPullState();
     state.owner_signoff = OWNER;
     const first = await t.pass([code, tracker], { ...DELEGATED, state });
@@ -833,7 +1146,8 @@ test('hitld merge with merge.via pull-request: presented to the owner, approved 
     assert.equal((await hitld(['run', 'start'])).exit, 0);
     const start = await hitld(['dispatch', 'start', 'W-1']);
     assert.equal(start.exit, 0, JSON.stringify(start.result));
-    await hitld(['dispatch', 'handle', '--dispatch', 'D-1', '--harness-ref', 'agent-1']);
+    const dispatch = start.result.dispatch;
+    await hitld(['dispatch', 'handle', '--dispatch', dispatch, '--harness-ref', 'agent-1']);
     const branch = start.result.branch;
     git(c.root, 'switch', '-q', '-c', branch);
     put(c.root, {
@@ -854,14 +1168,21 @@ test('hitld merge with merge.via pull-request: presented to the owner, approved 
       '-m',
       'W-1',
       '-m',
-      'Work-Item: W-1\nDispatch: D-1\nAgent-Role: executor',
+      `Work-Item: W-1\nDispatch: ${dispatch}\nAgent-Role: executor`,
     );
     const sha = git(c.root, 'rev-parse', 'HEAD');
     git(c.root, 'push', '-q', 'origin', branch);
     git(c.root, 'switch', '-q', 'main');
     const note = join(c.base, 'note.txt');
     writeFileSync(note, report({ item: 'W-1', sha, branch }));
-    const done = await hitld(['dispatch', 'complete', '--dispatch', 'D-1', '--report-file', note]);
+    const done = await hitld([
+      'dispatch',
+      'complete',
+      '--dispatch',
+      dispatch,
+      '--report-file',
+      note,
+    ]);
     assert.equal(done.result.queued_to_merge, branch);
 
     const shown = await hitld(['merge']);
@@ -910,9 +1231,176 @@ test('hitld merge with merge.via pull-request: presented to the owner, approved 
   }
 });
 
-test('hitld merge with owner paths and a delegation: the owner approves code, the queue is proposed, a tracker-only pull request merges without asking and is listed in the digest with its reversal, and its revert starts the run again', async () => {
+test('after a pull-request merge the merged item is not offered again: the merge brings the checkout up to main, and a checkout left behind is read against the fetched main (HITLD-839)', async () => {
   const { main } = await import('../lib/cli/main.mjs');
   const { makeConsumer, item, report, STATUS_INPUT } = await import('./orchestrator-fixture.mjs');
+  const { recordStatusLine } = await import('../harness/claude-code/statusline.mjs');
+  const c = makeConsumer({
+    policy: {
+      merge: {
+        mode: 'queue',
+        via: 'pull-request',
+        pull_request: { checks: ['test'] },
+        full_suite: ['node --test "test/*.test.js"'],
+      },
+    },
+  });
+  try {
+    const remote = join(c.base, 'remote.git');
+    git(c.base, 'init', '-q', '--bare', '-b', 'main', remote);
+    git(c.root, 'remote', 'add', 'origin', remote);
+    git(c.root, 'push', '-q', 'origin', 'main');
+    const github = fakeGitHub({ remote, checks: () => [{ name: 'test', state: 'success' }] });
+    /** @param {string[]} argv */
+    const hitld = async (argv) => {
+      let out = '';
+      const exit = await main(argv, {
+        out: (t) => (out += t),
+        err: () => {},
+        cwd: c.root,
+        env: c.env,
+        github: () => github,
+      });
+      return { exit, result: JSON.parse(out) };
+    };
+    /** The items the plan would start. */
+    const planned = async () =>
+      (await hitld(['dispatch', 'plan'])).result.start.map((/** @type {any} */ s) => s.item);
+    recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+    assert.equal((await hitld(['run', 'start'])).exit, 0);
+    const start = await hitld(['dispatch', 'start', 'W-1']);
+    assert.equal(start.exit, 0, JSON.stringify(start.result));
+    const dispatch = start.result.dispatch;
+    await hitld(['dispatch', 'handle', '--dispatch', dispatch, '--harness-ref', 'agent-1']);
+    const branch = start.result.branch;
+    git(c.root, 'switch', '-q', '-c', branch);
+    put(c.root, {
+      'work/items/W-1-add-numbers.md': item({
+        id: 'W-1',
+        title: 'Add numbers',
+        kind: 'work',
+        state: 'done',
+        touches: ['src/calc.js'],
+      }),
+      'src/calc.js': 'export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\n',
+    });
+    git(c.root, 'add', '-A');
+    git(
+      c.root,
+      'commit',
+      '-q',
+      '-m',
+      'W-1',
+      '-m',
+      `Work-Item: W-1\nDispatch: ${dispatch}\nAgent-Role: executor`,
+    );
+    const sha = git(c.root, 'rev-parse', 'HEAD');
+    git(c.root, 'push', '-q', 'origin', branch);
+    git(c.root, 'switch', '-q', 'main');
+    const before = git(c.root, 'rev-parse', 'main');
+    const note = join(c.base, 'note.txt');
+    writeFileSync(note, report({ item: 'W-1', sha, branch }));
+    const done = await hitld([
+      'dispatch',
+      'complete',
+      '--dispatch',
+      dispatch,
+      '--report-file',
+      note,
+    ]);
+    assert.equal(done.result.queued_to_merge, branch);
+
+    const merged = await hitld(['merge']);
+    assert.equal(merged.exit, 0, JSON.stringify(merged.result));
+    assert.deepEqual(merged.result.merged, ['W-1']);
+    // The merge brought the checkout up to the main it fetched: W-1 reads done here.
+    assert.equal(git(c.root, 'rev-parse', 'main'), git(remote, 'rev-parse', 'main'));
+    assert.match(
+      readFileSync(join(c.root, 'work/items/W-1-add-numbers.md'), 'utf8'),
+      /^state: done$/m,
+    );
+    assert.ok(!(await planned()).includes('W-1'));
+
+    // A checkout the merge did not move (here a branch still at the old main) reads W-1 planned;
+    // the fetched main has it done, so it is not offered or started again.
+    git(c.root, 'switch', '-q', '-c', 'behind', before);
+    assert.match(
+      readFileSync(join(c.root, 'work/items/W-1-add-numbers.md'), 'utf8'),
+      /^state: planned$/m,
+    );
+    const offered = await planned();
+    assert.ok(!offered.includes('W-1'), `W-1 offered again: ${offered.join(', ')}`);
+    assert.ok(offered.length > 0, 'the other ready items are still offered');
+    const again = await hitld(['dispatch', 'start', 'W-1']);
+    assert.equal(again.result.error, 'not-planned', JSON.stringify(again.result));
+  } finally {
+    rmSync(c.base, { recursive: true, force: true });
+  }
+});
+
+test('bringUpToMain only fast-forwards: the branch ref when main is not checked out, a merge where it is; a main with its own commits or a local change in the way stays and says why (HITLD-839)', () => {
+  const base = realpathSync(tempDir('hitld-ff-'));
+  try {
+    const remote = join(base, 'remote.git');
+    const root = join(base, 'repo');
+    const other = join(base, 'other');
+    git(base, 'init', '-q', '--bare', '-b', 'main', remote);
+    git(base, 'clone', '-q', remote, root);
+    git(root, 'checkout', '-q', '-b', 'main');
+    put(root, { 'a.txt': 'one\n' });
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 'start');
+    git(root, 'push', '-q', 'origin', 'main');
+    git(base, 'clone', '-q', remote, other);
+    /** Land a commit on the remote's main from another clone, and fetch it here. @param {string} text */
+    const land = (text) => {
+      git(other, 'pull', '-q', 'origin', 'main');
+      put(other, { 'a.txt': text });
+      git(other, 'commit', '-q', '-am', text.trim());
+      git(other, 'push', '-q', 'origin', 'main');
+      git(root, 'fetch', '-q', 'origin');
+      return git(root, 'rev-parse', 'refs/remotes/origin/main');
+    };
+    const ref = 'refs/remotes/origin/main';
+    assert.equal(bringUpToMain(root, 'main', ref).why, 'already up to date');
+
+    // Checked out here: a fast-forward merge moves the files too.
+    let to = land('two\n');
+    assert.equal(bringUpToMain(root, 'main', ref).moved, true);
+    assert.equal(git(root, 'rev-parse', 'main'), to);
+    assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), 'two\n');
+
+    // A local change the fast-forward would overwrite: git refuses, nothing moves.
+    to = land('three\n');
+    put(root, { 'a.txt': 'mine\n' });
+    const refused = bringUpToMain(root, 'main', ref);
+    assert.equal(refused.moved, false);
+    assert.ok(refused.why);
+    assert.notEqual(git(root, 'rev-parse', 'main'), to);
+    git(root, 'checkout', '-q', '--', 'a.txt');
+
+    // Not checked out anywhere: the branch ref alone.
+    git(root, 'switch', '-q', '-c', 'elsewhere');
+    assert.equal(bringUpToMain(root, 'main', ref).moved, true);
+    assert.equal(git(root, 'rev-parse', 'main'), to);
+
+    // A main with a commit of its own is not moved.
+    git(root, 'switch', '-q', 'main');
+    put(root, { 'b.txt': 'local\n' });
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 'local');
+    land('four\n');
+    const diverged = bringUpToMain(root, 'main', ref);
+    assert.equal(diverged.moved, false);
+    assert.match(String(diverged.why), /has commits/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('hitld merge with owner paths and a delegation: the owner approves code, the queue is proposed, a tracker-only pull request merges without asking and is listed in the digest with its reversal, and its revert starts the run again', async () => {
+  const { main } = await import('../lib/cli/main.mjs');
+  const { makeConsumer, report, STATUS_INPUT } = await import('./orchestrator-fixture.mjs');
   const { recordStatusLine } = await import('../harness/claude-code/statusline.mjs');
   const { openStore } = await import('../lib/store/store.mjs');
   const { readLedger } = await import('../lib/ledger/ledger.mjs');
@@ -949,16 +1437,23 @@ test('hitld merge with owner paths and a delegation: the owner approves code, th
     };
     /**
      * Dispatch an item, commit its change on its branch with the item closed, report it.
-     * @param {string} id @param {string} dispatch @param {string} file the item's file
+     * @param {string} id @param {string} file the item's file
      * @param {string} title @param {Record<string, string>} files
+     * @param {string} [from] the commit the branch starts from; main by default
      */
-    const deliver = async (id, dispatch, file, title, files) => {
+    const deliver = async (id, file, title, files, from = 'main') => {
       const start = await hitld(['dispatch', 'start', id]);
       assert.equal(start.exit, 0, JSON.stringify(start.result));
+      const dispatch = start.result.dispatch;
       await hitld(['dispatch', 'handle', '--dispatch', dispatch, '--harness-ref', `agent-${id}`]);
       const branch = start.result.branch;
-      git(c.root, 'switch', '-q', '-c', branch);
-      put(c.root, { [file]: item({ id, title, kind: 'work', state: 'done' }), ...files });
+      git(c.root, 'switch', '-q', '-c', branch, from);
+      // Closed as hitld work close closes it: only the state line changes (HITLD-871).
+      const closed = readFileSync(join(c.root, file), 'utf8').replace(
+        /^state: .*$/m,
+        'state: done',
+      );
+      put(c.root, { [file]: closed, ...files });
       git(c.root, 'add', '-A');
       git(
         c.root,
@@ -991,7 +1486,7 @@ test('hitld merge with owner paths and a delegation: the owner approves code, th
     // A code change waits for the owner, who approves it: their sign-off is recorded, the
     // approval is trust evidence, and after one clean approval (propose_queue_after 1) the queue
     // is proposed.
-    const code = await deliver('W-1', 'D-1', 'work/items/W-1-add-numbers.md', 'Add numbers', {
+    const code = await deliver('W-1', 'work/items/W-1-add-numbers.md', 'Add numbers', {
       'src/calc.js': 'export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\n',
     });
     const shown = await hitld(['merge']);
@@ -1000,10 +1495,14 @@ test('hitld merge with owner paths and a delegation: the owner approves code, th
       shown.result.presented.map((/** @type {any} */ b) => [b.item, b.no_signoff ?? false]),
       [['W-1', false]],
     );
+    const beforeW1 = git(c.root, 'rev-parse', 'main');
     const approved = await hitld(['merge', '--all', '--signoff', OWNER]);
     assert.equal(approved.exit, 0, JSON.stringify(approved.result));
     assert.deepEqual(approved.result.merged, ['W-1']);
     assert.deepEqual(approved.result.delegated, []);
+    // The merge brought this checkout's main up to the squash (HITLD-839).
+    assert.equal(approved.result.checkout.moved, true);
+    assert.equal(git(c.root, 'rev-parse', 'main'), git(remote, 'rev-parse', 'main'));
     assert.deepEqual(
       approved.result.proposals.map((/** @type {any} */ x) => [x.area, x.change]),
       [['unassigned', { 'merge.mode': 'queue' }]],
@@ -1013,16 +1512,14 @@ test('hitld merge with owner paths and a delegation: the owner approves code, th
     void code;
 
     // A tracker-only change merges without asking, with the owner's sign-off marked as delegated.
+    // Its branch left main before W-1 merged: the first pass brings it up to date, the next merges.
     const tracker = await deliver(
       'W-2',
-      'D-2',
       'work/items/W-2-another-thing.md',
       'Another thing',
-      {
-        'work/notes.md': 'a note\n',
-      },
+      {},
+      beforeW1,
     );
-    // Its branch left main before W-1 merged: the first pass brings it up to date, the next merges.
     const update = await hitld(['merge']);
     assert.equal(update.exit, 0, JSON.stringify(update.result));
     assert.deepEqual(
@@ -1401,6 +1898,456 @@ test('a changed decision answer merges without asking only as the rights flow re
       none.awaiting_owner.map((x) => x.item),
       ['W-3'],
     );
+  } finally {
+    t.done();
+  }
+});
+
+// An approval recorded before the queue presents a pull request (HITLD-821).
+
+/**
+ * The owner's approval of a branch's pull request head, recorded before the queue presents it.
+ * @param {ReturnType<typeof setup>} t @param {{ branch: string }} b
+ * @param {import('../lib/merge/pull-request.mjs').PullQueueState} state @param {string} [head]
+ */
+function approveEarly(t, b, state, head = t.remoteTip(b.branch)) {
+  return approveAhead({
+    state,
+    branch: b.branch,
+    head,
+    pull: t.github.findPull(b.branch, 'main'),
+    signedOffBy: OWNER,
+    by: 'cos',
+    at: '2026-11-24T10:00:00Z',
+  });
+}
+
+/**
+ * Main merged into an executor's branch by the executor, pushed. `resolve` changes files in the
+ * merge commit itself, as a conflict resolution would.
+ * @param {ReturnType<typeof setup>} t @param {string} branch @param {Record<string, string>} [resolve]
+ */
+function mergeMainInto(t, branch, resolve) {
+  git(t.root, 'fetch', '-q', 'origin');
+  git(t.root, 'checkout', '-q', branch);
+  git(t.root, 'merge', '-q', '--no-edit', ...(resolve ? ['--no-commit'] : []), 'origin/main');
+  if (resolve) {
+    put(t.root, resolve);
+    git(t.root, 'add', '-A');
+    git(t.root, 'commit', '-q', '--no-edit');
+  }
+  git(t.root, 'push', '-q', 'origin', branch);
+  git(t.root, 'checkout', '-q', 'main');
+}
+
+test('an approval recorded before the queue presents a pull request applies when it presents that head (HITLD-821)', async () => {
+  const t = setup({ checks: { 'hitld/W-1': [{ name: 'test', state: 'pending' }] } });
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const first = await t.pass([a], { mode: 'owner' });
+    assert.deepEqual(first.awaiting_owner, [], 'its checks still run: nothing is presented');
+    assert.equal(first.pending.length, 1);
+    const head = t.remoteTip(a.branch);
+    const state = first.state;
+    assert.deepEqual(approveEarly(t, a, state), { refused: null });
+    assert.equal(state.approved_ahead?.[a.branch]?.head, head);
+    assert.equal(state.owner_signoff, OWNER);
+    t.checks['hitld/W-1'] = [{ name: 'test', state: 'success' }];
+    const second = await t.pass([a], { mode: 'owner', state });
+    assert.deepEqual(second.awaiting_owner, [], 'not put to the owner again');
+    assert.deepEqual(
+      second.merged.map((x) => [x.item, x.signed_off, x.approval?.as_presented]),
+      [['W-1', true, true]],
+    );
+    assert.deepEqual(
+      second.ahead.applied.map((x) => [x.branch, x.approved_head, x.head]),
+      [[a.branch, head, head]],
+    );
+    assert.deepEqual(second.ahead.dropped, []);
+    assert.deepEqual(second.state.approved_ahead, {});
+    assert.match(
+      git(t.remote, 'log', '-1', '--format=%B', 'main'),
+      /^Signed-off-by: Owner Person <owner@example\.com>$/m,
+    );
+  } finally {
+    t.done();
+  }
+});
+
+test('an early approval holds across a merge of main into the branch, and is dropped by any other change (HITLD-821)', async () => {
+  const t = setup({
+    checks: {
+      'hitld/W-1': [{ name: 'test', state: 'pending' }],
+      'hitld/W-2': [{ name: 'test', state: 'pending' }],
+      'hitld/W-3': [{ name: 'test', state: 'pending' }],
+    },
+  });
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'b.txt': 'b\n' });
+    const c = t.branch('W-3', { 'c.txt': 'c\n' });
+    const first = await t.pass([a, b, c], { mode: 'owner' });
+    const state = first.state;
+    const approved = Object.fromEntries([a, b, c].map((x) => [x.branch, t.remoteTip(x.branch)]));
+    for (const x of [a, b, c]) assert.deepEqual(approveEarly(t, x, state), { refused: null });
+    // Code lands on main; each executor merges main in. W-1 only merges it, W-2 changes its own
+    // file in the merge commit, and W-3 adds a commit of its own.
+    trackerMerge(t, { 'shared.txt': 'two\n' });
+    mergeMainInto(t, a.branch);
+    mergeMainInto(t, b.branch, { 'b.txt': 'b, changed in the merge\n' });
+    git(t.root, 'checkout', '-q', c.branch);
+    put(t.root, { 'c.txt': 'c, changed after the approval\n' });
+    git(t.root, 'commit', '-q', '-am', 'more');
+    git(t.root, 'push', '-q', 'origin', c.branch);
+    git(t.root, 'checkout', '-q', 'main');
+    for (const x of [a, b, c]) t.checks[x.branch] = [{ name: 'test', state: 'success' }];
+    const second = await t.pass([a, b, c], { mode: 'owner', state });
+    assert.deepEqual(
+      second.ahead.applied.map((x) => [x.item, x.approved_head]),
+      [['W-1', approved[a.branch]]],
+    );
+    assert.notEqual(second.ahead.applied[0].head, approved[a.branch], 'applied to the merge');
+    assert.deepEqual(
+      second.ahead.dropped.map((x) => x.item),
+      ['W-2', 'W-3'],
+    );
+    // W-1 merges with the sign-off; the others are put to the owner as they are now.
+    assert.deepEqual(
+      second.merged.map((x) => [x.item, x.signed_off]),
+      [['W-1', true]],
+    );
+    assert.deepEqual(
+      second.awaiting_owner.map((x) => x.item),
+      ['W-2', 'W-3'],
+    );
+    assert.deepEqual(second.state.approved_ahead, {});
+    assert.equal(git(t.remote, 'show', 'main:a.txt'), 'a');
+    assert.equal(git(t.remote, 'show', 'main:shared.txt'), 'two');
+  } finally {
+    t.done();
+  }
+});
+
+test('an early approval needs an open pull request at the head approved, and covers only that pull request (HITLD-821)', async () => {
+  const t = setup({ checks: { 'hitld/W-1': [{ name: 'test', state: 'pending' }] } });
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'b.txt': 'b\n' });
+    const state = emptyPullState();
+    // No pull request yet: refused, and nothing recorded.
+    assert.deepEqual(approveEarly(t, a, state), { refused: 'no_pull_request' });
+    assert.deepEqual(state, emptyPullState());
+    const first = await t.pass([a], { mode: 'owner', state });
+    const head = t.remoteTip(a.branch);
+    // A head that is not the pull request's: refused.
+    assert.deepEqual(approveEarly(t, a, first.state, t.remoteTip(b.branch)), {
+      refused: 'moved',
+    });
+    assert.equal(first.state.approved_ahead?.[a.branch], undefined);
+    assert.deepEqual(approveEarly(t, a, first.state, head), { refused: null });
+    // While its checks run it is never presented, and the approval waits for it.
+    const second = await t.pass([a], { mode: 'owner', state: first.state });
+    assert.deepEqual(second.merged, []);
+    assert.equal(second.state.approved_ahead?.[a.branch]?.head, head);
+    // The pull request is closed and another opened from the same branch: not the one approved.
+    const pr = t.github.pulls.find((x) => x.branch === a.branch);
+    if (pr) pr.state = 'closed';
+    t.checks['hitld/W-1'] = [{ name: 'test', state: 'success' }];
+    const third = await t.pass([a], { mode: 'owner', state: second.state });
+    assert.deepEqual(third.merged, []);
+    assert.deepEqual(
+      third.ahead.dropped.map((x) => [x.item, x.number]),
+      [['W-1', 2]],
+    );
+    assert.deepEqual(
+      third.awaiting_owner.map((x) => x.number),
+      [2],
+    );
+  } finally {
+    t.done();
+  }
+});
+
+test('hitld merge approve --head: the owner approves a pull request head before the queue presents it; hitld merge applies it (HITLD-821)', async () => {
+  const { main } = await import('../lib/cli/main.mjs');
+  const { makeConsumer, item, report, STATUS_INPUT } = await import('./orchestrator-fixture.mjs');
+  const { recordStatusLine } = await import('../harness/claude-code/statusline.mjs');
+  const { openStore } = await import('../lib/store/store.mjs');
+  const { readLedger } = await import('../lib/ledger/ledger.mjs');
+  const c = makeConsumer({
+    policy: {
+      merge: {
+        mode: 'owner',
+        via: 'pull-request',
+        pull_request: { checks: ['test'] },
+        full_suite: ['node --test "test/*.test.js"'],
+      },
+    },
+  });
+  try {
+    const remote = join(c.base, 'remote.git');
+    git(c.base, 'init', '-q', '--bare', '-b', 'main', remote);
+    git(c.root, 'remote', 'add', 'origin', remote);
+    git(c.root, 'push', '-q', 'origin', 'main');
+    const github = fakeGitHub({ remote, checks: () => [{ name: 'test', state: 'success' }] });
+    /** @param {string[]} argv */
+    const hitld = async (argv) => {
+      let out = '';
+      const exit = await main(argv, {
+        out: (t) => (out += t),
+        err: () => {},
+        cwd: c.root,
+        env: c.env,
+        github: () => github,
+      });
+      return { exit, result: JSON.parse(out) };
+    };
+    recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+    assert.equal((await hitld(['run', 'start'])).exit, 0);
+    const start = await hitld(['dispatch', 'start', 'W-1']);
+    assert.equal(start.exit, 0, JSON.stringify(start.result));
+    const dispatch = start.result.dispatch;
+    await hitld(['dispatch', 'handle', '--dispatch', dispatch, '--harness-ref', 'agent-1']);
+    const branch = start.result.branch;
+    git(c.root, 'switch', '-q', '-c', branch);
+    put(c.root, {
+      'work/items/W-1-add-numbers.md': item({
+        id: 'W-1',
+        title: 'Add numbers',
+        kind: 'work',
+        state: 'done',
+        touches: ['src/calc.js'],
+      }),
+      'src/calc.js': 'export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\n',
+    });
+    git(c.root, 'add', '-A');
+    git(
+      c.root,
+      'commit',
+      '-q',
+      '-m',
+      'W-1',
+      '-m',
+      `Work-Item: W-1\nDispatch: ${dispatch}\nAgent-Role: executor`,
+    );
+    const sha = git(c.root, 'rev-parse', 'HEAD');
+    git(c.root, 'push', '-q', 'origin', branch);
+    git(c.root, 'switch', '-q', 'main');
+    const sign = ['--signoff', 'Owner Person <owner@example.com>'];
+    const approve = (/** @type {string[]} */ ...args) => hitld(['merge', 'approve', ...args]);
+
+    // No pull request yet: refused, and it says so.
+    const none = await approve('--only', branch, '--head', sha, ...sign);
+    assert.equal(none.result.error, 'no-pull-request', JSON.stringify(none.result));
+    assert.match(none.result.message, /has no open pull request/);
+    // The executor opens its pull request; the queue has presented nothing.
+    github.createPull({ head: branch, base: 'main', title: 'W-1', body: 'W-1' });
+    assert.equal((await approve('--only', branch, '--head', sha)).result.error, 'usage');
+    assert.equal((await approve('--all', '--head', sha, ...sign)).result.error, 'usage');
+    assert.equal(
+      (await approve('--only', branch, '--head', sha.slice(0, 12), ...sign)).result.error,
+      'usage',
+    );
+    const other = await approve('--only', branch, '--head', 'f'.repeat(40), ...sign);
+    assert.equal(other.result.error, 'stale', JSON.stringify(other.result));
+    const elsewhere = await approve('--only', 'hitld/W-9-none', '--head', sha, ...sign);
+    assert.equal(elsewhere.result.error, 'no-pull-request');
+    // Without --head an unpresented pull request is refused as before, pointing at --head.
+    const plain = await approve('--only', branch, ...sign);
+    assert.equal(plain.result.error, 'not-presented');
+    assert.match(plain.result.message, /--head/);
+
+    const early = await approve('--only', branch, '--head', sha, ...sign);
+    assert.equal(early.exit, 0, JSON.stringify(early.result));
+    assert.deepEqual(early.result.approved, [branch]);
+    assert.equal(early.result.presented, false);
+    assert.equal(early.result.head, sha);
+
+    const note = join(c.base, 'note.txt');
+    writeFileSync(note, report({ item: 'W-1', sha, branch }));
+    const done = await hitld([
+      'dispatch',
+      'complete',
+      '--dispatch',
+      dispatch,
+      '--report-file',
+      note,
+    ]);
+    assert.equal(done.result.queued_to_merge, branch);
+
+    // The first pass presents that head, so the approval applies and it merges with the sign-off.
+    const merged = await hitld(['merge']);
+    assert.equal(merged.exit, 0, JSON.stringify(merged.result));
+    assert.deepEqual(merged.result.merged, ['W-1']);
+    assert.deepEqual(merged.result.presented, []);
+    assert.deepEqual(
+      merged.result.approved_ahead.applied.map((/** @type {any} */ a) => [a.branch, a.head]),
+      [[branch, sha]],
+    );
+    assert.match(
+      git(remote, 'log', '-1', '--format=%B', 'main'),
+      /^Signed-off-by: Owner Person <owner@example\.com>$/m,
+    );
+    const store = openStore(join(c.data, 'human-in-the-lead', 'orch-fixture'));
+    const approvals = readLedger(store).events.filter((e) => e.event === 'merge-approved');
+    assert.equal(approvals.length, 1);
+    assert.deepEqual(approvals[0].branches, [branch]);
+    assert.equal(approvals[0].commit, sha);
+    assert.match(String(approvals[0].notes), /before the queue presented pull request #1/);
+  } finally {
+    rmSync(c.base, { recursive: true, force: true });
+  }
+});
+
+test('an early approval is dropped when a merge of main moves the approved change to a look-alike place (HITLD-821)', async () => {
+  // Two stanzas with the same surroundings: the diff of a change to either reads the same once
+  // line numbers are left out. The owner approves a change to the first; the merge of main the
+  // executor pushes moves it to the second.
+  const stanza = 'p\np\np\np\nv = 1\n';
+  const t = setup({ checks: { 'hitld/W-1': [{ name: 'test', state: 'pending' }] } });
+  try {
+    put(t.root, { 'conf.txt': `start\n${stanza}${stanza}p\np\np\np\nend\n` });
+    git(t.root, 'add', '-A');
+    git(t.root, 'commit', '-q', '-m', 'conf');
+    git(t.root, 'push', '-q', 'origin', 'main');
+    const changed = (/** @type {number} */ n) =>
+      `start\n${[0, 1].map((i) => (i === n ? stanza.replace('v = 1', 'v = 2') : stanza)).join('')}p\np\np\np\nend\n`;
+    const a = t.branch('W-1', { 'conf.txt': changed(0) });
+    const first = await t.pass([a], { mode: 'owner' });
+    const approved = t.remoteTip(a.branch);
+    assert.deepEqual(approveEarly(t, a, first.state), { refused: null });
+    trackerMerge(t, { 'shared.txt': 'two\n' });
+    mergeMainInto(t, a.branch, { 'conf.txt': changed(1) });
+    t.checks['hitld/W-1'] = [{ name: 'test', state: 'success' }];
+    const second = await t.pass([a], { mode: 'owner', state: first.state });
+    assert.deepEqual(second.merged, [], 'the code merged is not the code approved');
+    assert.deepEqual(
+      second.ahead.dropped.map((x) => [x.item, x.approved_head]),
+      [['W-1', approved]],
+    );
+    assert.deepEqual(
+      second.awaiting_owner.map((x) => x.item),
+      ['W-1'],
+    );
+  } finally {
+    t.done();
+  }
+});
+
+test('an early approval is dropped unused when its branch is sent back, or when nothing is waiting (HITLD-821)', async () => {
+  const t = setup({
+    checks: {
+      'hitld/W-1': [{ name: 'test', state: 'pending' }],
+      'hitld/W-2': [{ name: 'test', state: 'pending' }],
+    },
+  });
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const b = t.branch('W-2', { 'b.txt': 'b\n' });
+    const first = await t.pass([a, b], { mode: 'owner' });
+    for (const x of [a, b]) assert.deepEqual(approveEarly(t, x, first.state), { refused: null });
+    // W-1's check fails: it goes back to its executor, and its approval with it.
+    t.checks['hitld/W-1'] = [{ name: 'test', state: 'failure' }];
+    const second = await t.pass([a, b], { mode: 'owner', state: first.state });
+    assert.deepEqual(
+      second.rejected.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.deepEqual(
+      second.ahead.expired.map((x) => [x.branch, x.why]),
+      [[a.branch, 'rejected']],
+    );
+    assert.deepEqual(Object.keys(second.state.approved_ahead ?? {}), [b.branch]);
+    // A pass with nothing waiting drops what is left.
+    const third = await t.pass([], { mode: 'owner', state: second.state });
+    assert.deepEqual(
+      third.ahead.expired.map((x) => [x.branch, x.why]),
+      [[b.branch, 'nothing_waiting']],
+    );
+    assert.deepEqual(third.state.approved_ahead, {});
+  } finally {
+    t.done();
+  }
+});
+
+test('a delegated approval is dropped when its delegation ends or is removed before the queue merges it (HITLD-872)', async () => {
+  const t = setup();
+  try {
+    const a = t.branch('W-1', { 'a.txt': 'a\n' });
+    const entry = {
+      decision: 'HITLD-855',
+      areas: ['unassigned'],
+      subareas: ['a.txt', 'work/items'],
+      until: '2026-12-31',
+    };
+    const merge = { pull_request: { delegated_approvals: [entry] } };
+    const delegated = {
+      approved_by: 'chief-of-staff',
+      delegated_by: 'HITLD-855',
+      reviewed_by: 'r-1',
+      review_verdict: 'approve',
+    };
+    // The owner's own earlier approval recorded their sign-off, the one a delegated approval carries.
+    /** @param {any} state */
+    const approve = (state) =>
+      approvePulls({
+        state: Object.assign(state, { owner_signoff: OWNER }),
+        all: true,
+        signedOffBy: OWNER,
+        by: 'cos',
+        at: '2026-12-01T00:00:00Z',
+        heads: t.remoteTip,
+        delegated,
+      });
+    const inside = () => new Date('2026-12-02T00:00:00Z');
+    const first = await t.pass([a], { mode: 'owner', merge, now: inside });
+    assert.equal(approve(first.state).refused, null);
+    // Its last day passed before the queue merged it: the approval is dropped and it waits.
+    const late = await t.pass([a], {
+      mode: 'owner',
+      merge,
+      state: first.state,
+      now: () => new Date('2027-01-01T00:00:00Z'),
+    });
+    assert.deepEqual(late.merged, []);
+    assert.deepEqual(
+      late.awaiting_owner.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.equal(late.state.branches[a.branch].approval, undefined);
+    // Approved again, then the entry is removed from policy: the same.
+    assert.equal(approve(late.state).refused, null);
+    const removed = await t.pass([a], { mode: 'owner', state: late.state, now: inside });
+    assert.deepEqual(removed.merged, []);
+    assert.equal(removed.state.branches[a.branch].approval, undefined);
+    // Approved again, then the owner narrows the entry's areas past its files: the same.
+    assert.equal(approve(removed.state).refused, null);
+    const narrowed = await t.pass([a], {
+      mode: 'owner',
+      merge: { pull_request: { delegated_approvals: [{ ...entry, areas: ['elsewhere'] }] } },
+      state: removed.state,
+      now: inside,
+    });
+    assert.deepEqual(narrowed.merged, []);
+    assert.equal(narrowed.state.branches[a.branch].approval, undefined);
+    // Approved again, then one of its files becomes public interface: the same.
+    assert.equal(approve(narrowed.state).refused, null);
+    const made = await t.pass([a], {
+      mode: 'owner',
+      merge: { ...merge, public_globs: ['a.txt'] },
+      state: narrowed.state,
+      now: inside,
+    });
+    assert.deepEqual(made.merged, []);
+    assert.equal(made.state.branches[a.branch].approval, undefined);
+    // Approved again with the delegation in place, in date and covering it: it merges.
+    assert.equal(approve(made.state).refused, null);
+    const ok = await t.pass([a], { mode: 'owner', merge, state: made.state, now: inside });
+    assert.deepEqual(
+      ok.merged.map((x) => x.item),
+      ['W-1'],
+    );
+    assert.match(git(t.remote, 'log', '-1', '--format=%B', 'main'), /^Delegated-by: HITLD-855$/m);
   } finally {
     t.done();
   }

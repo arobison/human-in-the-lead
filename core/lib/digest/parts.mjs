@@ -11,11 +11,11 @@ import { effectiveEvents } from '../ledger/summary.mjs';
 import { readLedger } from '../ledger/ledger.mjs';
 import { waited } from '../merge/owner.mjs';
 import { revertCommand } from '../merge/pull-request.mjs';
-import { MODE_LABEL } from '../quota/report.mjs';
+import { MODE_LABEL, refreshLine } from '../quota/report.mjs';
 import { listApplications, listLoggedCalls, precedentHealth } from '../rights/flow.mjs';
 import { describeOption, optionIndex, optionLetter } from '../rights/format.mjs';
 import { askedRecord, listDefaults } from '../rights/pending.mjs';
-import { readTrustEvents, rubberStamps } from '../rights/trust.mjs';
+import { DEFAULT_RUBBER_STAMP_SECONDS, readTrustEvents, rubberStamps } from '../rights/trust.mjs';
 import { flakesPart } from './flakes.mjs';
 import { sweepPart } from './sweep.mjs';
 import { clip, wrap } from './render.mjs';
@@ -34,7 +34,7 @@ import { clip, wrap } from './render.mjs';
  * @property {Record<string, any> | null} report the quota report, when the caller has one
  * @property {import('../machine/disk.mjs').DiskState | null} [disk] free disk against the floor
  * @property {string | null} root the owner's checkout, where the quarantine file is
- * @property {{ through: string | null, quota: { mode: string, thresholds: string[] } | null,
+ * @property {{ through: string | null, quota: { mode: string, thresholds: string[], refresh?: string[] } | null,
  *   disk?: string | null }} last what the last marked digest recorded
  *
  * @typedef {object} Part
@@ -372,8 +372,34 @@ const review = {
   },
 };
 
-// Where the owner took the recommendation quickly most of the time, among the areas answered in
-// this digest. A prompt to look at the recommendations there, not a finding about the owner.
+// The share of the owner's answers since the last digest that took the recommended option within
+// policy trust.rubber_stamp_seconds (a minute by default; HITLD-872), and where the owner took the
+// recommendation quickly most of the time, among the areas answered in this digest. A prompt to
+// look at the recommendations there, not a finding about the owner.
+
+/**
+ * Of the owner's answers since `since` that record both whether the recommendation was taken and
+ * how long they took, how many took it within the quick limit.
+ * @param {readonly Record<string, any>[]} events @param {string | null | undefined} since
+ * @param {number | undefined} seconds
+ */
+export function ownerStamps(events, since, seconds) {
+  const quick = seconds ?? DEFAULT_RUBBER_STAMP_SECONDS;
+  const known = events.filter(
+    (e) =>
+      e.kind === 'answered' &&
+      e.decider === 'owner' &&
+      (!since || e.at > since) &&
+      typeof e.took_recommendation === 'boolean' &&
+      typeof e.latency_ms === 'number',
+  );
+  return {
+    answers: known.length,
+    quick_and_agreeing: known.filter((e) => e.took_recommendation && e.latency_ms <= quick * 1000)
+      .length,
+    quick_seconds: quick,
+  };
+}
 
 /** @type {Part} */
 const stamp = {
@@ -388,25 +414,33 @@ const stamp = {
       events.filter((e) => e.kind === 'answered' && (!since || e.at > since)).map((e) => e.area),
     );
     const shown = all.filter((r) => fresh.has(r.area) && (r.rubber_stamp_rate ?? 0) > 0.5);
-    return {
-      section: shown.length
-        ? {
-            id: 'stamp',
-            rank: 7,
-            entries: [
-              wrap(
-                `Recommendation taken within ${shown[0].quick_seconds} s: ${shown
-                  .map((r) => `${r.area} ${r.quick_and_agreeing} of ${r.answers}`)
-                  .join(', ')}. Worth a look at those recommendations.`,
-                '',
-                '  ',
-                3,
+    const owner = ownerStamps(events, since, deps.policy.trust?.rubber_stamp_seconds);
+    const entries = [
+      ...(owner.answers
+        ? [
+            [
+              clip(
+                `Owner answers that took the recommendation within ${owner.quick_seconds} s: ${owner.quick_and_agreeing} of ${owner.answers} (${Math.round((owner.quick_and_agreeing / owner.answers) * 100)}%).`,
               ),
             ],
-            news: false,
-          }
-        : null,
-      json: { rubber_stamp: all },
+          ]
+        : []),
+      ...(shown.length
+        ? [
+            wrap(
+              `Recommendation taken within ${shown[0].quick_seconds} s: ${shown
+                .map((r) => `${r.area} ${r.quick_and_agreeing} of ${r.answers}`)
+                .join(', ')}. Worth a look at those recommendations.`,
+              '',
+              '  ',
+              3,
+            ),
+          ]
+        : []),
+    ];
+    return {
+      section: entries.length ? { id: 'stamp', rank: 7, entries, news: false } : null,
+      json: { rubber_stamp: all, owner_stamp: owner },
     };
   },
 };
@@ -456,11 +490,17 @@ const quota = {
       entries.push([clip(`Threshold: ${t}.`)]);
     if (g.ask_owner)
       entries.push(wrap('The owner is asked before this hard limit is passed.', '', '  ', 2));
+    // The ask for a fresh usage figure the owner declared (HITLD-164).
+    const refresh = /** @type {{ limit: string, why: string }[]} */ (g.refresh ?? []);
+    for (const f of refresh) entries.push(wrap(refreshLine(f), '', '  ', 3));
     // News when it differs from what the last digest showed; a quota that stays as it was is state.
     const thresholds = /** @type {string[]} */ (report.thresholds);
+    const asked = refresh.map((f) => f.limit);
     const changed = last.quota
-      ? last.quota.mode !== g.mode || last.quota.thresholds.join('|') !== thresholds.join('|')
-      : g.mode !== 'normal' || thresholds.length > 0;
+      ? last.quota.mode !== g.mode ||
+        last.quota.thresholds.join('|') !== thresholds.join('|') ||
+        (last.quota.refresh ?? []).join('|') !== asked.join('|')
+      : g.mode !== 'normal' || thresholds.length > 0 || asked.length > 0;
     return {
       section: {
         id: 'quota',
@@ -475,6 +515,7 @@ const quota = {
           reason: g.reason,
           forecast: g.forecast,
           thresholds: report.thresholds,
+          refresh: asked,
         },
       },
     };

@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { schemas } from '../lib/schema/registry.mjs';
-import { parseItem, renderItem, slugify } from '../lib/tracker/files/frontmatter.mjs';
+import { parseItem, renderItem, setKeys, slugify } from '../lib/tracker/files/frontmatter.mjs';
 import { checkBlocks, loadTrackerConfig, resolveLayout } from '../lib/tracker/files/config.mjs';
-import { keyOrder } from '../lib/tracker/files/format.mjs';
-import { checkItems, unplacedWork } from '../lib/tracker/files/check.mjs';
+import { keyOrder, toEntity } from '../lib/tracker/files/format.mjs';
+import { checkItems, unnumberedReleaseLinks, unplacedWork } from '../lib/tracker/files/check.mjs';
 import { buildGraph } from '../lib/tracker/files/graph.mjs';
 import { loadWorkTree } from '../lib/tracker/files/tree.mjs';
 import {
@@ -101,6 +101,46 @@ test('front matter: a list member with a comma or a leading star is quoted so it
     'touches',
   ]);
   assert.deepEqual(parseItem(text).data?.touches, ['src/**', 'a,b', '*.md']);
+});
+
+test('front matter: a list that Prettier wrapped over several lines reads as a list (issue 112)', () => {
+  // The two forms Prettier writes for a long front-matter list, as in the issue, and the
+  // hand-written form that opens on the key's line.
+  const { data, errors } = parseItem(
+    [
+      '---',
+      'id: M-1',
+      'constraints:',
+      '  [',
+      '    W-39 c?,',
+      '    W-40 c?,',
+      '  ]',
+      'needs:',
+      '  [A-1 c1, A-2 c1]',
+      'touches: [',
+      '    "a, b",',
+      "    'x]',",
+      '    src/**',
+      ']',
+      'title: after',
+      '---',
+      '',
+    ].join('\n'),
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(data, {
+    id: 'M-1',
+    constraints: ['W-39 c?', 'W-40 c?'],
+    needs: ['A-1 c1', 'A-2 c1'],
+    touches: ['a, b', 'x]', 'src/**'],
+    title: 'after',
+  });
+});
+
+test('front matter: a wrapped list with no closing bracket is named, and the next key still reads', () => {
+  const { data, errors } = parseItem('---\nneeds:\n  [\n    W-1,\ntitle: t\n---\n');
+  assert.deepEqual(errors, ['frontmatter line 3: a list opened with "[" has no closing "]"']);
+  assert.equal(data?.title, 't');
 });
 
 test('slugify follows the reference format: lower case ASCII, at most 48 characters', () => {
@@ -418,7 +458,7 @@ test('the check names what is wrong, in the reference check’s words', () => {
   const expected = [
     'work/items/W-7-nofm.md: no frontmatter',
     'work/items/W-8-bad.md: "onStatusChange" is a key some tools run as code; never allowed',
-    'work/items/W-8-bad.md: "foo" isn\'t an allowed key for a work',
+    'work/items/W-8-bad.md: "foo" isn\'t an allowed key for a work; a key of the project\'s own is declared in .human-in-the-lead/tracker.json fields',
     'work/items/W-8-bad.md: "needs" must be a list',
     'work/items/W-8-bad.md: state "Wip" isn\'t one of proposed, planned, in-progress, done, dropped',
     'work/items/W-8-bad.md: "priority" is retired: order is derived (design part 2.4, Q30); run hitld work migrate',
@@ -504,6 +544,65 @@ test('optional keys are allowed only when tracker.json turns them on, and are ty
     problems.join('\n'),
   );
   assert.ok(problems.some((p) => /; area /.test(p)));
+});
+
+test('touches and tier_override are on by default; a key not turned on names optional_keys, once (HITLD-286)', () => {
+  const files = {
+    'work/items/W-7-scoped.md': itemText({
+      id: 'W-7',
+      title: 'Scoped',
+      kind: 'work',
+      state: 'planned',
+      project: 'W-2',
+      touches: ['src/a/**', 'test/a*'],
+      tier_override: '2',
+    }),
+  };
+  // A fresh project (no optional_keys), and one whose list names other keys only.
+  assert.deepEqual(problemsFor(files), []);
+  assert.deepEqual(problemsFor(files, { optional_keys: ['release_note'] }), []);
+  const root = makeRepo({ commit: false });
+  const layout = layoutOf(root);
+  assert.ok(
+    layout.optionalKeys.includes('touches') && layout.optionalKeys.includes('tier_override'),
+  );
+  const entity = toEntity(
+    {
+      id: 'W-7',
+      kind: 'work',
+      title: 'Scoped',
+      state: 'planned',
+      touches: ['src/**'],
+      tier_override: '2',
+    },
+    layout,
+  );
+  assert.deepEqual(entity.touches, ['src/**']);
+  assert.equal(entity.tier_override, 2);
+  // Listing them is still allowed and changes nothing.
+  assert.deepEqual(problemsFor(files, { optional_keys: ['touches', 'tier_override'] }), []);
+
+  const off = {
+    'work/items/W-8-off.md': itemText({
+      id: 'W-8',
+      title: 'Off',
+      kind: 'work',
+      state: 'planned',
+      project: 'W-2',
+      serial: ['W-7'],
+      foo: ['a', 'b'],
+    }),
+  };
+  const problems = problemsFor(off);
+  const serial = problems.filter((p) => p.includes('"serial"'));
+  assert.equal(serial.length, 1, serial.join('\n'));
+  assert.match(serial[0], /isn't an allowed key for a work/);
+  assert.match(serial[0], /\.human-in-the-lead\/tracker\.json optional_keys/);
+  const foo = problems.filter((p) => p.includes('"foo"'));
+  assert.equal(foo.length, 1, foo.join('\n'));
+  assert.doesNotMatch(foo[0], /optional_keys/);
+  assert.match(foo[0], /tracker\.json fields/);
+  assert.ok(!problems.some((p) => /must be a (single value|list)/.test(p)), problems.join('\n'));
 });
 
 test('a decision carries its answer keys, typed by the decision schema; a work item does not', () => {
@@ -735,4 +834,176 @@ test('the tracker schema validates its own defaults and rejects what it should',
   const s = schemas();
   assert.deepEqual(s.validateEntity('tracker', { schema_version: 1 }), []);
   assert.equal(s.validateEntity('tracker', { schema_version: 1, backend: 'linear' }).length, 1);
+});
+
+test('setKeys changes only the keys it is given, leaving the other lines where they are (HITLD-261)', () => {
+  const order = ['id', 'title', 'kind', 'state', 'project', 'needs', 'claimed_by', 'reason'];
+  const text =
+    '---\nid: W-1\nkind: work\nclaimed_by: D-1\nneeds:\n  - W-2\n  - W-3\nstate: planned\n---\n\nBody.\n';
+  // Replace in place, a block list included; the body is untouched.
+  assert.equal(
+    setKeys(text, { state: 'done', needs: ['W-4'] }, order),
+    '---\nid: W-1\nkind: work\nclaimed_by: D-1\nneeds: [W-4]\nstate: done\n---\n\nBody.\n',
+  );
+  // An empty value removes the line and the block-list lines under it.
+  assert.equal(
+    setKeys(text, { claimed_by: null, needs: [] }, order),
+    '---\nid: W-1\nkind: work\nstate: planned\n---\n\nBody.\n',
+  );
+  // A new key goes before the first key that follows it in the order, else last.
+  assert.equal(
+    setKeys(text, { title: 'A: b', reason: 'why' }, order),
+    '---\nid: W-1\ntitle: "A: b"\nkind: work\nclaimed_by: D-1\nneeds:\n  - W-2\n  - W-3\nstate: planned\nreason: why\n---\n\nBody.\n',
+  );
+  // An empty value for a key that is not there changes nothing; nor does a file with no front matter.
+  assert.equal(setKeys(text, { reason: '' }, order), text);
+  assert.equal(setKeys('no front matter\n', { state: 'done' }, order), 'no front matter\n');
+  // Line endings are read as \n, as parseItem reads them.
+  assert.equal(
+    setKeys('---\r\nid: W-1\r\nstate: planned\r\n---\r\nBody.\r\n', { state: 'done' }, order),
+    '---\nid: W-1\nstate: done\n---\nBody.\n',
+  );
+});
+
+test('items that reach a release only through an unnumbered constraint link are one warning per milestone (HITLD-995)', () => {
+  const root = makeRepo({
+    commit: false,
+    files: {
+      'work/milestones/W-20-held.md': itemText({
+        id: 'W-20',
+        title: 'Held',
+        kind: 'milestone',
+        state: 'planned',
+        project: 'W-2',
+        done_when: ['"c1: Held."'],
+      }),
+      // W-21 is linked by a numbered clause; W-23 and W-25 only by c?; W-24 by c? but also needed
+      // by W-21; W-26 is linked to nothing, needed only by W-25, which moves with it.
+      'work/items/W-21-numbered.md': itemText({
+        id: 'W-21',
+        title: 'Numbered',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        needs: ['W-24'],
+        constraint_of: ['W-20 c1'],
+      }),
+      'work/items/W-23-unnumbered.md': itemText({
+        id: 'W-23',
+        title: 'Unnumbered',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        constraint_of: ['W-20 c?'],
+      }),
+      'work/items/W-24-needed-too.md': itemText({
+        id: 'W-24',
+        title: 'Needed too',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        constraint_of: ['W-20 c?'],
+      }),
+      'work/items/W-25-also-unnumbered.md': itemText({
+        id: 'W-25',
+        title: 'Also unnumbered',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        needs: ['W-26'],
+        constraint_of: ['W-20 c?'],
+      }),
+      'work/items/W-26-linked-to-nothing.md': itemText({
+        id: 'W-26',
+        title: 'Linked to nothing',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+      }),
+      'work/items/W-22-the-release.md': itemText({
+        id: 'W-22',
+        title: 'The release',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        release: '0.2.0',
+        needs: ['W-20'],
+      }),
+    },
+  });
+  const layout = layoutOf(root);
+  const items = loadWorkTree(root, layout);
+  const warnings = unnumberedReleaseLinks(items);
+  assert.deepEqual(warnings, [
+    'work/milestones/W-20-held.md: W-20: 2 items reach a release only through W-20 c?: W-23, W-25; name the clause each serves, so the queue ranks it by the release it is meant for',
+  ]);
+  assert.ok(
+    warnings.every((w) => !w.includes('()')),
+    'no line names an empty list of milestones',
+  );
+});
+
+test('an unnumbered link that moves an item to a nearer release than its numbered links give is a warning (HITLD-995)', () => {
+  // W-25 is constraint_of [W-20 c?, W-30 c1]: W-20 is under the near release W-22, W-30 under the
+  // far one W-32, which needs W-22. Its c? link alone puts it in W-22's tier.
+  const root = makeRepo({
+    commit: false,
+    files: {
+      'work/milestones/W-20-near.md': itemText({
+        id: 'W-20',
+        title: 'Near',
+        kind: 'milestone',
+        state: 'planned',
+        project: 'W-2',
+        done_when: ['"c1: Near."'],
+      }),
+      'work/milestones/W-30-far.md': itemText({
+        id: 'W-30',
+        title: 'Far',
+        kind: 'milestone',
+        state: 'planned',
+        project: 'W-2',
+        done_when: ['"c1: Far."'],
+      }),
+      'work/items/W-21-near-work.md': itemText({
+        id: 'W-21',
+        title: 'Near work',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        constraint_of: ['W-20 c1'],
+      }),
+      'work/items/W-25-mislinked.md': itemText({
+        id: 'W-25',
+        title: 'Mislinked',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        constraint_of: ['W-20 c?', 'W-30 c1'],
+      }),
+      'work/items/W-22-near-release.md': itemText({
+        id: 'W-22',
+        title: 'Near release',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        release: '0.2.0',
+        needs: ['W-20'],
+      }),
+      'work/items/W-32-far-release.md': itemText({
+        id: 'W-32',
+        title: 'Far release',
+        kind: 'work',
+        state: 'planned',
+        project: 'W-2',
+        release: '0.5.0',
+        needs: ['W-22', 'W-30'],
+      }),
+    },
+  });
+  const layout = layoutOf(root);
+  const items = loadWorkTree(root, layout);
+  assert.deepEqual(unnumberedReleaseLinks(items), [
+    "work/milestones/W-20-near.md: W-20: 1 item takes another release's tier through W-20 c? than the numbered links give: W-25 (0.2.0, else 0.5.0); number the link or drop it, so the queue ranks each by the release it is meant for",
+  ]);
 });

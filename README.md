@@ -1,8 +1,8 @@
 # Human in the lead
 
-A product development system where agents do the work, and people set the direction and make the calls.
+A product development system where agents do the work, and people set the direction and make the calls. Today it serves one owner directing many agents. It is being built toward small teams of people who lead a shared team of agents, working together across an organization.
 
-**Status: v0.1.0-rc.1 is the first release candidate of the milestone "Usable in a consuming project". It is a pre-release for trying and feedback; v0.1.0 follows once it has been tried.** The design is in [docs/design/0001-human-in-the-lead.md](docs/design/0001-human-in-the-lead.md); that milestone and the full slice, "One signal end to end", are defined in [its scope](docs/design/0001-human-in-the-lead/21-scope.md). This README describes the system as designed; what is built is one part of it.
+**Status: v0.1.0-rc.1 is the first release candidate of the milestone "Usable in a consuming project". It is a pre-release for trying and feedback; v0.1.0 follows once it has been tried.** The design is in [docs/design/0001-human-in-the-lead.md](docs/design/0001-human-in-the-lead.md); that milestone and the full slice, "One signal end to end", are defined in [its scope](docs/design/0001-human-in-the-lead/21-scope.md). This README describes the system as designed, then where it is going. [What is built today](#what-is-built-today) says which part exists.
 
 **Why it works: [the systems thinking behind HITLd](docs/systems-thinking.md).** The first principles the design is built on, and how today's agile practices apply the same principles with trade-offs made for human labor.
 
@@ -12,7 +12,39 @@ A product development system where agents do the work, and people set the direct
 
 **Human in the lead** puts the person in front of the process instead. They set the strategy, the principles and the decision rights, and they make the calls that need judgment. Agents do the labor: taking in bug reports and ideas, triaging them, shaping and prioritizing work, implementing it in parallel, verifying it, shipping it, and measuring how all of that went. A question reaches the person only when it is theirs to answer, and each answer becomes a rule that settles the next similar question. In short, **HITLd** means human in the lead, as distinct from HITL, human in the loop.
 
-It is packaged as a plugin for agent harnesses, starting with Claude Code and then GitHub Copilot. The design point is one owner directing many agents on a large codebase. Other people take part as area owners and contributors.
+That change starts with one person and their agents. We think it does not stop there.
+
+## Where this is going
+
+This section is the direction the project is built toward. It is a thesis, not a description of what the software does today.
+
+**Product builders.** Software is built today by separate roles: a product manager decides what to build, a designer shapes how it works for people, engineers build it, and each hands work to the next. Those handoffs exist in part because each role's labor took a person's full time. When agents do most of the labor, the handoffs lose their reason. We expect the roles to become one: the **product builder**, a person who brings their own experience, judgment and creativity to a product, whether that came from product management, engineering, UX research and design, or somewhere else. Specialties do not disappear. What a specialist contributes becomes their judgment, not their hours.
+
+**Cells, not lines.** Manufacturing offers a model. An assembly line splits the work into narrow stations, so it needs a hierarchy to plan, coordinate and inspect across them. Cell manufacturing gives a small team a whole product, or a whole part of one, with the tools to make it. We expect software teams to move the same way: from a line of handoffs between roles to small **cells** of product builders. The people in a cell bring their own judgment to the same product, and they share one team of agents that does the labor for all of them.
+
+**Many cells, working together.** An organization has several cells. Their people work with each other, as people in different teams do now. Their agents work with each other too: when one cell's work depends on another's, or one cell needs something from another, the agents raise the dependency or the request over a channel the people have opened, track it, and bring to the people only the part that needs their judgment.
+
+**Leadership as a hub.** In a hierarchy, much of leadership's time goes to collecting information on the way up and managing complexity on the way down. Agents can do much of that work. Leadership becomes a small team of its own, with its own agents, that manages the product portfolio. It is the hub and the cells are the spokes: it sets the portfolio's direction and helps the cells work together, rather than relaying status between them. The hub does not rank people; what it sees of a cell is what the cell shares.
+
+**People doing what people do well.** What is left for people is what they are good at: relationships, creativity, collaboration, judgment, and coming up with what nobody has asked for yet. That is what "in the lead" means for an organization, and not only for one person.
+
+This is a large change in how software teams work together, and it rests on the same pattern the design uses at the scale of one owner: someone accountable sets intent and limits, others act with local autonomy, every result is traceable to its evidence and to the people's calls behind it, and autonomy grows only as trust is earned from the record ([the shared pattern](docs/systems-thinking.md#the-shared-pattern)). A cell is that pattern with a few people in the lead instead of one. An organization of cells is the same pattern one level up.
+
+## What is built today
+
+The first step, and only the first step:
+
+- **One owner directs many agents** on one codebase. The owner sets direction, decision rights and budgets, and answers the calls that are theirs; answered calls can become precedent. Agents implement items in parallel, each in its own git worktree, and a merge queue checks their work before the owner approves it. The [status and roadmap](#status-and-roadmap) lists what the built milestone holds. This is the design point of [the current design](docs/design/0001-human-in-the-lead.md#12-what-is-scarce).
+- **Other people take part as area owners and contributors, by design.** Area owners with delegated rights are designed ([part 4.5](docs/design/0001-human-in-the-lead/04-decision-rights.md#45-several-humans-in-the-lead)); in v0.1.0-rc.1, decisions are answered only by the owner.
+- **Projects are kept apart.** One project's agents do not read another project's data, so that confidential information cannot leak between them. Agents working across cells is not built, and will need a design that keeps this protection.
+- **A plugin for Claude Code**, with GitHub Copilot next.
+- **A pre-release:** v0.1.0-rc.1, for trying and feedback.
+
+## From here to there
+
+The [roadmap](#status-and-roadmap) already holds the next steps from one owner toward a cell: **Several humans in the lead** (delegation by area, a decision budget for each person, how a team of people shares the loops) and **People in the lead** (each person's calls matched to outcomes, so judgment improves with feedback). Cells across an organization, requests and dependencies between cells' agents, and a leadership team with its own agents are not designed yet. Each will come as its own design document in [`docs/design/`](docs/design/), and each must keep the principles below: calls that need judgment go to the person whose call it is, every result is traceable, people's attention is budgeted, and confidential information stays where it belongs.
+
+The principles below are written for the design point today, one owner. Each is meant to hold unchanged when the people in the lead are a cell or a leadership team.
 
 ## Design principles
 
@@ -89,7 +121,7 @@ Detail: [the loops](docs/design/0001-human-in-the-lead/02-loops.md) and [the dat
 - **The orchestrator** is the main agent session. It sizes and dispatches work, runs the merge queue, keeps the record, and asks questions. It does not implement beyond tiny tasks.
 - **Executors** implement one item each. Separate agents write acceptance tests, try to break changes, review, triage, and draft replies, each with only the privileges its role needs.
 
-Several humans can be in the lead: co-maintainers hold decision rights delegated by area, with explicit rules for when they disagree. An append-only audit trail records who or what decided each thing, on what evidence, under which version of the rules.
+Several humans can be in the lead, as designed for the milestone of that name: co-maintainers hold decision rights delegated by area, with explicit rules for when they disagree. This is the first step from one owner toward a cell. An append-only audit trail records who or what decided each thing, on what evidence, under which version of the rules.
 
 A question goes to the owner when it is a one-way door, has a wide blast radius, creates a public commitment (API, naming, licensing, security), has no precedent, rests on conflicting evidence, touches a relationship, exceeds a budget, touches security, or changes the rules. Otherwise the agent holding it decides, records the decision, and moves on; the owner sees these calls in a digest and can reverse any of them.
 
@@ -195,15 +227,16 @@ Each gives the commands, what to commit, how to check it worked and how to undo 
 
 The first release candidate is the tag `v0.1.0-rc.1`. To try an unreleased checkout instead, see [the development loop](docs/design/0001-human-in-the-lead/16-packaging.md#the-development-loop).
 
-This repository is its own Claude Code plugin marketplace. `hitld install` writes the pin for you. `hitld` itself is not published to a package registry, so clone the tag once, anywhere outside your project, and run it from there:
+This repository is its own Claude Code plugin marketplace. `hitld install` writes the pin for you. Each release ships `hitld` in its plugin bundle, the file `human-in-the-lead-plugin-<tag>.tgz` on the release page, so there is nothing to clone: unpack the bundle once, anywhere outside your project, and run `hitld` from there. Publishing `hitld` to a package registry is separate work, with no date set.
 
 ```bash
-git clone --branch v0.1.0-rc.1 --depth 1 https://github.com/arobison/human-in-the-lead.git
+mkdir hitld-v0.1.0-rc.1
+curl -fsSL https://github.com/arobison/human-in-the-lead/releases/download/v0.1.0-rc.1/human-in-the-lead-plugin-v0.1.0-rc.1.tgz | tar -xz -C hitld-v0.1.0-rc.1
 cd your-project
-node ../human-in-the-lead/core/bin/hitld.mjs install --key W --ref v0.1.0-rc.1 --repo arobison/human-in-the-lead
+node ../hitld-v0.1.0-rc.1/human-in-the-lead/core/bin/hitld.mjs install --key W --ref v0.1.0-rc.1 --repo arobison/human-in-the-lead
 ```
 
-`--key` is your project's tracker ID key (for example `W`); it is needed the first time, when there is no `.human-in-the-lead/policy.json` yet. If you have `hitld` on your path, the command is `hitld install --ref v0.1.0-rc.1 --repo arobison/human-in-the-lead` (plus `--key` the first time). Keep the clone: the pre-commit commit guard that install writes runs the `hitld` it was installed from, so install again from the new tag's checkout when you upgrade.
+`--key` is your project's tracker ID key (for example `W`); it is needed the first time, when there is no `.human-in-the-lead/policy.json` yet. If you have `hitld` on your path (the bundle's `human-in-the-lead/bin/hitld` runs it), the command is `hitld install --ref v0.1.0-rc.1 --repo arobison/human-in-the-lead` (plus `--key` the first time). The commit guard hooks that install writes find `hitld` each time they run: `hitld` on your path first, then the pinned plugin's own copy once Claude Code has installed it, then the unpacked bundle install ran from. Each says when the one it found is not the pinned version, and when none is found it warns and lets the commit through, since the merge runs the same checks.
 
 Install writes the project's committed `.claude/settings.json`, pinned to the tag, so the marketplace needs no separate `claude plugin marketplace add`:
 
@@ -243,7 +276,7 @@ Each fresh agent pays to learn the codebase, so a project's knowledge base is a 
 
 ## Status and roadmap
 
-This repository holds the design and the milestone "Usable in a consuming project": the neutral core and the `hitld` command, the files tracker, the ledger and run continuity, the environment resource manager, the executor contract, the orchestrator skill with the Claude Code adapter, decision rights with precedent, the quota reserve, packaging, and offline evals. It is under design review and not released yet; the rest of "One signal end to end" follows it. Most of the design's [open questions](docs/design/0001-human-in-the-lead/22-open-questions.md) are decided; the rest wait on the owner.
+This repository holds the design and the milestone "Usable in a consuming project": the neutral core and the `hitld` command, the files tracker, the ledger and run continuity, the environment resource manager, the executor contract, the orchestrator skill with the Claude Code adapter, decision rights with precedent, the quota reserve, packaging, and offline evals. Its first release candidate, v0.1.0-rc.1, is a pre-release for trying and feedback; the rest of "One signal end to end" follows it. Most of the design's [open questions](docs/design/0001-human-in-the-lead/22-open-questions.md) are decided; the rest wait on the owner.
 
 Milestones are named by their outcomes, never numbered, and ordered by dependency, without dates ([full list](docs/design/0001-human-in-the-lead/21-scope.md#212-later-milestones)):
 
@@ -277,6 +310,7 @@ Milestones are named by their outcomes, never numbered, and ordered by dependenc
    - Outside contributors;
    - Shipping, Incident response, Release attestations;
    - More backends and channels, Codex adapter, Other harnesses.
+- **Beyond these, not designed yet:** cells of product builders across an organization, requests and dependencies between cells' agents, and a leadership team with its own agents ([where this is going](#where-this-is-going)).
 
 ## Giving feedback
 

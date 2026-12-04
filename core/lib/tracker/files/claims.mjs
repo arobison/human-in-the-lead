@@ -16,14 +16,16 @@
 // - Claim branches made before HITLD-82 hold the old keys (`status: In progress`, `claimed:`);
 //   the branches are read through `fromLegacy` (tree.mjs), so those claims still count.
 //
-// Claim and close commits carry `Work-Item:` and `Dispatch:`; the executor's own commits add the
-// `Agent-*` trailers (the owner's answer to Q5, 2026-11-14)
-// (design part 22). Nothing here pushes.
+// Claim and close commits carry `Work-Item:`, `Dispatch:` and, when HITLD_ROLE is executor,
+// `Agent-Role: executor` (HITLD-1037); the executor's own commits add the other `Agent-*`
+// trailers (the owner's answer to Q5, 2026-11-14) (design part 22). Nothing here pushes.
 
 import { applyPatch } from './format.mjs';
-import { findEntry, writeStored } from './edit.mjs';
+import { findEntry, writeKeys, writeStored } from './edit.mjs';
 import { git, idNumber, loadPlaces, refPlaces } from './tree.mjs';
 import { CodedError } from '../../cli/errors.mjs';
+import { DISPATCH_ID } from '../../ledger/ids.mjs';
+import { checkCommits, readBranchCommits } from '../../dco/check.mjs';
 
 /**
  * @typedef {import('./config.mjs').Layout} Layout
@@ -204,7 +206,7 @@ export function findClaims(root, layout, { cache } = {}) {
 /**
  * Claims that do not match the ledger's in-flight dispatches, both ways (design part 3.2): a
  * claim branch whose dispatch has no open dispatch, and an open dispatch with no claim branch.
- * Only claimants that are dispatch IDs (`D-<n>`) are matched; a person's handle is not a dispatch.
+ * Only claimants that are dispatch IDs (`D-<n>` of before, or unique ones: ledger/ids.mjs) are matched; a person's handle is not a dispatch.
  * @param {ClaimedItem[]} claims @param {string[]} inflight dispatch IDs without a terminal event
  * @returns {string[]} problems
  */
@@ -216,7 +218,7 @@ export function findOrphans(claims, inflight) {
   for (const c of claims) {
     for (const cl of c.claims) {
       claimants.add(cl.claimant);
-      if (/^D-[1-9]\d*$/.test(cl.claimant) && !open.has(cl.claimant)) {
+      if (DISPATCH_ID.test(cl.claimant) && !open.has(cl.claimant)) {
         problems.push(
           `${c.id} is claimed by ${cl.claimant} on ${cl.branch}, but that dispatch is not in flight (an abandoned branch?)`,
         );
@@ -250,19 +252,43 @@ function commitOnly(root, files, message) {
   return git(root, ['rev-parse', 'HEAD']).trim();
 }
 
-/** @param {string} id @param {string} claimant */
-const trailers = (id, claimant) =>
-  [`Work-Item: ${id}`, ...(/^D-[1-9]\d*$/.test(claimant) ? [`Dispatch: ${claimant}`] : [])].join(
-    '\n',
-  );
+/** The largest token cap a claim carries: twelve digits, as the budget hook reads it. */
+export const MAX_BUDGET_TOKENS = 999_999_999_999;
+
+/**
+ * The claim and close commits' trailers: `Work-Item`, `Dispatch` when the claimant is a dispatch,
+ * `Agent-Role: executor` when the environment names the executor role (HITLD_ROLE), as every
+ * other executor commit carries it (HITLD-1037), so an executor never amends its claim or close to
+ * add it; and the claim's token cap. Only the executor role is written: another role on a claim or
+ * close would stop counting as an independent milestone check (authorRoles), and a person with
+ * HITLD_ROLE set would get an agent commit that skips the sign-off (dco/check.mjs).
+ * @param {string} id @param {string} claimant @param {NodeJS.ProcessEnv} env
+ * @param {number | null} [budget]
+ */
+const trailers = (id, claimant, env, budget = null) =>
+  [
+    `Work-Item: ${id}`,
+    ...(DISPATCH_ID.test(claimant) ? [`Dispatch: ${claimant}`] : []),
+    ...(env.HITLD_ROLE === 'executor' ? ['Agent-Role: executor'] : []),
+    ...(budget ? [`Budget-Tokens: ${budget}`] : []),
+  ].join('\n');
 
 /**
  * Write the claim commit for an item on the current (executor) branch.
  * @param {string} root @param {Layout} layout @param {string} id @param {string} claimant
- * @param {{ branch?: string }} [options] branch: refuse unless HEAD is on it
+ * @param {{ branch?: string, budgetTokens?: number | null, env?: NodeJS.ProcessEnv }} [options]
+ *   branch: refuse unless HEAD is on it; budgetTokens: the dispatch's token cap, written as a
+ *   `Budget-Tokens` trailer so the budget hook can read it where there is no private store
+ *   (HITLD-841); env: where HITLD_ROLE is read for the Agent-Role trailer (default process.env)
  * @returns {{ commit: string, branch: string }}
  */
-export function claimItem(root, layout, id, claimant, { branch } = {}) {
+export function claimItem(
+  root,
+  layout,
+  id,
+  claimant,
+  { branch, budgetTokens = null, env = process.env } = {},
+) {
   const here = currentBranch(root);
   if (!here) throw new Error('claim from a branch, not a detached HEAD');
   if (here === layout.mainBranch) {
@@ -273,6 +299,16 @@ export function claimItem(root, layout, id, claimant, { branch } = {}) {
   }
   if (branch && branch !== here) throw new Error(`this working tree is on ${here}, not ${branch}`);
   if (!claimant.trim()) throw new Error('a claim needs a claimant (a dispatch ID)');
+  // At most twelve digits: the budget hook reads no longer figure (hooks/input.mjs).
+  if (
+    budgetTokens !== null &&
+    !(Number.isSafeInteger(budgetTokens) && budgetTokens > 0 && budgetTokens <= MAX_BUDGET_TOKENS)
+  ) {
+    throw new CodedError(
+      'usage',
+      `a token cap is a whole number of tokens from 1 to ${MAX_BUDGET_TOKENS}`,
+    );
+  }
   const entry = findEntry(root, layout, id);
   if (!entry?.data) throw new CodedError('not-found', `${id} is not in this working tree`);
   const d = entry.data;
@@ -294,18 +330,63 @@ export function claimItem(root, layout, id, claimant, { branch } = {}) {
   writeStored(root, layout, entry.path, stored, entry.body);
   const commit = commitOnly(root, [entry.path], {
     subject: `claim: ${id}`,
-    body: trailers(id, claimant),
+    body: trailers(id, claimant, env, budgetTokens),
   });
   return { commit, branch: here };
 }
 
 /**
+ * Refuse an executor's close while a commit of its branch would fail the dco check in pull-request
+ * mode: an agent commit with no `Dispatch:` or `Agent-Role:` trailer, and no `Signed-off-by` from
+ * its author either (HITLD-1001). The branch's commits are those on no main-branch ref: the local
+ * one or a remote's, matched by exact name. With no such ref there is nothing to read them against,
+ * and nothing is refused. When no main ref shares a commit with HEAD (a shallow clone whose fork
+ * point is not fetched), the walk would list main's own commits, so nothing is refused and the
+ * returned reason says the trailers were not checked. The executor finds an untrailered commit
+ * here, before its report, rather than the merge queue after the push.
+ * @param {string} root @param {Layout} layout @param {string} id
+ * @returns {string | null} why the trailers were not checked, or null when they were (or there is
+ *   no main ref)
+ */
+function refuseUntrailered(root, layout, id) {
+  const main = layout.mainBranch;
+  const remotes = git(root, ['remote']).split('\n').filter(Boolean);
+  const wanted = new Set([
+    `refs/heads/${main}`,
+    ...remotes.map((r) => `refs/remotes/${r}/${main}`),
+  ]);
+  const refs = git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'])
+    .split('\n')
+    .filter((r) => wanted.has(r));
+  if (!refs.length) return null;
+  const forked = refs.some(
+    (r) => git(root, ['merge-base', 'HEAD', r], { allowFail: true }).trim() !== '',
+  );
+  if (!forked) {
+    return `the branch's commits were not checked for the Dispatch and Agent-Role trailers: no commit of HEAD is on ${refs.join(' or ')} here (a shallow clone?), so where the branch starts is not known`;
+  }
+  const { findings } = checkCommits(readBranchCommits(root, 'HEAD', refs), 'pr');
+  if (!findings.length) return null;
+  throw new CodedError(
+    'not-permitted',
+    [
+      `${id} is not closed: the dco check refuses the pull request over ${findings.length} commit(s) on this branch. An agent's commit passes with a Dispatch or Agent-Role trailer and a person's with a Signed-off-by matching its author; these have neither:`,
+      ...findings.map((f) => `  ${f.sha.slice(0, 12)} ${f.subject}`),
+      'Every commit an executor makes carries the Work-Item, Dispatch and Agent-Role trailers. Before the branch is pushed, add them to those commits and close again; a commit already pushed cannot be fixed by a later commit, so report that under questions.',
+    ].join('\n'),
+  );
+}
+
+/**
  * Set an item to done in the working tree, and commit that one file unless told not to.
  * @param {string} root @param {Layout} layout @param {string} id
- * @param {{ commit?: boolean }} [options]
- * @returns {{ commit: string | null, branch: string | null, path: string, version: string }}
+ * @param {{ commit?: boolean, report?: string, env?: NodeJS.ProcessEnv }} [options] report: the
+ *   executor's report in the fixed shape, written into the closing commit's message body; env:
+ *   where HITLD_ROLE is read for the Agent-Role trailer (default process.env)
+ *   trailers_unchecked: why an executor's branch commits were not checked for the dco trailers
+ * @returns {{ commit: string | null, branch: string | null, path: string, version: string, trailers_unchecked?: string }}
  */
-export function closeItem(root, layout, id, { commit = true } = {}) {
+export function closeItem(root, layout, id, { commit = true, report, env = process.env } = {}) {
   const entry = findEntry(root, layout, id);
   if (!entry?.data) throw new CodedError('not-found', `${id} is not in this working tree`);
   const d = entry.data;
@@ -329,13 +410,28 @@ export function closeItem(root, layout, id, { commit = true } = {}) {
       `close ${id} in the branch that does the work, not on ${layout.mainBranch}`,
     );
   }
+  const unchecked =
+    commit && !solo && env.HITLD_ROLE === 'executor' ? refuseUntrailered(root, layout, id) : null;
+  // Only the state line changes; the other keys stay where the file has them (HITLD-261).
   const stored = applyPatch(entry.data, { state: 'done' }, layout);
-  const version = writeStored(root, layout, entry.path, stored, entry.body);
+  const version = writeKeys(root, layout, entry.path, stored, ['state']);
   const claimant = String(d.claimed_by ?? '');
+  // The report rides in the closing commit's body, before its trailers (HITLD-746): the commit
+  // is the report, which `hitld dispatch reconcile` reads from the branch head (HITLD-780).
+  const told = typeof report === 'string' ? report.replace(/\r\n?/g, '\n').trim() : '';
   const sha = commit
-    ? commitOnly(root, [entry.path], { subject: `close: ${id}`, body: trailers(id, claimant) })
+    ? commitOnly(root, [entry.path], {
+        subject: `close: ${id}`,
+        body: told ? `${told}\n\n${trailers(id, claimant, env)}` : trailers(id, claimant, env),
+      })
     : null;
-  return { commit: sha, branch: here, path: entry.path, version };
+  return {
+    commit: sha,
+    branch: here,
+    path: entry.path,
+    version,
+    ...(unchecked ? { trailers_unchecked: unchecked } : {}),
+  };
 }
 
 /**

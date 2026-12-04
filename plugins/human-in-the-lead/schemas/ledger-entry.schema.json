@@ -1,8 +1,42 @@
 {
   "$id": "ledger-entry",
   "title": "Ledger entry",
-  "description": "One line of ledger.jsonl in the private store (design parts 5.4 and 13.1). Append-only: corrections are new events that reference the old one. The ledger is internal as a whole, so lines carry no classification. Events: the ten of part 5.4, plus sent (a question was shown to its decider), logged (a call the orchestrator made without asking) and, for orchestrator continuity, run-started, lease-taken and lease-released (part 13.1). merge-approved records the owner's answer to a batch presented in owner merge mode (all of it, or a list), bound to that presentation and written by the session the owner said it in; the session holding the lease applies it. For the watchdog (part 5.2): stalled (a dispatch showed no progress for too long, or passed its deadline, with the ladder step taken), poked (its agent was asked to report its status), interrupted (it was stopped, and continues as a follow-up with its commits kept; it ends the dispatch). For quota pauses (part 12.5): paused (the quota gate stopped autonomous dispatch, with the limit and when its window resets) and resumed. The trust record of the approval is written once, when it is applied. dispatched is recorded before the harness is called; started is recorded when the harness has accepted the dispatch, and carries its harness_ref. Version 2 (HITLD-82) renamed claimed to started, question to asked, released to unclaimed, outcome to result and handle to harness_ref; the reader takes a version 1 line in the old names, permanently, since the ledger is never rewritten.",
-  "x-hitld-schema-version": 2,
+  "description": "One line of a ledger file in the private store (design parts 5.4 and 13.1): ledger/<writer>.jsonl, one file per writer, or ledger.jsonl, the single file every writer shared before version 3, read and never appended to. Append-only: corrections are new events that reference the old one. The ledger is internal as a whole, so lines carry no classification. Events: the ten of part 5.4, plus sent (a question was shown to its decider), logged (a call the orchestrator made without asking) and, for orchestrator continuity, run-started, lease-taken and lease-released (part 13.1). merge-approved records the owner's answer to a batch presented in owner merge mode (all of it, or a list), bound to that presentation and written by the session the owner said it in; the session holding the lease applies it. For the watchdog (part 5.2): stalled (a dispatch showed no progress for too long, or passed its deadline, with the ladder step taken), poked (its agent was asked to report its status), interrupted (it was stopped, and continues as a follow-up with its commits kept; it ends the dispatch). For quota pauses (part 12.5): paused (the quota gate stopped autonomous dispatch, with the limit and when its window resets) and resumed. friction (HITLD-595, part 18.4): one sighting of a friction class, read from the harness's record of a session by hitld friction scan, or recorded by the chief of staff as it recognizes one (self_recognized); its ID is its class and its evidence's ID, so a second scan appends nothing. context-measured (HITLD-796, part 13.1): the share of its context the session holding the lease has used, read by the chief of staff from the harness's record of that session; session and host name the holder, by the chief of staff, and the hand-over is due once it reaches policy orchestrator.handover_context_share. scope-ended (HITLD-877): the owner ended a run scope; decision names its decision, by the session that recorded it, notes the owner's reason, and that decision opens no scope again. The trust record of the approval is written once, when it is applied. dispatched is recorded before the harness is called; started is recorded when the harness has accepted the dispatch, and carries its harness_ref. Version 2 (HITLD-82) renamed claimed to started, question to asked, released to unclaimed, outcome to result and handle to harness_ref; the reader takes a version 1 line in the old names, permanently, since the ledger is never rewritten. Version 3 (HITLD-74) is the first written to per-writer files, with event and dispatch IDs unique by construction (a prefix and 16 characters of Crockford base32: time, then random); the numbered E-<n> and D-<n> of versions 1 and 2 keep their meaning. Version 4 (HITLD-1112, design 4.5) adds requested_by, accountable and acted_by, which the writer fills on every line it appends, from the event and the session it runs in, never from a caller: a line written before it reads unchanged, a missing accountable read as owner and a missing acted_by as unknown.",
+  "x-hitld-schema-version": 4,
+  "$defs": {
+    "requestedBy": {
+      "description": "What asked for an action: a decision or item ID, or owner.",
+      "anyOf": [
+        {
+          "$ref": "common#/$defs/id"
+        },
+        {
+          "const": "owner"
+        }
+      ]
+    },
+    "accountable": {
+      "description": "The human answerable for an action, by role. Only owner today (decision HITLD-1097); a missing one reads as owner.",
+      "enum": ["owner"]
+    },
+    "actedBy": {
+      "description": "The agent that acted, as the session it ran in attests it (its environment: HITLD_ROLE, a dispatch's HITLD_DISPATCH, the session the run resolves), never as a caller names it. role: the acting role, absent when the session gave none; session: the session, never for an executor, which inherits its orchestrator's variables; dispatch: an executor's dispatch. A missing acted_by reads as unknown.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "$ref": "common#/$defs/name"
+        },
+        "session": {
+          "$ref": "common#/$defs/text"
+        },
+        "dispatch": {
+          "$ref": "common#/$defs/dispatchId"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    }
+  },
   "type": "object",
   "properties": {
     "schema_version": {
@@ -34,7 +68,10 @@
         "poked",
         "interrupted",
         "paused",
-        "resumed"
+        "resumed",
+        "friction",
+        "context-measured",
+        "scope-ended"
       ]
     },
     "run": {
@@ -57,7 +94,7 @@
       "$ref": "common#/$defs/text"
     },
     "role": {
-      "description": "executor, acceptance, adversary, reviewer, triager, and so on.",
+      "description": "executor, acceptance, adversary, reviewer, triager, and so on. On merge-approved: the acting role of an approval given under the owner's delegation (chief-of-staff, HITLD-872); absent on the owner's own approval.",
       "$ref": "common#/$defs/name"
     },
     "worktree": {
@@ -149,6 +186,7 @@
       "minimum": 0
     },
     "duration_ms": {
+      "description": "On reported: how long the run took, as the harness's completion notification gives it; null when it gives none. The queue's wall-time path does not read it (HITLD-1045): a dispatch's wall time is the span from its first dispatched event to its first reported one, by their at, corrections left out, read per size tier as milliseconds per token.",
       "type": ["integer", "null"],
       "minimum": 0
     },
@@ -181,7 +219,7 @@
       "$ref": "common#/$defs/text"
     },
     "session": {
-      "description": "The orchestrator session: on run-started and lease-taken, the session that now holds the lease; on lease-released, the session that gave it up or was retired. On logged, and on any other event a session writes without a dispatch (asked, sent, answered, verified, merged, reverted): the session that wrote it.",
+      "description": "The orchestrator session: on run-started and lease-taken, the session that now holds the lease; on lease-released, the session that gave it up or was retired. On friction: the session whose record it was read from. On logged, and on any other event a session writes without a dispatch (asked, sent, answered, verified, merged, reverted): the session that wrote it.",
       "$ref": "common#/$defs/text"
     },
     "host": {
@@ -209,7 +247,7 @@
       "enum": ["item", "derived"]
     },
     "decision": {
-      "description": "The decision item a question, its showing or its answer is about.",
+      "description": "The decision item a question, its showing or its answer is about. On dispatched: the owner's run-scope decision the chief of staff started it under (HITLD-877). On merge-approved: the owner's decision a delegated approval was given under (HITLD-872), with role naming the acting role; absent on the owner's own approval.",
       "$ref": "common#/$defs/id"
     },
     "delivery": {
@@ -233,7 +271,7 @@
       "enum": ["headless", "interactive"]
     },
     "reason": {
-      "description": "On lease-released: handover (the holder wrote the hand-over and gave the lease up) or ended (the chief of staff saw the session end without one, and retired it). On stalled: no_progress (nothing observed for the dispatch's stall time), deadline (past its start-to-finish deadline), limit (cut off by a usage limit: quiet across a quota pause, found after the reset) or exited (a headless run's process ended without a result). On resumed: reset (the limiting window reset) or budget (the gate allows dispatch again before the reset: a raised budget or reserve, or new readings). On reported: executor-permissions (the report showed commands the contract requires, hitld, node, npm or git, refused by the executor's permission mode; the result is blocked, and its notes name the commands).",
+      "description": "On lease-released: handover (the holder wrote the hand-over and gave the lease up) or ended (the chief of staff saw the session end without one, and retired it). On stalled: no_progress (nothing observed for the dispatch's stall time), deadline (past its start-to-finish deadline), limit (cut off by a usage limit: quiet across a quota pause, found after the reset) or exited (a headless run's process ended without a result, or the orchestrator process a background agent ran inside exited before it reported). On resumed: reset (the limiting window reset) or budget (the gate allows dispatch again before the reset: a raised budget or reserve, or new readings). On reported: executor-permissions (the report showed commands the contract requires, hitld, node, npm or git, refused by the executor's permission mode; the result is blocked, and its notes name the commands).",
       "enum": [
         "handover",
         "ended",
@@ -259,7 +297,7 @@
       "$ref": "common#/$defs/timestamp"
     },
     "branches": {
-      "description": "On merge-approved: the presented branches the owner approved.",
+      "description": "On merge-approved: the presented branches the owner approved. On lease-released with reason handover: the branches whose pull requests the owner approved or was shown and that still waited to merge (HITLD-823); the session that handed over may still run hitld merge limited to these branches, until a successor takes the lease and for at most policy run.lease_expiry_seconds (1800 by default) after the release.",
       "$ref": "common#/$defs/texts"
     },
     "presented_at": {
@@ -267,7 +305,7 @@
       "$ref": "common#/$defs/timestamp"
     },
     "by": {
-      "description": "On lease-released and merge-approved: the session that recorded it (the holder itself, or the chief of staff).",
+      "description": "On lease-released and merge-approved: the session that recorded it (the holder itself, or the chief of staff). On dispatched under a run scope: the chief of staff's session that started it (HITLD-877).",
       "$ref": "common#/$defs/text"
     },
     "policy_hash": {
@@ -278,6 +316,83 @@
     "scope": {
       "description": "On run-started: what the run covers.",
       "$ref": "run-state#/$defs/scope"
+    },
+    "friction_class": {
+      "description": "On friction: the class (core/lib/friction/friction.mjs). Deterministic classes are read from the session record with no model; semantic ones (owner-correction, repeated-instruction, owner-did-work, bundled-question, already-decided) by an independent reader, or by the chief of staff as it recognizes one.",
+      "enum": [
+        "question-dropped",
+        "question-repeated",
+        "worker-restart",
+        "owner-interrupt",
+        "compaction",
+        "reply-lost",
+        "permission-denied",
+        "owner-correction",
+        "repeated-instruction",
+        "owner-did-work",
+        "bundled-question",
+        "already-decided"
+      ]
+    },
+    "source": {
+      "description": "On friction: whose action shows it: the owner, a delegate or the system.",
+      "enum": ["owner", "delegate", "system"]
+    },
+    "evidence": {
+      "description": "On friction: where it shows, by reference: the session record's ID for the event or message and its time, and for a semantic class a short exact quote. Never more of the text.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "common#/$defs/text"
+        },
+        "at": {
+          "$ref": "common#/$defs/timestamp"
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": ["ref", "at"],
+      "additionalProperties": false
+    },
+    "decisions": {
+      "description": "On friction: the owner decisions settled by then (answered events, not a default), so rates are taken per decision, not per day.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "cause": {
+      "description": "On friction, when the class has one: what caused it, such as restart for a question a restart dropped, or box-open for a reply written while a question box was open.",
+      "$ref": "common#/$defs/name"
+    },
+    "confidence": {
+      "description": "On friction of a semantic class read by the independent reader: its confidence, from 0 to 1.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "self_recognized": {
+      "description": "On friction: true when the chief of staff recorded it as it recognized it, so the independent reader's reading can be compared with it.",
+      "type": "boolean"
+    },
+    "context_share": {
+      "description": "On context-measured: the share of its context window the orchestrator holding the lease has used, as the chief of staff read it from the harness's record of that session (HITLD-794).",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "requested_by": {
+      "description": "Version 4 (HITLD-1112): what asked for this, filled by the writer from the event: on merge-approved, the decision a delegated approval was given under, or owner for the owner's own; on dispatched and scope-ended, its decision when it has one; on any other event about an item, other than a question's, the item. Absent where none of these applies.",
+      "$ref": "#/$defs/requestedBy"
+    },
+    "accountable": {
+      "description": "Version 4 (HITLD-1112): the human answerable for this event, by role; the writer fills it on every line. A missing one reads as owner.",
+      "$ref": "#/$defs/accountable"
+    },
+    "acted_by": {
+      "description": "Version 4 (HITLD-1112): the agent that wrote this event, as its session attests it; the writer fills it and discards one the caller gives. A missing one reads as unknown.",
+      "$ref": "#/$defs/actedBy"
     }
   },
   "required": ["schema_version", "id", "event", "at"],

@@ -6,6 +6,7 @@ state: proposed
 created: 2026-11-19
 project: HITLD-15
 needs: [HITLD-165]
+constraint_of: [HITLD-567 c1]
 ---
 
 ## Why
@@ -27,3 +28,9 @@ The owner decided (HITLD-509, 530, 549, 550) that the quota gate follows an even
 ## Notes
 
 Needs the probe (HITLD-165) and the declared-figure path (HITLD-149). Design is settled in the cited decisions; code, skill, schema and policy changes need the owner's own yes to merge. Placement is the chief of staff's, a proposal for the owner to move.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+See HITLD-848: the cap answers to the quota through the learned `k`.
+
+Checked: searched work/items for the same change before amending; no duplicate.

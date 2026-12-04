@@ -20,7 +20,16 @@ import { schemas } from '../lib/schema/registry.mjs';
 import { exportStore, importStore, syncStore } from '../lib/store/sync.mjs';
 import { formatOf, open, seal } from '../lib/store/sealed.mjs';
 import { generateIdentity, parseHeader } from '../lib/store/age.mjs';
-import { git, head, isMachineLocal, mergeAppendOnly, snapshot } from '../lib/store/git.mjs';
+import {
+  createBundle,
+  git,
+  head,
+  isMachineLocal,
+  mergeAppendOnly,
+  mergeIncoming,
+  snapshot,
+} from '../lib/store/git.mjs';
+import { VERSION } from '../lib/version.mjs';
 import { INDEX_FILE, readIndex, rebuildIndex } from '../lib/store/index-db.mjs';
 import { sealFormat1 } from './helpers/format1.mjs';
 import { tempDir } from './helpers/tmp.mjs';
@@ -74,7 +83,7 @@ function versions() {
 test('round trip: the text history moves to another store; machine-local files and the index stay', async () => {
   const { dir, file } = fixture();
   const a = openStore(join(dir, 'stores', 'a'));
-  question(a, 'E-1', 1);
+  const mine = String(question(a, 'E-1', 1).file);
   question(a, 'E-2', 2);
   a.write('precedents/P-1.json', '{"id":"P-1"}\n');
   a.write('run-state.json', '{"secret-to-this-machine":true}\n');
@@ -104,7 +113,10 @@ test('round trip: the text history moves to another store; machine-local files a
     .stdout.toString('utf8')
     .trim()
     .split('\n');
-  assert.deepEqual(committed.sort(), ['.gitignore', 'ledger.jsonl', 'precedents/P-1.json']);
+  // The ledger is this writer's own file; its writer record is machine-local and stays.
+  assert.match(mine, /^ledger\/w-[0-9a-f]{16}\.jsonl$/);
+  assert.ok(a.read('ledger-writer.json'));
+  assert.deepEqual(committed.sort(), ['.gitignore', mine, 'precedents/P-1.json']);
 
   // The other device opens it with its own key.
   const b = openStore(join(dir, 'stores', 'b'));
@@ -113,15 +125,20 @@ test('round trip: the text history moves to another store; machine-local files a
   assert.equal(r.format, 2);
   assert.equal(r.result, 'fast-forward');
   assert.equal(r.head, out.head);
-  assert.equal(b.read('ledger.jsonl'), a.read('ledger.jsonl'));
+  assert.equal(b.read(mine), a.read(mine));
   assert.equal(b.read('precedents/P-1.json'), '{"id":"P-1"}\n');
-  for (const local of ['run-state.json', 'run/checkpoints/slot-0.json', 'primary-checkout.json']) {
+  for (const local of [
+    'run-state.json',
+    'run/checkpoints/slot-0.json',
+    'primary-checkout.json',
+    'ledger-writer.json',
+  ]) {
     assert.equal(b.read(local), null, local);
   }
   assert.equal(b.read('usage/snapshots.jsonl'), null);
   // The index was rebuilt from the text on this side.
-  assert.deepEqual(await readIndex(b), { events: 2, index_version: 1 });
-  assert.deepEqual(b.list(), ['index.sqlite', 'ledger.jsonl', 'precedents/P-1.json']);
+  assert.deepEqual(await readIndex(b), { events: 2, dispatches: 0, index_version: 2 });
+  assert.deepEqual(b.list(), ['index.sqlite', mine, 'precedents/P-1.json']);
 });
 
 test('both machines write, then sync both ways: each ends with the same history', async () => {
@@ -135,9 +152,9 @@ test('both machines write, then sync both ways: each ends with the same history'
   question(a, 'E-1', 1);
   await syncStore(opts(a.root, file)); // a writes the file
   await syncStore(asB(b.root)); // b takes it and writes back
-  assert.equal(b.read('ledger.jsonl'), a.read('ledger.jsonl'));
+  assert.deepEqual(readLedger(b).events, readLedger(a).events);
 
-  // Distinct event IDs on each side (as reserved ID blocks would give), plus a file only one side changed.
+  // Distinct event IDs on each side, each in its writer's own file, plus a file only one side changed.
   question(a, 'E-a1', 3);
   question(b, 'E-b1', 2);
   b.append('trust/events.jsonl', '{"area":"cache","at":"2026-11-14T10:05:00Z"}\n');
@@ -148,14 +165,14 @@ test('both machines write, then sync both ways: each ends with the same history'
   assert.equal(back.imported?.ok && back.imported.result, 'merged');
   const toB = await syncStore(asB(b.root));
   assert.equal(toB.ok, true);
-  assert.equal(a.read('ledger.jsonl'), b.read('ledger.jsonl'));
+  assert.deepEqual(readLedger(a).events, readLedger(b).events);
   assert.deepEqual(
     readLedger(a).events.map((e) => e.id),
     ['E-1', 'E-b1', 'E-a1'],
   );
   assert.equal(readLedger(a).problems.length, 0);
   assert.equal(a.read('trust/events.jsonl'), b.read('trust/events.jsonl'));
-  assert.deepEqual(await readIndex(b), { events: 3, index_version: 1 });
+  assert.deepEqual(await readIndex(b), { events: 3, dispatches: 0, index_version: 2 });
 });
 
 test('a key the file was not encrypted to is refused, and nothing changes', async () => {
@@ -242,7 +259,9 @@ test('format 1: a file an earlier version wrote still imports with its passphras
   const r = await importStore({ ...opts(b, FORMAT_1_FIXTURE), passphrase: PASS });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.format, 1);
-  assert.equal(r.result, 'fast-forward');
+  // Not a fast-forward: this release keeps one more path on the machine (ledger-writer.json), so
+  // its .gitignore, which is always this side's, differs from the file's.
+  assert.equal(r.result, 'merged');
   assert.deepEqual(
     readLedger(openStore(b)).events.map((e) => e.id),
     ['E-1'],
@@ -360,6 +379,8 @@ test('a newer schema, an unknown export format, or a costly format-1 header is r
   await assert.rejects(importStore(opts(join(dir, 'b'), file)), { code: 'damaged' });
 });
 
+// Expected to skip on no platform CI runs: the tests job installs age, and a skip there fails the
+// job (core/test/expected-skips.json). A machine without age skips this one locally.
 const AGE = ['age', 'age-keygen'].every(
   (cmd) => spawnSync(cmd, ['--version'], { encoding: 'utf8' }).status === 0,
 );
@@ -395,18 +416,22 @@ test(
   },
 );
 
-test('a conflict stops the import with nothing written: the same event ID twice, or a file changed on both sides', async () => {
+test('a conflict stops the import with nothing written: the same event ID twice in the shared ledger of before, or a file changed on both sides', async () => {
   const { dir, file } = fixture();
   const a = openStore(join(dir, 'a'));
   const b = openStore(join(dir, 'b'));
-  question(a, 'E-1', 1);
+  /** A line of the single ledger.jsonl every writer shared before HITLD-74. */
+  const legacy = (/** @type {string} */ id, /** @type {number} */ n) =>
+    `${JSON.stringify({ schema_version: 2, id, event: 'asked', decision: `W-${n}`, at: at(n) })}\n`;
+  a.append('ledger.jsonl', legacy('E-1', 1));
   a.write('precedents/P-1.json', '{"v":0}\n');
   exportStore(opts(a.root, file));
   await importStore(opts(b.root, file));
 
-  // Each machine allocates the next ID on its own: two different E-2 events.
-  question(a, 'E-2', 2);
-  question(b, 'E-2', 3);
+  // Before HITLD-74 each machine numbered the next event on its own: two different E-2 events in
+  // the one file. Old ledgers are not reconciled: that still stops the import.
+  a.append('ledger.jsonl', legacy('E-2', 2));
+  b.append('ledger.jsonl', legacy('E-2', 3));
   exportStore(opts(a.root, file));
   const ledgerBefore = b.read('ledger.jsonl');
   const headBefore = snapshot(b.root, 'test');
@@ -433,6 +458,46 @@ test('a conflict stops the import with nothing written: the same event ID twice,
   assert.equal(c.read('precedents/P-1.json'), '{"v":2}\n');
 });
 
+/**
+ * A repository outside the store with one commit, and a worktree of it at `at`, as
+ * `hitld dispatch start` makes an executor's (HITLD-763).
+ * @param {string} dir @param {string} at
+ */
+function checkout(dir, at) {
+  const repo = join(dir, 'repo');
+  const run = (/** @type {string[]} */ args) => {
+    const r = spawnSync('git', args, {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@localhost',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@localhost',
+      },
+    });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  if (!existsSync(join(repo, '.git'))) {
+    mkdirSync(repo, { recursive: true });
+    run(['init', '-q', '--initial-branch=main']);
+    writeFileSync(join(repo, 'README.md'), 'code\n');
+    run(['add', 'README.md']);
+    run(['commit', '-q', '-m', 'first']);
+  }
+  run(['worktree', 'add', '-q', '-b', `b-${at.length}-${Date.now()}`, at]);
+}
+
+/** @param {string} root @returns {string[]} the paths at the head of the store's history */
+const committed = (root) =>
+  git(root, ['ls-tree', '-r', '--name-only', '-z', 'HEAD'])
+    .stdout.toString('utf8')
+    .split('\0')
+    .filter(Boolean);
+
 test('a machine-local file that arrives in a bundle is refused', async () => {
   const { dir, file } = fixture();
   const a = openStore(join(dir, 'a'));
@@ -441,11 +506,214 @@ test('a machine-local file that arrives in a bundle is refused', async () => {
   a.write('run-state.json', '{}\n');
   git(a.root, ['add', '-f', 'run-state.json']);
   git(a.root, ['commit', '-q', '-m', 'force a machine-local file in']);
-  exportStore(opts(a.root, file));
+  // This version's export drops it from the index (HITLD-763), so the bundle is sealed by hand,
+  // as an earlier version, or another program, could have written it.
+  const manifest = {
+    project: 'fixture',
+    schema_versions: versions(),
+    head: /** @type {string} */ (head(a.root)),
+    branch: 'main',
+    created_at: at(2),
+    hitld_version: VERSION,
+    recipients: [DEVICE.recipient],
+  };
+  writeFileSync(file, seal(manifest, createBundle(a.root), [DEVICE.recipient]));
   const r = await importStore(opts(join(dir, 'b'), file));
   assert.equal(r.ok, false);
   assert.equal(r.conflicts?.[0].path, 'run-state.json');
   assert.equal(existsSync(join(dir, 'b', 'run-state.json')), false);
+  // The next export leaves it out of the history's head, and the file stays on this machine.
+  exportStore(opts(a.root, file));
+  assert.equal(committed(a.root).includes('run-state.json'), false);
+  assert.equal(a.read('run-state.json'), '{}\n');
+});
+
+test('an executor worktree under the store is machine-local: the export never commits it, and another store imports the export', async () => {
+  const { dir, file } = fixture();
+  const a = openStore(join(dir, 'a'));
+  question(a, 'E-1', 1);
+  checkout(dir, join(a.root, 'worktrees', 'D-1'));
+  assert.equal(isMachineLocal('worktrees/D-1'), true);
+  exportStore(opts(a.root, file));
+  assert.equal(
+    committed(a.root).some((p) => p.startsWith('worktrees/')),
+    false,
+  );
+  const r = await importStore(opts(join(dir, 'b'), file));
+  assert.equal(r.ok, true);
+  assert.equal(existsSync(join(dir, 'b', 'worktrees')), false);
+  // The worktree is still there on this machine.
+  assert.equal(readFileSync(join(a.root, 'worktrees', 'D-1', 'README.md'), 'utf8'), 'code\n');
+});
+
+test('a worktree an earlier version committed as a gitlink leaves the next export, and the files stay', async () => {
+  const { dir, file } = fixture();
+  const a = openStore(join(dir, 'a'));
+  question(a, 'E-1', 1);
+  snapshot(a.root, 'first');
+  checkout(dir, join(a.root, 'worktrees', 'D-1'));
+  git(a.root, ['add', '-f', 'worktrees/D-1']);
+  git(a.root, ['commit', '-q', '-m', 'an earlier version committed the worktree']);
+  assert.ok(
+    git(a.root, ['ls-tree', 'HEAD', 'worktrees/D-1']).stdout.toString().startsWith('160000'),
+  );
+  exportStore(opts(a.root, file));
+  assert.equal(
+    committed(a.root).some((p) => p.startsWith('worktrees/')),
+    false,
+  );
+  assert.equal(existsSync(join(a.root, 'worktrees', 'D-1', 'README.md')), true);
+  const r = await importStore(opts(join(dir, 'b'), file));
+  assert.equal(r.ok, true);
+});
+
+test('the export refuses a gitlink anywhere else in the store, naming the path, and commits nothing', () => {
+  const { dir, file } = fixture();
+  const a = openStore(join(dir, 'a'));
+  question(a, 'E-1', 1);
+  const before = snapshot(a.root, 'first');
+  checkout(dir, join(a.root, 'elsewhere', 'D-2'));
+  question(a, 'E-2', 2);
+  assert.throws(
+    () => exportStore(opts(a.root, file)),
+    (/** @type {any} */ e) =>
+      e.code === 'store-gitlink' &&
+      e.message.includes('elsewhere/D-2') &&
+      e.message.includes('160000') &&
+      e.detail.paths.length === 1,
+  );
+  assert.equal(head(a.root), before);
+  assert.equal(existsSync(file), false);
+});
+
+/**
+ * Seal the store's head as an earlier version, or another program, could have written it: this
+ * version's export refuses a gitlink, so the file is sealed by hand.
+ * @param {string} root @param {string} file
+ */
+function sealHead(root, file) {
+  const manifest = {
+    project: 'fixture',
+    schema_versions: versions(),
+    head: /** @type {string} */ (head(root)),
+    branch: 'main',
+    created_at: at(2),
+    hitld_version: VERSION,
+    recipients: [DEVICE.recipient],
+  };
+  writeFileSync(file, seal(manifest, createBundle(root), [DEVICE.recipient]));
+}
+
+/** @param {string} root @returns {string[]} the gitlinks at the head of the store's history */
+const gitlinksAtHead = (root) =>
+  git(root, ['ls-tree', '-r', '-z', 'HEAD'])
+    .stdout.toString('utf8')
+    .split('\0')
+    .filter((rec) => rec.startsWith('160000 '))
+    .map((rec) => rec.slice(rec.indexOf('\t') + 1));
+
+/** @param {number} n a line of the trust events log, an append-only file */
+const trustLine = (n) => `{"area":"cache","at":"${at(n)}"}\n`;
+
+test('a pull imports a head that carries gitlinks and drops those in its own head, naming each path; the directories stay and an append-only log changed on both sides merges', async () => {
+  const { dir, file } = fixture();
+  const a = openStore(join(dir, 'a'));
+  const b = openStore(join(dir, 'b'));
+  question(a, 'E-1', 1);
+  a.append('trust/events.jsonl', trustLine(1));
+  snapshot(a.root, 'first');
+  // An earlier version committed two checkouts as gitlinks: an executor worktree and one elsewhere.
+  checkout(dir, join(a.root, 'worktrees', 'D-1'));
+  checkout(dir, join(a.root, 'elsewhere', 'D-2'));
+  git(a.root, ['add', '-f', 'worktrees/D-1', 'elsewhere/D-2']);
+  git(a.root, ['commit', '-q', '-m', 'an earlier version committed two checkouts']);
+  assert.deepEqual(gitlinksAtHead(a.root), ['elsewhere/D-2', 'worktrees/D-1']);
+  sealHead(a.root, file);
+
+  // The incoming head carries both: they are left out of the merge and named; the rest arrives.
+  const r = await importStore(opts(b.root, file));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.warnings?.length, 2);
+  assert.match(String(r.warnings?.[0]), /^elsewhere\/D-2 arrived as a gitlink \(mode 160000\)/);
+  assert.match(String(r.warnings?.[1]), /^worktrees\/D-1 arrived as a gitlink/);
+  assert.deepEqual(gitlinksAtHead(b.root), []);
+  assert.equal(existsSync(join(b.root, 'elsewhere')), false);
+  assert.equal(b.read('trust/events.jsonl'), trustLine(1));
+  assert.deepEqual(readLedger(b).events, readLedger(a).events);
+
+  // Both sides append to the same log; then a, whose own head still holds both gitlinks, pulls.
+  a.append('trust/events.jsonl', trustLine(3));
+  b.append('trust/events.jsonl', trustLine(2));
+  const back = join(dir, 'back.hitld');
+  exportStore(opts(b.root, back));
+  const r2 = await importStore(opts(a.root, back));
+  assert.equal(r2.ok, true, JSON.stringify(r2));
+  assert.equal(r2.result, 'merged');
+  assert.equal(r2.warnings?.length, 2);
+  assert.match(
+    String(r2.warnings?.[0]),
+    /^elsewhere\/D-2 is another git checkout .* dropped from the history .*; an export refuses it until it is moved out of the store$/,
+  );
+  assert.match(String(r2.warnings?.[1]), /^worktrees\/D-1 is another git checkout .*changed$/);
+  assert.deepEqual(gitlinksAtHead(a.root), []);
+  assert.equal(a.read('trust/events.jsonl'), trustLine(1) + trustLine(2) + trustLine(3));
+  // The checkouts stay on disk.
+  assert.equal(readFileSync(join(a.root, 'worktrees', 'D-1', 'README.md'), 'utf8'), 'code\n');
+  assert.equal(readFileSync(join(a.root, 'elsewhere', 'D-2', 'README.md'), 'utf8'), 'code\n');
+  // The one outside the machine-local paths still stops an export, as before (HITLD-763).
+  assert.throws(
+    () => exportStore(opts(a.root, file)),
+    (/** @type {any} */ e) => e.code === 'store-gitlink' && e.message.includes('elsewhere/D-2'),
+  );
+});
+
+test('a sync whose own head holds a live worktree gitlink drops it, names it, merges and exports', async () => {
+  const { dir, file } = fixture();
+  const a = openStore(join(dir, 'a'));
+  const b = openStore(join(dir, 'b'));
+  a.append('trust/events.jsonl', trustLine(1));
+  await syncStore(opts(a.root, file));
+  await syncStore(opts(b.root, file));
+  // An export before HITLD-763 put b's live worktree back in its head.
+  checkout(dir, join(b.root, 'worktrees', 'D-1'));
+  git(b.root, ['add', '-f', 'worktrees/D-1']);
+  git(b.root, ['commit', '-q', '-m', 'an earlier version committed the worktree']);
+  a.append('trust/events.jsonl', trustLine(3));
+  b.append('trust/events.jsonl', trustLine(2));
+  await syncStore(opts(a.root, file));
+  const r = await syncStore(opts(b.root, file));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.imported?.ok && r.imported.result, 'merged');
+  assert.match(String(r.imported?.warnings?.[0]), /^worktrees\/D-1 is another git checkout/);
+  assert.equal(r.imported?.warnings?.length, 1);
+  assert.deepEqual(gitlinksAtHead(b.root), []);
+  assert.equal(b.read('trust/events.jsonl'), trustLine(1) + trustLine(2) + trustLine(3));
+  assert.equal(readFileSync(join(b.root, 'worktrees', 'D-1', 'README.md'), 'utf8'), 'code\n');
+});
+
+test('the merge reads no blob for a gitlink this store holds in its base and head', () => {
+  const { dir } = fixture();
+  const a = openStore(join(dir, 'a'));
+  a.append('trust/events.jsonl', trustLine(1));
+  snapshot(a.root, 'first');
+  // A gitlink to a commit this repository does not hold, in the base and in this side's head.
+  const missing = '293f000d'.padEnd(40, '0');
+  git(a.root, ['update-index', '--add', '--cacheinfo', `160000,${missing},elsewhere/D-2`]);
+  git(a.root, ['commit', '-q', '-m', 'a gitlink']);
+  const base = /** @type {string} */ (head(a.root));
+  // The other side dropped it and appended to the log.
+  git(a.root, ['update-index', '--force-remove', 'elsewhere/D-2']);
+  a.append('trust/events.jsonl', trustLine(2));
+  git(a.root, ['add', 'trust/events.jsonl']);
+  git(a.root, ['commit', '-q', '-m', 'theirs']);
+  const theirs = /** @type {string} */ (head(a.root));
+  git(a.root, ['update-ref', 'refs/heads/main', base]);
+  git(a.root, ['read-tree', base]);
+  writeFileSync(join(a.root, 'trust', 'events.jsonl'), trustLine(1));
+  const r = mergeIncoming(a.root, theirs);
+  assert.equal(r.result, 'fast-forward', JSON.stringify(r));
+  assert.deepEqual(gitlinksAtHead(a.root), []);
+  assert.equal(a.read('trust/events.jsonl'), trustLine(1) + trustLine(2));
 });
 
 test('append-only merge: the same result from either side; a removed line is a conflict', () => {
@@ -477,7 +745,7 @@ test('the index is a cache: deleted, it is rebuilt from the ledger', async () =>
   rmSync(join(a.root, INDEX_FILE));
   assert.equal(await readIndex(a), null);
   await rebuildIndex(a);
-  assert.deepEqual(await readIndex(a), { events: 3, index_version: 1 });
+  assert.deepEqual(await readIndex(a), { events: 3, dispatches: 0, index_version: 2 });
 });
 
 /** @param {string[]} argv @param {string} cwd @param {NodeJS.ProcessEnv} env */

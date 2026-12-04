@@ -13,15 +13,28 @@ import { renderYourMove } from '../dashboard/move.mjs';
 import { renderPlan } from '../dashboard/plan.mjs';
 import { renderProposals } from '../dashboard/proposals.mjs';
 import { renderFlow } from '../dashboard/flow.mjs';
-import { pageScript, scriptData } from '../dashboard/script.mjs';
+import { pagePolicy, pageScript, scriptData } from '../dashboard/script.mjs';
+import { appScripts } from '../ui/bundle.mjs';
+import { readNote } from '../ui/text.mjs';
 import { fewestCrossings } from '../dashboard/layout.mjs';
 import { releaseStages } from '../dashboard/stages.mjs';
+import { PANELS_CSS, renderPanelsView } from '../dashboard/panels-html.mjs';
 import { tokensByItem } from '../tracker/files/milestones.mjs';
 import { STATE_LABELS } from '../tracker/files/format.mjs';
+import {
+  API_VERSION,
+  PRIVATE_STORE_LABEL,
+  contractQuota,
+  usageSummary,
+} from '../dashboard/contract.mjs';
 
 /** @typedef {import('../tracker/files/views.mjs').MilestoneGraph} MilestoneGraph */
 
-export const METRICS_SCHEMA_VERSION = 1;
+/**
+ * The contract's version under its name before HITLD-691. It is the same number as `api_version`,
+ * kept so callers that read it keep working until the next minor release.
+ */
+export const METRICS_SCHEMA_VERSION = API_VERSION;
 
 /** @param {Record<string, any>[]} entries @returns {Record<string, any>} */
 function ledgerSummary(entries) {
@@ -46,6 +59,7 @@ function ledgerSummary(entries) {
   }
   const merged = new Set(live.filter((e) => e.event === 'merged').map((e) => e.item));
   return {
+    classification: PRIVATE_STORE_LABEL,
     entries: live.length,
     events,
     tokens,
@@ -107,6 +121,8 @@ export const tokensPerItem = (ledger) =>
  * @param {MilestoneGraph | null} [input.milestones] the milestone graph, or null without a tracker
  * @param {import('../dashboard/work.mjs').WorkModel | null} [input.work] the work model, or null
  *   without a tracker
+ * @param {import('../dashboard/panels.mjs').ViewsModel | null} [input.views] the project's own
+ *   panels from views.json, resolved, or null without one (HITLD-692)
  */
 export function buildReport({
   policy,
@@ -116,6 +132,7 @@ export function buildReport({
   runStartedAt = null,
   milestones = null,
   work = null,
+  views = null,
 }) {
   // The gate for a non-critical item, and for a critical one, so the report shows both outcomes.
   const gate = dispatchGate(
@@ -131,6 +148,7 @@ export function buildReport({
     { now, ledger, runStartedAt },
   );
   return {
+    api_version: API_VERSION,
     metrics_schema_version: METRICS_SCHEMA_VERSION,
     generated_at: new Date(now).toISOString(),
     project: policy.project.id,
@@ -142,18 +160,35 @@ export function buildReport({
       binding: gate.binding,
       forecast: gate.forecast,
       ask_owner: gate.ask_owner,
+      refresh: gate.refresh,
       unread: gate.unread,
     },
-    quotas: gate.quotas,
+    quotas: gate.quotas.map(contractQuota),
     thresholds: thresholds(gate.quotas, policy.quota.notify_used),
     ledger: ledgerSummary(ledger),
+    usage: usageSummary(snapshots),
+    // The settings the page's views draw with, so no view reads the policy around the contract.
+    settings: {
+      economize_below: policy.quota.economize_below,
+      critical_below: policy.quota.critical_below,
+      dashboard_plan_states: policy.reports?.dashboard_plan_states ?? null,
+      dashboard_plan_max_items: policy.reports?.dashboard_plan_max_items ?? null,
+    },
     waiting_for_owner: ownerWaiting(policy, ledger, now),
     milestones,
     work,
+    views,
   };
 }
 
 /** @typedef {ReturnType<typeof buildReport>} Report */
+
+/**
+ * The ask for a fresh usage figure, as the digest and `hitld run status` put it.
+ * @param {{ limit: string, why: string }} f
+ */
+export const refreshLine = (f) =>
+  `Asked: a fresh usage figure for ${f.limit}, as your account shows it (${f.why}); give it with hitld quota declare.`;
 
 export const MODE_LABEL = {
   normal: 'Normal dispatch',
@@ -173,6 +208,7 @@ export function renderDigest(r) {
   lines.push(`Dispatch: ${MODE_LABEL[r.gate.mode]}.`);
   lines.push(r.gate.reason);
   if (r.gate.ask_owner) lines.push('The owner is asked before this hard limit is passed.');
+  for (const f of r.gate.refresh) lines.push(refreshLine(f));
   if (r.waiting_for_owner.length) {
     lines.push('', `Waiting for your merge (${r.waiting_for_owner.length}):`);
     for (const w of r.waiting_for_owner) {
@@ -193,7 +229,11 @@ export function renderDigest(r) {
     lines.push(
       `- ${s.id} (${s.window}${s.hard ? ', hard' : ', soft'}): ${used}${head}; confidence ${s.confidence}`,
     );
-    lines.push(`  ${forecastLine(s)}`);
+    // The gate's line, from the gate's name for the field the contract renames.
+    const { reserve_before_reset, ...forecast } = s.forecast;
+    lines.push(
+      `  ${forecastLine({ ...s, forecast: { ...forecast, before_reset: reserve_before_reset } })}`,
+    );
   }
   if (r.thresholds.length) lines.push('', ...r.thresholds.map((t) => `Threshold: ${t}.`));
   const l = r.ledger;
@@ -221,7 +261,7 @@ const esc = (v) =>
       })[c],
   );
 
-/** A bar: used, the reserve zone, and the economize and critical marks. @param {import('./quota.mjs').QuotaState} s @param {Record<string, any>} q */
+/** A bar: used, the reserve zone, and the economize and critical marks. @param {import('../dashboard/contract.mjs').ContractQuota} s @param {Record<string, any>} q */
 function bar(s, q) {
   if (s.used == null || !s.limit) return '<span class="muted">no reading</span>';
   const W = 320;
@@ -821,17 +861,15 @@ ${releaseDrawers}`,
 }
 
 /**
- * When and where the page's data was read: the tracker (at a commit, on a branch) and the private
- * store on this machine. A page generated in one container shows that container's store.
- * @param {Report} r
+ * The plan view's settings from the contract's, leaving out those the policy does not set.
+ * @param {Report['settings']} s
  */
-function readNote(r) {
-  const at = r.work?.source;
-  const tracker = r.work
-    ? ` from the tracker in this repository${at?.commit ? ` at commit ${at.commit}` : ''}${at?.branch ? ` on ${at.branch}` : ''},`
-    : '';
-  return `Read ${r.generated_at}${tracker} and from the ledger and quotas in the private store on the machine that generated it. Metrics schema ${r.metrics_schema_version}. Local data only.`;
-}
+const planSettings = (s) => ({
+  ...(s.dashboard_plan_states ? { dashboard_plan_states: s.dashboard_plan_states } : {}),
+  ...(s.dashboard_plan_max_items != null
+    ? { dashboard_plan_max_items: s.dashboard_plan_max_items }
+    : {}),
+});
 
 /**
  * The views as tabs that need no script: one radio input per view, before the header, and a label
@@ -864,12 +902,13 @@ export function viewTabs(views) {
 }
 
 /**
- * The static report page. @param {Report} r @param {Record<string, any>} policy
+ * The static report page, drawn from the data contract alone: no view reads the tracker, the
+ * ledger or the policy around it (HITLD-691). @param {Report} r
  * @param {{ fileBase?: string | null }} [where] the forge's address for the repository's files, for
  *   the links to tracker files
  * @returns {string}
  */
-export function renderHtml(r, policy, { fileBase = null } = {}) {
+export function renderHtml(r, { fileBase = null } = {}) {
   const rows = r.quotas
     .map((s) => {
       const f = s.forecast;
@@ -879,10 +918,10 @@ export function renderHtml(r, policy, { fileBase = null } = {}) {
           : `${esc(show(s.unit, s.used))} of ${s.limit == null ? '?' : esc(show(s.unit, s.limit))}`;
       return `<tr${s.id === r.gate.binding ? ' class="binding"' : ''}>
 <th scope="row">${esc(s.id)}<small>${esc(s.window)}, ${s.hard ? 'hard' : 'soft'}, ${esc(s.source)}</small></th>
-<td>${bar(s, policy.quota)}<small>${used}${s.headroom == null ? '' : `; ${Math.round(s.headroom * 100)}% above the ${Math.round(s.reserve_share * 100)}% reserve`}</small></td>
+<td>${bar(s, r.settings)}<small>${used}${s.headroom == null ? '' : `; ${Math.round(s.headroom * 100)}% above the ${Math.round(s.reserve_share * 100)}% reserve`}</small></td>
 <td>${esc(s.confidence)}<small>${esc(s.used_from ?? 'none')}${s.as_of ? `, as of ${esc(s.as_of)}` : ''}</small></td>
 <td>${f.burn_per_hour == null ? '—' : `${esc(show(s.unit, f.burn_per_hour))}/h`}<small>${esc(f.burn_basis ?? '')}</small></td>
-<td>${f.reserve_at ? esc(f.reserve_at) : '—'}<small>${f.before_reset == null ? '' : f.before_reset ? 'before the window resets' : 'after the window resets'}${f.reserve_band ? `<br>band ${esc(f.reserve_band[0])} to ${esc(f.reserve_band[1] ?? 'never')}` : ''}</small></td>
+<td>${f.reserve_at ? esc(f.reserve_at) : '—'}<small>${f.reserve_before_reset == null ? '' : f.reserve_before_reset ? 'before the window resets' : 'after the window resets'}${f.reserve_band ? `<br>band ${esc(f.reserve_band[0])} to ${esc(f.reserve_band[1] ?? 'never')}` : ''}</small></td>
 </tr>`;
     })
     .join('\n');
@@ -924,7 +963,7 @@ ${r.thresholds.length ? `<h2>Thresholds</h2><ul>${r.thresholds.map((t) => `<li>$
           {
             id: 'plan',
             label: 'Plan',
-            html: renderPlan(r.work, policy.reports ?? {}, { fileBase }),
+            html: renderPlan(r.work, planSettings(r.settings), { fileBase }),
           },
           { id: 'proposals', label: 'Proposals', html: renderProposals(r.work, { fileBase }) },
           {
@@ -935,13 +974,28 @@ ${r.thresholds.length ? `<h2>Thresholds</h2><ul>${r.thresholds.map((t) => `<li>$
         ]
       : []),
     { id: 'spend', label: 'Quota and spend', html: spend },
+    // A project's own panels come last, in a tab it names; the built-in views do not change.
+    ...(r.views
+      ? [
+          {
+            id: 'panels',
+            label: r.views.title,
+            // The shared React app draws this part again from the contract (HITLD-729); this
+            // is what the page shows with no script.
+            html: `<div data-hitld-mount="panels">\n${renderPanelsView(r.views, r.work, { fileBase })}\n</div>`,
+          },
+        ]
+      : []),
   ]);
-  // The one inline script, with the work views only; the page is complete without it.
+  // The inline scripts, with the work views only; the page is complete without them: the page
+  // script, and the shared React app with the contract data (HITLD-729).
   const script = r.work ? pageScript(scriptData(r.work, r.milestones)) : null;
+  const app = r.work ? appScripts(r, { fileBase }) : null;
+  const policy = script && app ? pagePolicy([script.hash, app.hash]) : null;
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">${script ? `\n${script.csp}` : ''}
+<meta charset="utf-8">${policy ? `\n${policy}` : ''}
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>${esc(r.project)}: ${r.work ? 'work, quotas and spend' : 'quotas and spend'}</title>
@@ -997,7 +1051,7 @@ thead th{font-size:.8rem;color:var(--muted);font-weight:600}tr.binding{backgroun
 @media (max-width:1099px){body:has(.drill:target) .drawer-backdrop{background:#00000066}.mg,.mg-props a{z-index:auto}}
 .track{fill:var(--track)}.reserve{fill:var(--reserve)}.used{fill:var(--used)}.mark{stroke:var(--mark);stroke-width:1}.stop{stroke:var(--stop);stroke-width:2}
 ul{margin:.25rem 0;padding-left:1.2rem}
-${r.milestones ? milestoneSectionCss(r.milestones) : ''}
+${r.milestones ? milestoneSectionCss(r.milestones) : ''}${r.views ? `\n${PANELS_CSS}` : ''}
 ${tabs.css}
 </style>
 </head>
@@ -1005,14 +1059,14 @@ ${tabs.css}
 ${tabs.inputs}
 <header class="top">
 <h1>${esc(r.project)}: work, quotas and spend</h1>
-<div class="muted">${esc(readNote(r))}</div>
+<div class="muted"${app ? ' data-hitld-mount="read"' : ''}>${esc(readNote(r))}</div>
 <div class="status ${esc(r.gate.mode)}"><strong>${esc(MODE_LABEL[r.gate.mode])}</strong>${esc(r.gate.reason)}${r.gate.forecast ? `<small>Forecast that triggered it: ${esc(r.gate.forecast)}</small>` : ''}<small>Ordinary items: ${r.gate.allow_ordinary ? 'dispatch' : 'wait'}. Critical-path items: ${r.gate.allow_critical_path ? 'dispatch' : 'wait'}.${r.gate.ask_owner ? ' The owner is asked before this hard limit is passed.' : ''}</small></div>
 ${tabs.nav}
 </header>
 <main>
 ${tabs.sections}
 </main>
-${roadmap.drawers}${script ? `\n${script.tag}` : ''}
+${roadmap.drawers}${script ? `\n${script.tag}` : ''}${app ? `\n${app.data}\n${app.tag}` : ''}
 </body>
 </html>
 `;

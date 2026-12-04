@@ -5,7 +5,11 @@
 //   2. rebase    each onto the tip of the batch under construction, in a worktree of the queue's
 //                own (the main checkout is the orchestrator's); a conflict confined to generated
 //                files takes the batch's version, any other conflict goes back to the executor
-//   3. fast      the classification guard on each of the branch's commits, their files and,
+//   3. close     each item a branch's commits name in a `Closes:` trailer gets its `state: done`
+//                edit, committed on top of the branch's own commits, so it merges (and reverts)
+//                with them (design 3.4, HITLD-49); a trailer that cannot be honored goes back to
+//                the executor. `Refs:` changes nothing. Then, on the branch with that edit:
+//      fast      the classification guard on each of the branch's commits, their files and,
 //                with private terms in the settings, their messages (design part 10.3),
 //                two tracker items with one ID in the rebased tree are refused (design 3.4),
 //                a branch that changes the quarantine file is refused (design 14.7), then the
@@ -36,6 +40,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { matchesAny } from '../precedent/glob.mjs';
 import { runShell } from './shell.mjs';
+import {
+  dependencyChanges,
+  dependencySetupMessage,
+  emptyWorktree,
+  worktreeSetup,
+} from '../env/setup-gap.mjs';
+import { dependencyFileNames } from './owner.mjs';
 import { STRICT, checkCommits, problemLines } from '../guard/classification.mjs';
 import {
   QUARANTINE_PATH,
@@ -59,15 +70,30 @@ import {
  * @property {string[]} fastChecks
  * @property {string[]} fullSuite
  * @property {{ globs: string[], regenerate?: string }[]} generated
+ * @property {string} [workDir] the tracker's folder (tracker.json work_dir): its files are expected
+ *   on any branch, as the claim and close commits edit them; the tracker's default when not given
  * @property {number} flakeReruns
  * @property {FlakeSettings} [flake] policy flake; the defaults when not given
- * @property {string[]} [setup] commands run once in the queue's fresh worktree (env.worktree_setup)
+ * @property {string[]} [setup] env.worktree_setup: run in the queue's worktree on the commit under
+ *   test, first on the batch's base, and again only on a commit whose dependency files differ from
+ *   those it last ran on (HITLD-1054)
+ * @property {string[]} [dependencyFiles] the names of the dependency manifests and lockfiles
+ *   (dependencyFileNames, owner.mjs, from main's policy); the built-in profiles' when not given
  * @property {import('../guard/classification.mjs').Rules} [classification] the commit guard's
  *   rules, from main's policy and tracker.json, with the private terms from the private store; the
  *   strictest (ceiling public, no terms) when not given
  * @property {(dir: string) => string[]} [trackerCheck] the problems of the tracker in a checked-out
  *   tree that refuse a branch: two items with one ID (design 3.4). Not a policy fast check, so it
  *   runs whatever merge.fast_checks says
+ * @property {(dir: string) => string[]} [kbCheck] the errors of the knowledge base in a checked-out
+ *   tree that refuse a branch (`hitld kb check`, design 8.5); runs whatever merge.fast_checks says
+ * @property {(dir: string, from: string, to: string, own: string | null) => { closed: { id: string }[], problems: string[] }} [closeByTrailer]
+ *   in the queue's worktree, checked out at the rebased branch `to`: commit the `state: done` edit
+ *   of each item a commit in from..to names in a `Closes:` trailer (tracker/files/closing.mjs).
+ *   own: the entry's item when a dispatch made the branch, the only item it may close; null for a
+ *   branch made by hand. `hitld merge` always sets this; there is no policy setting to turn it
+ *   off. Only code that calls runMergeQueue itself can leave it out, and then no trailer closes
+ *   anything
  *
  * @typedef {object} FlakeSettings
  * @property {number} [compareRuns] runs of the full suite on each side of the base comparison
@@ -79,7 +105,7 @@ import {
  *
  * @typedef {(command: string, cwd: string, env: Record<string, string>) => { ok: boolean, output: string }} Exec
  *
- * @typedef {{ item: string, branch: string, reason: 'conflict' | 'classification' | 'duplicate_id' | 'quarantine' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected',
+ * @typedef {{ item: string, branch: string, reason: 'conflict' | 'closes' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine' | 'setup' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected',
  *   files?: string[], conflict_class?: 'semantic', command?: string, output?: string, dispatch?: string,
  *   message?: string, findings?: import('./security.mjs').SentBack[] }} Rejected
  * @typedef {{ runs: number, failures: number }} SideRuns
@@ -93,8 +119,15 @@ import {
  * @typedef {{ commit: string, tests: string[] }} Excused failures of quarantined tests that did not fail the suite
  * @typedef {{ item: string, runs: number, ok: boolean }} BurnIn
  * @typedef {{ item: string, branch: string, commit: string, parent: string, changed: string[],
- *   dispatch?: string }} Tested a branch that passed every check, rebased onto `parent`
+ *   dispatch?: string, closed?: string[] }} Tested a branch that passed every check, rebased onto
+ *   `parent`; closed: the items its `Closes:` trailers closed in it
  */
+
+/**
+ * What a branch refused for its knowledge base is told. @param {string} main @param {string[]} errors
+ */
+export const kbMessage = (main, errors) =>
+  `Your branch${main ? `, rebased onto ${main},` : ''} fails hitld kb check: ${errors.join('; ')}. Fix the notes on your branch; run hitld kb check to see the same errors.`;
 
 /** The ref that keeps a held batch's tested commit while it waits for the owner. */
 export const HELD_REF = 'refs/hitld/merge-held';
@@ -250,7 +283,8 @@ export async function runMergeQueue(r) {
   const exec = r.exec ?? shellExec;
   const s = r.settings;
   const result = {
-    /** @type {{ item: string, branch: string, commit: string, dispatch?: string }[]} */
+    /** closed: the items the branch's `Closes:` trailers closed in the same merge.
+     * @type {{ item: string, branch: string, commit: string, dispatch?: string, closed?: string[] }[]} */
     merged: [],
     /** @type {Rejected[]} */
     rejected: [],
@@ -264,11 +298,16 @@ export async function runMergeQueue(r) {
     excused: [],
     /** @type {BurnIn[]} */
     burn_ins: [],
+    /** Each run of env.worktree_setup, on the batch's base or on the batch under test, and how
+     * many commits under test reused the last run: setup runs again only where the dependency
+     * files changed (HITLD-1054).
+     * @type {{ runs: import('../env/setup-gap.mjs').SetupRun[], reused: number }} */
+    setup: { runs: [], reused: 0 },
     suite_runs: 0,
     bisection_runs: 0,
     batches: 0,
     main: { before: '', after: '' },
-    /** @type {{ kind: 'main_red' | 'regeneration_red' | 'main_moved' | 'classification' | 'quarantine', message: string, output?: string } | null} */
+    /** @type {{ kind: 'main_red' | 'regeneration_red' | 'main_moved' | 'classification' | 'quarantine' | 'setup', message: string, output?: string } | null} */
     incident: null,
     /** With `hold`: the tested commit holding every branch that passed, for the owner. Main has
      * not moved; advanceTo moves it there once the owner approves.
@@ -307,12 +346,33 @@ export async function runMergeQueue(r) {
   const reportDir = mkdtempSync(join(tmpdir(), 'hitld-report-'));
   gitOk(r.repoRoot, ['worktree', 'add', '--detach', '--force', dir, result.main.before]);
   try {
-    for (const cmd of s.setup ?? []) {
-      const out = exec(cmd, dir, {});
-      if (!out.ok) throw new Error(`the queue worktree's setup failed at "${cmd}": ${out.output}`);
+    // A worktree with nothing installed fails every branch's checks, through no fault of the
+    // branch: stop with the reason instead (HITLD-292).
+    const empty = emptyWorktree(dir, s.setup ?? []);
+    if (empty) {
+      result.incident = { kind: 'setup', message: empty };
+      return result;
     }
     /** @param {string} sha */
     const checkout = (sha) => gitOk(dir, ['checkout', '--detach', '--force', '--quiet', sha]);
+    // Setup runs on the commit checked out, never only on main's tip: a branch that adds a package
+    // or changes the lockfile is checked with its own dependencies installed (HITLD-1054).
+    const dependencyNames = new Set(s.dependencyFiles ?? dependencyFileNames({}));
+    const setup = worktreeSetup({ dir, commands: s.setup ?? [], names: dependencyNames, exec });
+    result.setup = setup.record;
+    /**
+     * Setup on a commit the worktree has checked out; throws when it fails on a commit no branch
+     * is to blame for. @param {string} sha @param {'base' | 'batch'} kind
+     */
+    const setupOrThrow = (sha, kind) => {
+      const out = setup.ensure(sha, kind);
+      if (!out.ok) {
+        throw new Error(
+          `the queue worktree's setup failed at "${out.command}" on ${sha.slice(0, 12)}: ${out.output}`,
+        );
+      }
+    };
+    setupOrThrow(result.main.before, 'base');
 
     let reports = 0;
     /** The files the batch under test adds or changes: a quarantined test defined in one of them is the branch's to fix.
@@ -330,6 +390,15 @@ export async function runMergeQueue(r) {
      */
     const suite = (sha, onBase = false) => {
       checkout(sha);
+      const ready = setup.ensure(sha, onBase ? 'base' : 'batch');
+      if (!ready.ok) {
+        return {
+          ok: false,
+          command: ready.command,
+          output: `env.worktree_setup failed on ${sha.slice(0, 12)}${ready.files.length ? `, which changes ${ready.files.join(', ')}` : ''}, so the full suite did not run: ${ready.output}`,
+          failed: null,
+        };
+      }
       for (const cmd of s.fullSuite) {
         const report = join(reportDir, `report-${++reports}.json`);
         const out = exec(cmd, dir, { HITLD_MERGE_COMMIT: sha, HITLD_TEST_REPORT: report });
@@ -438,7 +507,7 @@ export async function runMergeQueue(r) {
     let base = result.main.before;
     while (pending.length) {
       // Build a batch on the current base.
-      /** @type {(Entry & { commit: string, parent: string, changed: string[] })[]} */
+      /** @type {(Entry & { commit: string, parent: string, changed: string[], closed: string[] })[]} */
       const batch = [];
       const rejectedNow = new Set(result.rejected.map((x) => x.item));
       let tip = base;
@@ -482,9 +551,28 @@ export async function runMergeQueue(r) {
           rejectedNow.add(e.item);
           continue;
         }
+        // Closing by trailer: the Done edit of each item a `Closes:` trailer names, committed on
+        // top of the branch, before every check below, so they all cover it.
+        const closing = s.closeByTrailer?.(dir, tip, rb.sha, e.dispatch ? e.item : null) ?? {
+          closed: [],
+          problems: [],
+        };
+        if (closing.problems.length) {
+          result.rejected.push({
+            item: e.item,
+            branch: e.branch,
+            reason: 'closes',
+            output: closing.problems.join('\n'),
+            message: `A Closes: trailer on your branch cannot be honored: ${closing.problems.join('; ')}. Fix the trailer (git commit --amend, or a rebase for an earlier commit): Closes: names a planned or in-progress work item that the branch finishes, and a dispatched branch only its own item; use Refs: to link one without closing it.`,
+            dispatch: e.dispatch,
+          });
+          rejectedNow.add(e.item);
+          continue;
+        }
+        const head = closing.closed.length ? gitOk(dir, ['rev-parse', 'HEAD']) : rb.sha;
         // The commit guard's rule, on every commit the branch brings. Not a policy fast check, so
         // it runs whatever merge.fast_checks says, and a hook skipped with --no-verify gains nothing.
-        const guard = checkCommits(dir, tip, rb.sha, s.classification ?? STRICT);
+        const guard = checkCommits(dir, tip, head, s.classification ?? STRICT);
         if (guard.refused.length) {
           result.rejected.push({
             item: e.item,
@@ -512,9 +600,23 @@ export async function runMergeQueue(r) {
           rejectedNow.add(e.item);
           continue;
         }
+        // The knowledge base's errors (design 8.5): refused here, whatever the fast checks are.
+        const kbErrors = s.kbCheck?.(dir) ?? [];
+        if (kbErrors.length) {
+          result.rejected.push({
+            item: e.item,
+            branch: e.branch,
+            reason: 'knowledge_base',
+            output: kbErrors.join('\n'),
+            message: kbMessage(s.mainBranch, kbErrors),
+            dispatch: e.dispatch,
+          });
+          rejectedNow.add(e.item);
+          continue;
+        }
         // The files the branch changes, and which of them it adds, modifies or renames to (the
         // burn-in's), from one diff.
-        const diff = changedBetween(dir, tip, rb.sha);
+        const diff = changedBetween(dir, tip, head);
         const changedFiles = diff.map((d) => d.path);
         const changed = changedFiles.join(' ');
         // Only the orchestrator quarantines a test, and only on evidence (design 14.7).
@@ -525,6 +627,34 @@ export async function runMergeQueue(r) {
             reason: 'quarantine',
             files: [QUARANTINE_PATH],
             message: `Your branch changes ${QUARANTINE_PATH}. Only the orchestrator quarantines a test, and only on evidence; take the change out of every commit on the branch. If a test is flaky, say so in your report, with the rerun that shows it.`,
+            dispatch: e.dispatch,
+          });
+          rejectedNow.add(e.item);
+          continue;
+        }
+        // Setup on the branch as rebased, before any check runs there: again only when it changes
+        // the dependency files. A failure is the branch's when it changes them, and says so.
+        const ready = setup.ensure(head, 'batch');
+        if (!ready.ok) {
+          const own = dependencyChanges(dir, tip, head, dependencyNames);
+          if (!own.length) {
+            throw new Error(
+              `the queue worktree's setup failed at "${ready.command}" on ${e.branch}, which changes no dependency file: ${ready.output}`,
+            );
+          }
+          result.rejected.push({
+            item: e.item,
+            branch: e.branch,
+            reason: 'setup',
+            files: own,
+            command: ready.command,
+            output: ready.output,
+            message: dependencySetupMessage({
+              files: own,
+              command: ready.command,
+              where: `your branch rebased onto ${s.mainBranch}`,
+              output: ready.output,
+            }),
             dispatch: e.dispatch,
           });
           rejectedNow.add(e.item);
@@ -575,7 +705,7 @@ export async function runMergeQueue(r) {
               HITLD_CHANGED_FILES: changed,
               HITLD_BURN_IN_FILES: testFiles.join('\n'),
               HITLD_BURN_IN_RUN: String(done),
-              HITLD_BURN_IN_SEED: String(Number.parseInt(rb.sha.slice(0, 8), 16) + done * 7919),
+              HITLD_BURN_IN_SEED: String(Number.parseInt(head.slice(0, 8), 16) + done * 7919),
             });
             if (!out.ok) burnt = out.output;
           }
@@ -595,7 +725,7 @@ export async function runMergeQueue(r) {
             continue;
           }
         }
-        const scan = r.security?.check({ ...e, dir, commit: rb.sha, base, checkout }) ?? {
+        const scan = r.security?.check({ ...e, dir, commit: head, base, checkout }) ?? {
           ok: true,
         };
         if (!scan.ok) {
@@ -610,8 +740,14 @@ export async function runMergeQueue(r) {
           rejectedNow.add(e.item);
           continue;
         }
-        batch.push({ ...e, commit: rb.sha, parent: tip, changed: changedFiles });
-        tip = rb.sha;
+        batch.push({
+          ...e,
+          commit: head,
+          parent: tip,
+          changed: changedFiles,
+          closed: closing.closed.map((c) => c.id),
+        });
+        tip = head;
       }
       if (!batch.length) {
         pending = later;
@@ -620,6 +756,7 @@ export async function runMergeQueue(r) {
 
       // Regenerate generated files and views on top, so the tested commit includes them.
       checkout(tip);
+      setupOrThrow(tip, 'batch');
       for (const g of s.generated) {
         if (!g.regenerate) continue;
         const out = exec(g.regenerate, dir, {});
@@ -748,7 +885,7 @@ export async function runMergeQueue(r) {
         pending = [
           ...batch
             .filter((b) => b !== culprit)
-            .map(({ commit: _c, parent: _p, changed: _f, ...e }) => e),
+            .map(({ commit: _c, parent: _p, changed: _f, closed: _x, ...e }) => e),
           ...later,
         ];
         continue;
@@ -769,6 +906,7 @@ export async function runMergeQueue(r) {
               parent: b.parent,
               changed: b.changed,
               ...(b.dispatch ? { dispatch: b.dispatch } : {}),
+              ...(b.closed.length ? { closed: b.closed } : {}),
             })),
           ],
         };
@@ -792,6 +930,7 @@ export async function runMergeQueue(r) {
           branch: b.branch,
           commit: b.commit,
           ...(b.dispatch ? { dispatch: b.dispatch } : {}),
+          ...(b.closed.length ? { closed: b.closed } : {}),
         });
       pending = later;
     }

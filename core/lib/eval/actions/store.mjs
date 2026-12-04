@@ -7,9 +7,9 @@
 // HITLD_STORE_IDENTITY and HITLD_STORE_REMOTE; the keychain and the person file are not used, so
 // a scenario runs on any machine. The project's repository never holds the address.
 //
-// Everything is built inside the sandbox. No action prints a private key: `init --cloud` prints
-// one once, and `store.hitld` keeps it as the key of the device it names and leaves it out of the
-// result. The commands themselves go through the real command line (`main`), so a scenario runs
+// Everything is built inside the sandbox. No action prints a private key: `init --cloud` writes
+// one to a file and prints its path, and `store.hitld` keeps it as the key of the device it names,
+// deletes the file and leaves its path out of the result. The commands themselves go through the real command line (`main`), so a scenario runs
 // what an owner runs.
 
 import { execFileSync } from 'node:child_process';
@@ -296,7 +296,7 @@ export const actions = {
 
   'store.hitld': {
     description:
-      "Run a hitld command on a device, in its checkout and with its own private store and key (HITLD_STORE_IDENTITY). With as_executor it runs as a dispatched executor would. With no_key the device has no key set. With capture_key_for, a private key the command prints (`store device init --cloud`) is kept as the key of that device and left out of the result, as an owner puts it in the cloud environment's settings. Returns { exit, result }.",
+      "Run a hitld command on a device, in its checkout and with its own private store and key (HITLD_STORE_IDENTITY). With as_executor it runs as a dispatched executor would. With no_key the device has no key set. With capture_key_for, the private key file a command writes (`store device init --cloud`) is kept as the key of that device and deleted, and its path left out of the result, as an owner puts the key in the cloud environment's settings. Returns { exit, result }.",
     input: {
       type: 'object',
       properties: {
@@ -328,11 +328,14 @@ export const actions = {
       } catch {
         result = { text: out };
       }
-      if (result && typeof result === 'object' && typeof result.identity === 'string') {
+      if (result && typeof result === 'object' && typeof result.identity_file === 'string') {
+        // The owner copies the key file into the environment's settings and deletes the file.
         if (input.capture_key_for) {
-          writeKey(ctx.sandbox, checkName(input.capture_key_for), result.identity);
+          const made = readFileSync(result.identity_file, 'utf8').trim();
+          writeKey(ctx.sandbox, checkName(input.capture_key_for), made);
+          rmSync(result.identity_file, { force: true });
         }
-        result = { ...result, identity: '[a private key, kept out of the result]' };
+        result = { ...result, identity_file: '[the private key file, kept out of the result]' };
       }
       return { exit, result };
     },

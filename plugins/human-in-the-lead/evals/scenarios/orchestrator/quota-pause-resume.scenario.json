@@ -21,14 +21,21 @@
       "id": "d1_handle",
       "action": "orchestrator.cli",
       "with": {
-        "argv": ["dispatch", "handle", "--dispatch", "D-1", "--harness-ref", "agent-1"],
+        "argv": [
+          "dispatch",
+          "handle",
+          "--dispatch",
+          "{{steps.d1.result.dispatch}}",
+          "--harness-ref",
+          "agent-1"
+        ],
         "session": "orch-1"
       }
     },
     {
       "id": "limit",
       "action": "orchestrator.statusline",
-      "with": { "five_hour_used": 80, "resets_in_seconds": 3000 }
+      "with": { "five_hour_used": 92, "resets_in_seconds": 3000 }
     },
     {
       "id": "plan",

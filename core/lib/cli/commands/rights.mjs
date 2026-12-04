@@ -6,11 +6,15 @@
 // JSON file (--file), because the command-line parser takes only flat options. An MCP tool takes
 // the same text.
 
-import { readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { resolveIdentity } from '../../run/identity.mjs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { executorSignal } from '../executor.mjs';
-import { loadPolicy, findRepoRoot } from '../../policy/policy.mjs';
+import { canonicalJson, loadPolicy, findRepoRoot } from '../../policy/policy.mjs';
+import { renderAllow, settingsText, settingsWith } from '../../rights/preauthorized.mjs';
+import { freshness } from '../../settings/store-copy.mjs';
+import { loadTrackerConfig, resolveLayout } from '../../tracker/files/config.mjs';
+import { loadWorkTree } from '../../tracker/files/tree.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { ownerCheckoutOf } from '../../env/primary.mjs';
 import { diskCheck } from '../../machine/disk.mjs';
@@ -131,6 +135,26 @@ const FILE_ARG = {
  * are the owner's; asking creates a decision item in the primary checkout's tracker, which only
  * the orchestrator does (design part 3.4, ID allocation).
  */
+/**
+ * Whether the owner's checkout holds an item file named for the ID although the tracker found no
+ * item by it: a file it keeps unread (front matter that does not parse, a symbolic link) or whose
+ * front matter names no such ID. True also when the work tree cannot be read, so the answer is
+ * the cautious one. The tracker's loading rules are not changed; only file names are compared.
+ * @param {string} root @param {Record<string, any>} policy @param {string} id
+ */
+function unreadableFile(root, policy, id) {
+  try {
+    const loaded = loadTrackerConfig({ repoRoot: root });
+    if (!loaded.config) return true;
+    const layout = resolveLayout(loaded.config, policy);
+    return loadWorkTree(root, layout).some(
+      (e) => e.file === `${id}.md` || e.file.startsWith(`${id}-`),
+    );
+  } catch {
+    return true;
+  }
+}
+
 const EXECUTOR_REFUSED = new Map([
   ['rights ask', "the orchestrator's"],
   ['rights show', "the orchestrator's"],
@@ -420,7 +444,7 @@ export function makeCommands({ openTracker }) {
           required: true,
         },
         { name: 'item', type: 'string', description: 'The work item it was about' },
-        { name: 'dispatch', type: 'string', description: 'The dispatch it came up in (D-<n>)' },
+        { name: 'dispatch', type: 'string', description: 'The dispatch it came up in (its D- ID)' },
         { name: 'area', type: 'string', description: 'The area it belongs to' },
         {
           name: 'session',
@@ -823,6 +847,118 @@ export function makeCommands({ openTracker }) {
         ok: true,
         question: conflictQuestion(jsonInput(input, 'conflict', ctx)),
       }),
+    },
+    {
+      name: 'rights settings',
+      summary:
+        'Check the committed .claude/settings.json permissions.allow against policy rights.preauthorized, each command only with its owner decision; --write renders it',
+      built_by: 'e',
+      args: [
+        {
+          name: 'write',
+          type: 'boolean',
+          description:
+            "Write the rendered permissions.allow into this checkout's .claude/settings.json, every other key kept",
+        },
+      ],
+      run: async (input, ctx) => {
+        // The list is this checkout's policy: a branch that changes it is the policy pull request.
+        // The decisions behind it are read from the owner's checkout, with the owner's reversals, so
+        // a branch cannot authorize a command with a decision it writes itself.
+        const root = findRepoRoot(ctx.cwd) ?? ctx.cwd;
+        const here = loadPolicy({ cwd: root });
+        if (!here.policy)
+          return { ok: false, error: 'policy', path: here.path, errors: here.errors };
+        const o = await open(ctx, { tracker: true });
+        if (o.failure) return o.failure;
+        const trackerRoot = ownerCheckoutOf(ctx.cwd) ?? ctx.cwd;
+        // Fail closed: a reversal that cannot be read, or a decision the tracker cannot read for
+        // any reason but its absence, refuses the whole command, and nothing is written.
+        // With a store address set, the trust record counts only after a pull that reached that
+        // address within the settings' window: an absent or stale record is not "no reversals".
+        // With no address, the store is this machine's own, and an absent record is no events yet.
+        const fresh = freshness(
+          o.deps.store.root,
+          o.deps.policy.project.id,
+          ctx.env,
+          ctx.now ?? (() => new Date()),
+        );
+        if (fresh.problem) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the owner's trust record is not known to be up to date here (${fresh.problem}), so a reversed decision cannot be ruled out; nothing was rendered or written`,
+          };
+        }
+        /** @type {Set<string>} */
+        let reversed;
+        try {
+          reversed = new Set(
+            readTrustEvents(o.deps.store)
+              .filter((e) => e.kind === 'reversal' && typeof e.subject === 'string')
+              .map((e) => String(e.subject)),
+          );
+        } catch (e) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the owner's trust record does not read (${/** @type {Error} */ (e).message}), so a reversed decision cannot be ruled out; nothing was rendered or written`,
+          };
+        }
+        /** @type {unknown} */
+        let unread = null;
+        const decisionOf = (/** @type {string} */ id) => {
+          try {
+            return /** @type {Record<string, unknown> | null} */ (o.deps.tracker.get(id) ?? null);
+          } catch (e) {
+            if (/** @type {{ code?: unknown }} */ (e)?.code !== 'not-found') unread ??= e;
+            // Not found is absence only when no item file for the ID is there: one the tracker
+            // keeps unread (front matter that does not parse, a symbolic link) is unreadable.
+            else if (unreadableFile(trackerRoot, o.deps.policy, id)) {
+              unread ??= new Error(`${id} has an item file that is unreadable`);
+            }
+            return null;
+          }
+        };
+        const { allow, authorized, refused } = renderAllow(here.policy, decisionOf, reversed);
+        if (unread) {
+          return {
+            ok: false,
+            error: 'settings',
+            message: `the tracker did not read a decision behind the list (${unread instanceof Error ? unread.message : String(unread)}); nothing was rendered or written`,
+          };
+        }
+        const path = resolve(root, '.claude', 'settings.json');
+        /** @type {Record<string, any>} */
+        let settings = {};
+        try {
+          settings = JSON.parse(readFileSync(path, 'utf8'));
+        } catch (e) {
+          if (/** @type {NodeJS.ErrnoException} */ (e).code !== 'ENOENT') {
+            return {
+              ok: false,
+              error: 'settings',
+              message: `${path} does not read as JSON: ${/** @type {Error} */ (e).message}`,
+            };
+          }
+        }
+        const rendered = settingsWith(settings, allow);
+        const current = canonicalJson(rendered) === canonicalJson(settings);
+        const found = { path, allow, authorized, refused };
+        if (current) return { ok: true, current: true, ...found };
+        if (input.write === true) {
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, settingsText(rendered));
+          return { ok: true, current: true, written: true, ...found };
+        }
+        return {
+          ok: false,
+          error: 'settings',
+          message: `${path} permissions.allow is not what policy rights.preauthorized renders (was ${JSON.stringify(settings.permissions?.allow ?? [])}); render it with hitld rights settings --write and commit both in one policy pull request`,
+          current: false,
+          ...found,
+        };
+      },
     },
   ];
   // Decisions are the owner's (Q21, owner 2026-11-14: answers come only from the owner's own turns

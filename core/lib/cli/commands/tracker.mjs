@@ -21,8 +21,10 @@ import { formatErrors } from '../../schema/validate.mjs';
 import { openTracker } from '../../tracker/files/tracker.mjs';
 import { apiResponse, fieldFilter } from '../../tracker/files/api.mjs';
 import { MIGRATIONS } from '../../tracker/files/migrations/index.mjs';
+import { itemRefs } from '../../tracker/files/refs.mjs';
 import { SWEEP_KINDS, sweepTracker } from '../../tracker/files/sweep.mjs';
 import { readLedger } from '../../ledger/ledger.mjs';
+import { budgetOf } from '../../dispatch/budget.mjs';
 import { openStore, privateStorePath } from '../../store/store.mjs';
 import { CodedError } from '../errors.mjs';
 import { realPath } from '../../platform/fs.mjs';
@@ -48,11 +50,48 @@ export const where = [
 ];
 
 /**
+ * The dispatch's token cap from the ledger in the private store (dispatch/budget.mjs), or null
+ * when there is no store, no such dispatch or no estimate. Never fails the claim.
+ * @param {string} root @param {CommandContext} ctx @param {string} dispatch
+ * @returns {number | null}
+ */
+function ledgerCapOf(root, ctx, dispatch) {
+  try {
+    const policy = /** @type {Record<string, any> | undefined} */ (
+      loadPolicy({ cwd: root })?.policy
+    );
+    if (!policy?.project?.id) return null;
+    const dir = privateStorePath(policy.project.id, { env: ctx.env, repoRoot: root });
+    if (!existsSync(dir)) return null;
+    return budgetOf(readLedger(openStore(dir)).events, dispatch, policy.dispatch)?.cap ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Open the tracker the command's options point at.
  * @param {Record<string, unknown>} input @param {CommandContext} ctx
  * @param {{ readOnly?: boolean }} [options] readOnly: the command changes nothing in the repository
  */
 export function open(input, ctx, { readOnly = false } = {}) {
+  const { repo, configDir, policy } = policyOf(input, ctx, { readOnly });
+  return openTracker({
+    repoRoot: repo,
+    policy,
+    configDir,
+    env: ctx.env,
+    block: typeof input.block === 'string' ? input.block : undefined,
+  });
+}
+
+/**
+ * The repository, settings directory and loaded policy the command's options point at.
+ * @param {Record<string, unknown>} input @param {CommandContext} ctx
+ * @param {{ readOnly?: boolean }} [options]
+ * @returns {{ repo: string, configDir: string | undefined, policy: Record<string, any> }}
+ */
+function policyOf(input, ctx, { readOnly = false } = {}) {
   const repo = input.repo ? resolve(ctx.cwd, String(input.repo)) : ctx.cwd;
   const configDir = input.config ? resolve(ctx.cwd, String(input.config)) : undefined;
   if (configDir && !readOnly) {
@@ -72,13 +111,7 @@ export function open(input, ctx, { readOnly = false } = {}) {
       `policy.json: ${formatErrors(loaded.errors).split('\n').join('; ')}`,
     );
   }
-  return openTracker({
-    repoRoot: repo,
-    policy: loaded.policy,
-    configDir,
-    env: ctx.env,
-    block: typeof input.block === 'string' ? input.block : undefined,
-  });
+  return { repo, configDir, policy: loaded.policy };
 }
 
 /**
@@ -89,7 +122,8 @@ export function open(input, ctx, { readOnly = false } = {}) {
 function workCheckTerms(input, ctx) {
   const repo = input.repo ? resolve(ctx.cwd, String(input.repo)) : ctx.cwd;
   const loaded = loadPolicy({ cwd: repo });
-  if (!loaded.policy) return { matchers: [], warnings: [] };
+  // No policy.json: no store, but the address in use is still checked and the warning says the
+  // list was not (HITLD-187).
   try {
     return termsForProject({
       policy: loaded.policy,
@@ -237,6 +271,12 @@ export const commands = [
           'Comma-separated IDs that must be done first (items and milestones). For a milestone, its constraints: each is linked to a clause in its file ("<ID> c1")',
       },
       {
+        name: 'constraint-of',
+        type: 'string',
+        description:
+          'Comma-separated milestone clauses this is a constraint of, each "<milestone ID> c<n>" (or c? to link at shaping). The link lives on the item, so filing it edits no milestone file',
+      },
+      {
         name: 'outcome',
         type: 'string',
         description:
@@ -270,6 +310,7 @@ export const commands = [
         parent: input.parent,
         state: input.state,
         needs: csv(input.needs),
+        constraint_of: csv(input['constraint-of']),
         outcome: input.outcome,
         decider: input.decider,
         waiting_on: input['waiting-on'],
@@ -297,6 +338,52 @@ export const commands = [
       const t = open(input, ctx, { readOnly: true });
       const entity = t.get(idOf(input));
       return input.json ? apiResponse(t.layout(), { entity }) : { ok: true, entity };
+    },
+  },
+  {
+    name: 'work ref',
+    summary:
+      'Name items to the owner: "ID: title (link)" for each ID, the link to its file on the main branch, or on the branch that holds it while it is not yet there',
+    built_by: 'a',
+    output: ['ok', 'refs', 'lines', 'text'],
+    args: [
+      {
+        name: 'ids',
+        type: 'string',
+        description: 'The tracker IDs, comma-separated, such as W-214,W-215',
+        positional: true,
+        required: true,
+      },
+      ...where,
+    ],
+    run(input, ctx) {
+      const { policy } = policyOf(input, ctx, { readOnly: true });
+      const t = open(input, ctx, { readOnly: true });
+      const ids = [...new Set(csv(input.ids) ?? [])];
+      if (!ids.length) throw new CodedError('usage', '<ids> names no tracker ID');
+      /** @type {string[]} */
+      const missing = [];
+      const entities = ids.flatMap((id) => {
+        try {
+          const e = t.get(id);
+          return [{ id, title: String(e.title ?? ''), path: String(e.path) }];
+        } catch (err) {
+          if (/** @type {{ code?: unknown }} */ (err).code !== 'not-found') throw err;
+          missing.push(id);
+          return [];
+        }
+      });
+      if (missing.length) {
+        throw new CodedError('not-found', `not in the tracker: ${missing.join(', ')}`);
+      }
+      const { refs } = itemRefs({
+        root: t.root(),
+        mainBranch: t.layout().mainBranch,
+        remote: policy.merge?.pull_request?.remote ?? 'origin',
+        entities,
+      });
+      const lines = refs.map((r) => r.line);
+      return { ok: true, refs, lines, text: lines.join('\n') };
     },
   },
   {
@@ -367,12 +454,28 @@ export const commands = [
         type: 'string',
         description: 'Refuse unless the working tree is on this branch',
       },
+      {
+        name: 'budget-tokens',
+        type: 'integer',
+        description:
+          "The dispatch's token cap, the brief's report-at figure: written as a Budget-Tokens trailer so the budget hook enforces it where there is no private store, such as a cloud executor (HITLD-841). The ledger's cap is written instead when the private store has the dispatch",
+      },
       ...where,
     ],
     run(input, ctx) {
       const t = open(input, ctx);
-      const ref = t.claim(idOf(input), String(input.dispatch), String(input.branch ?? ''));
-      return { ok: true, id: idOf(input), dispatch: input.dispatch, ...ref };
+      const dispatch = String(input.dispatch);
+      const given = input['budget-tokens'];
+      const budget =
+        ledgerCapOf(t.root(), ctx, dispatch) ?? (given === undefined ? null : Number(given));
+      const ref = t.claim(idOf(input), dispatch, String(input.branch ?? ''), budget);
+      return {
+        ok: true,
+        id: idOf(input),
+        dispatch: input.dispatch,
+        ...ref,
+        ...(budget ? { budget_tokens: budget } : {}),
+      };
     },
   },
   {
@@ -407,11 +510,33 @@ export const commands = [
     args: [
       idArg,
       { name: 'no-commit', type: 'boolean', description: 'Change the file but do not commit it' },
+      {
+        name: 'report-file',
+        type: 'string',
+        description:
+          "A file holding the executor's report in the fixed shape: it becomes the closing commit's message body, before its Work-Item, Dispatch and Agent-Role trailers, so the commit is the report (HITLD-746). Its commit line names the branch, since a commit cannot name its own hash; hitld dispatch reconcile fills in the head it read",
+      },
       ...where,
     ],
     run(input, ctx) {
       const t = open(input, ctx);
-      const done = t.close(idOf(input), { commit: !input['no-commit'] });
+      const file = input['report-file'];
+      let report;
+      if (typeof file === 'string') {
+        if (input['no-commit']) {
+          throw new CodedError(
+            'usage',
+            '--report-file goes into the closing commit: drop --no-commit',
+          );
+        }
+        const path = isAbsolute(file) ? file : resolve(ctx.cwd, file);
+        report = readFileSync(path, 'utf8');
+        if (!report.trim()) throw new CodedError('usage', `${file} is empty: it holds no report`);
+      }
+      const done = t.close(idOf(input), {
+        commit: !input['no-commit'],
+        ...(report !== undefined ? { report } : {}),
+      });
       return { ok: true, id: idOf(input), ...done };
     },
   },
@@ -421,6 +546,13 @@ export const commands = [
       'Apply the tracker format migrations to every file (idempotent; --dry-run shows the diff)',
     built_by: 'a',
     args: [
+      {
+        name: 'name',
+        type: 'string',
+        positional: true,
+        description:
+          'Run only the migration with this name, such as constraints-on-items (the same as --only)',
+      },
       {
         name: 'dry-run',
         type: 'boolean',
@@ -439,7 +571,12 @@ export const commands = [
       const t = open(input, ctx, { readOnly: dryRun });
       const done = t.migrate({
         dryRun,
-        only: typeof input.only === 'string' ? input.only : undefined,
+        only:
+          typeof input.name === 'string'
+            ? input.name
+            : typeof input.only === 'string'
+              ? input.only
+              : undefined,
         commit: !input['no-commit'],
       });
       return {
@@ -470,7 +607,7 @@ export const commands = [
   {
     name: 'work check',
     summary:
-      'Check schema, references, cycles, classification and orphaned claims; view freshness on main',
+      "Check schema, references, cycles, classification and orphaned claims; view freshness on main; on main, warn of an open item that a commit's Work-Item or Closes trailer names, and a done item that no commit's trailer names",
     built_by: 'a',
     args: [
       {
@@ -495,6 +632,7 @@ export const commands = [
         branches: Boolean(input.branches),
         inflight,
         terms: terms.matchers,
+        consistency: true,
       });
       const { problems, files } = checked;
       const warnings = [...t.warnings(), ...terms.warnings, ...(checked.warnings ?? [])];
@@ -504,6 +642,15 @@ export const commands = [
         files,
         problems,
         ...(warnings.length ? { warnings } : {}),
+        // Warnings, never problems: the orchestrator offers the fix (design 3.4).
+        ...(checked.consistency
+          ? {
+              mismatches: checked.consistency.mismatches,
+              ...(checked.consistency.skipped.length
+                ? { mismatches_skipped: checked.consistency.skipped }
+                : {}),
+            }
+          : {}),
         summary: problems.length
           ? `${problems.length} problem(s)`
           : files === 0

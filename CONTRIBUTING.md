@@ -12,12 +12,14 @@ npm test               # node:test, no test framework
 npm run typecheck      # tsc --noEmit over core/
 npm run format         # Prettier; npm run format:check to check only
 npm run spelling       # lists British spellings in tracked text files
-npm run check          # typecheck, format check and tests: the gate before a report
+npm run check          # typecheck, format check and tests: the gate before a merge, which CI runs
 npm run check:fast     # while you work: typecheck, format check of changed files, tests of touched areas
 node core/bin/hitld.mjs --help
 ```
 
-`npm test` gives each test file a fresh home and an isolated environment (`core/test/helpers/isolated-home.mjs`): a person file, a machine file, a git config or an `HITLD_*` variable on your machine cannot change a result, and a test that reaches your real home fails. It ends with the slowest test files. `npm run check:fast -- --list` prints which tests it would run and why.
+`npm test` gives each test file a fresh home and an isolated environment (`core/test/helpers/isolated-home.mjs`): a person file, a machine file, a git config or an `HITLD_*` variable on your machine cannot change a result, and a test that reaches your real home fails. It ends with the slowest test files. `npm run check:fast -- --list` prints which tests it would run and why, and `all` when it cannot narrow them.
+
+`npm run check` is the gate before a merge, not before every push or report: CI runs it on each pull request and the merge queue runs the merge checks again. The cadence, as the brief, the executor contract and the execute skill give it: While you work, run the fast checks and the tests your diff touches. Run the full check at most once per dispatch round, after your last code change, and only when the fast check's selection says all or unknown or a Done-when line names the full check; CI and the merge run it again. A passing fast check whose selection is all already ran every test: with the whole format check, it is that one full run, and you do not run the full check on top. Item writers never name the full check in a Done when; a Done-when line that names it is met by your one full run at the end, and it is not a reason to run it more often. Under evidence, give each check you ran and its wall clock. Here the fast check is `npm run check:fast`, whose `--list` prints the selection and `all`, and the full check is `npm run check`. An item's Done when names the merge checks (for example "the merge checks pass"), not `npm run check`; `hitld work check` warns on an item filed from 2026-11-30 whose Done when names it (rule `full-check-done-when`).
 
 ## CI
 
@@ -60,13 +62,15 @@ Details: [design 18.4](docs/design/0001-human-in-the-lead/18-self-improvement.md
 
 ## Sign-off
 
-Contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/) (design [part 22, Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-m7-also-applies-to-this-repository)).
+Contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/) (design [part 22, Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-outside-contributors-also-applies-to-this-repository)).
 
 **How to sign off.** Add the line with `git commit -s`, which appends `Signed-off-by: Your Name <you@example.com>` using your git name and email. Sign off every commit in a pull request. To fix commits already made, run `git commit --amend -s` for the last one, or `git rebase --signoff <base>` for several, and push the branch again.
 
-**Squash merges only.** The repository allows squash merges and nothing else, so each pull request lands on main as one commit. The person who merges signs off that squash commit by putting their `Signed-off-by:` line in its message on GitHub.
+**Squash merges only.** The repository allows squash merges and nothing else, so each pull request lands on main as one commit, and that commit needs a person's `Signed-off-by` (the main check below).
 
-**Agent pull requests.** A commit an agent made carries `Agent-Role:` or `Dispatch:` trailers and no sign-off. The person who approves the merge signs off the squash commit. That is how the owner signs off agent work.
+**Outside contributors** keep their own sign-offs: each of their commits carries its author's line, and the person who merges signs off the squash commit by putting their `Signed-off-by:` line in its message on GitHub.
+
+**Agent pull requests.** A commit an agent made carries `Agent-Role:` or `Dispatch:` trailers and no sign-off: an agent never adds a `Signed-off-by`. The squash commit carries the owner's `Signed-off-by`. On an agent squash, and on every squash made by delegation, that line is the owner's standing certification that the output of their sessions is submitted under the project license (decision HITLD-1095). It certifies origin; it does not say the owner reviewed the change. Approval is recorded apart from it, in its own trailers. When the owner approved the merge themselves, their approval is the merge. A squash made by delegation adds `Delegated-by:` naming the owner's decision that delegated it (HITLD-159 for tracker-only pull requests, HITLD-855 for code the chief of staff approves) and, when an agent approved it in the owner's place, `Approved-by:` naming the acting role and `Reviewed-by:` naming the independent reviewer whose verdict it rests on. What the line meant on earlier squashes: [the history note under Q20](docs/design/0001-human-in-the-lead/22-open-questions.md#q20-dco-or-cla-for-inbound-contributions-blocks-outside-contributors-also-applies-to-this-repository).
 
 **The CI check** (`core/bin/dco-check.mjs`):
 
@@ -81,10 +85,12 @@ Credit for adapted patches uses `Co-Authored-By:` with the contributor's forge n
 
 A release goes through a release pull request ([design 16.5, Release mechanics](docs/design/0001-human-in-the-lead/16-packaging.md#release-mechanics)). Making one is the owner's decision.
 
-1. In the owner's own turn, in the main session: `hitld release propose` to see the version, then `hitld release make --branch release/<tag>` (add `--pre rc` for a release candidate). It writes `work/releases/<tag>.md` on that new branch and tags nothing.
+This repository releases one package, `main`, declared in `policy.json` `release.packages` with the tag template `v{version}` (HITLD-752), so its tags stay `v0.1.0-rc.1` and onward. Until it is declared, `release propose` refuses with `no-packages`: once, in the owner's own turn, run `npm run surface` (it writes `release/surface.txt`, the interface `release propose` diffs between releases), commit it, then `hitld release migrate --surface release/surface.txt` to see the plan and the same with `--apply` to make it. The migration declares `main` and moves `work/releases/v0.1.0-rc.1.md` to `work/releases/main/0.1.0-rc.1.md`; no tag changes. From then on, every change to the public interface runs `npm run surface` again in the same commit (a test refuses a stale file).
+
+1. In the owner's own turn, in the main session: `hitld release propose` to see the version, then `hitld release make --branch release/<tag>` (add `--pre rc` for a release candidate). It writes `work/releases/main/<version>.md` on that new branch and tags nothing.
 2. The orchestrator pushes the branch and opens a pull request to main, with the title and body `release make` returned.
 3. The owner reviews it and squash-merges it with their `Signed-off-by:` line in the commit message. That merge is the release decision.
-4. The release workflow starts on that push to main, checks the record (`core/bin/release-check.mjs`), checks that the `release` environment has a required reviewer (`scripts/release-environment.mjs`), and waits: approve it from the run's page (Actions → Release → the run → Review deployments → check `release` → Approve and deploy). It then tags the squash commit, builds, attests provenance and drafts the GitHub release.
+4. The release workflow starts on that push to main, checks the record (`core/bin/release-check.mjs`), checks that the `release` environment has a required reviewer, that administrators cannot bypass it, and that it takes deployments from `main` only (`scripts/release-environment.mjs`), and waits: approve it from the run's page (Actions → Release → the run → Review deployments → check `release` → Approve and deploy). It then tags the squash commit, builds, attests provenance and drafts the GitHub release.
 5. The owner publishes the draft (Releases → the draft → Edit → Publish release).
 
 The release item for a version is the work item whose `release` key is that version (`release: 0.1.0-rc.1`); it needs every item and milestone the release waits for. `release make` and the check refuse while any of them is not done or dropped. The check also refuses a record whose tag exists, whose version is not the one `release propose` gives at the merged commit's parent, or that did not arrive through a pull request. A release at a version above the proposal (`--version`) is tagged by hand: `hitld release make` on main at a terminal, then `git push origin main <tag>`; the same workflow drafts it on the tag push.
@@ -107,9 +113,9 @@ With Restrict creations on, a tag pushed by hand is refused too, so the by-hand 
 
 **3. The `release` environment.** Repository → Settings → Environments → New environment → Name `release` → Configure environment.
 
-- Deployment protection rules: check **Required reviewers**, add the owner, leave **Prevent self-review** unchecked (one maintainer approves their own release), then Save protection rules.
-- Deployment branches and tags: choose **Selected branches and tags** → Add deployment branch or tag rule → Ref type Branch, name pattern `main` → Add rule.
+- Deployment protection rules: check **Required reviewers**, add the owner, leave **Prevent self-review** unchecked (one maintainer approves their own release), uncheck **Allow administrators to bypass configured protection rules**, then Save protection rules.
+- Deployment branches and tags: choose **Selected branches and tags** → Add deployment branch or tag rule → Ref type Branch, name pattern `main` → Add rule. Add no other rule.
 
-The run refuses without this rule: before the `release` job starts, the `record` job reads the environment through the GitHub API and fails the run when `release` is missing, has no required reviewer, or cannot be read, with how to add one. GitHub creates a missing environment with no rules the first time a job uses it, and such a job runs at once, so this check is what makes the approval a gate. To fix a refused run, add the rule as above, then re-run the failed jobs from the run's page.
+The run refuses without these settings: before the `release` job starts, the `record` job reads the environment and its deployment branch rules through the GitHub API and fails the run when `release` is missing, has no required reviewer, lets administrators bypass its rules, takes deployments from anything but the branch `main` (no rule, protected branches, a pattern such as `ma*`, a tag rule, or a second rule), or cannot be read, naming each problem and how to fix it. GitHub creates a missing environment with no rules the first time a job uses it, and such a job runs at once, so this check is what makes the approval a gate. To fix a refused run, change the settings as above, then re-run the failed jobs from the run's page.
 
 Only the workflow's `release` job uses the environment. The by-hand `tagged` job runs on a tag push and does not, so the `main`-only rule does not stop it.

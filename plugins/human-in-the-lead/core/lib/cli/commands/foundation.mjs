@@ -3,6 +3,9 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { loadPolicy } from '../../policy/policy.mjs';
+import { worktreeSetupGap } from '../../env/setup-gap.mjs';
+import { trackedFiles } from '../../dispatch/touches.mjs';
+import { unmatchedOwnerPaths } from '../../merge/owner.mjs';
 import { DEVICES_MOVED } from '../../store/placement.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { schemas } from '../../schema/registry.mjs';
@@ -32,7 +35,7 @@ export const commands = [
     name: 'check policy',
     aliases: ['policy check'],
     summary:
-      "Validate .human-in-the-lead/policy.json merged with the defaults: no unknown or code-running keys, values within bounds, and neither the private store's address nor its device list in the project's repository",
+      "Validate .human-in-the-lead/policy.json merged with the defaults: no unknown or code-running keys, values within bounds, neither the private store's address nor its device list in the project's repository, and a warning for each merge.owner_paths entry that matches no file",
     built_by: 'foundation',
     args: [
       {
@@ -64,6 +67,19 @@ export const commands = [
       const warnings = result.policy
         ? loadEffectivePolicy({ env: ctx.env, policyResult: result }).warnings.map((w) => w.message)
         : [];
+      // Checks the merge queue would run in a worktree its setup leaves empty (HITLD-292).
+      const gap = result.path
+        ? worktreeSetupGap(result.policy, dirname(dirname(result.path)))
+        : null;
+      if (gap) warnings.push(gap);
+      // A merge.owner_paths entry that matches no file holds nothing for the owner (HITLD-1053).
+      const ownerPaths = /** @type {string[]} */ (result.policy?.merge?.owner_paths ?? []);
+      if (result.path && ownerPaths.length) {
+        const files = trackedFiles(dirname(dirname(result.path)));
+        if (files.length) {
+          for (const u of unmatchedOwnerPaths(ownerPaths, files)) warnings.push(u.message);
+        }
+      }
       return {
         ok: result.errors.length === 0,
         path: result.path,

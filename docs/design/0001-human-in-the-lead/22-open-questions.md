@@ -163,6 +163,8 @@ Prioritization divides cost of delay by size, so value needs a unit ([part 1](..
 
 *Decided: no, as recommended.* The person keeps the person file with their dotfiles, and HITLd does not sync it. Settings loading allows a dotfiles repository and symlinks to it ([13.4](13-operations.md#security)).
 
+*Replaced by the owner (2026-11-16, HITLD-162):* the settings a session needs (the executor cap, the quota and the attention budget) travel in each project's private store, synced, because a cloud container is discarded with its session. The keys that name other projects stay in the person file (HITLD-549). Built in HITLD-148 ([13.4](13-operations.md#security)).
+
 - **Recommend: no. The person keeps it with their other dotfiles, and the system does not sync it.** The first-run walk-through on a new machine offers to copy values the person pastes in. The account-wide usage reading already keeps every machine inside the plan.
 - **Alternative: sync it through the private store's bundle exchange** ([Q1](#q1-where-does-the-private-store-live-and-do-other-machines-share-it)). One less file to carry, at the cost of personal plans and limits traveling with project data.
 
@@ -193,7 +195,7 @@ Ordering is derived (cost of delay over size), and milestones split work into co
 
 ### Q32. Where does a release record live? (affects releases)
 
-*Decided: `work/releases/<tag>.md`, as recommended.*
+*Decided: `work/releases/<tag>.md`, as recommended. With release packages, a package's records live in its own folder, `work/releases/<package>/<tag>.md` (HITLD-756, [part 3](03-data-model.md#release-package)).*
 
 - **Recommend: one file per release in the tracker (`work/releases/v0.4.0.md`)**, named by the tag. The interface delta and the owner's decision do not fit in a tag, and the read API can return the file like any entity ([part 3](03-data-model.md#release)).
 - **Alternative: the annotated tag message holds the record.** Nothing new in the tracker, but readers need git, and the record cannot be validated with the other files.
@@ -212,6 +214,24 @@ Ordering is derived (cost of delay over size), and milestones split work into co
 - **Taken: the release pull request** (release-please, Changesets). The record is reviewed as a diff, the decision is a merge with a sign-off, and no long-lived token is stored.
 - **Alternative not taken: tag from the session with a stored token.** Simpler, but a session would hold a token that can push tags, and the tag push would start the release workflow outside the owner's approval.
 - **Alternative not taken: a second workflow started by the tag push.** A push made with the Actions token starts no workflow, so this needs a personal access token or a GitHub App key, which is a stored secret.
+
+### Q38. What tag template does this repository's `main` package take? (affects HITLD-759 and the next release)
+
+*Decided: `v{version}`, as recommended (the owner, 2026-11-22, HITLD-843).* No tag is renamed: `v0.1.0-rc.1` already matches the template, and the `v*` tag ruleset and consumers' refs keep their meaning. The next release is `v0.1.0-rc.2`.
+
+The owner chose to move the repository-wide releases into a named package, `main` (HITLD-757), and the default template is `{name}@{version}` (HITLD-754). This repository's `v0.1.0-rc.1` is published and pinned by consuming projects, and the tag ruleset and immutable releases keep it from being deleted or moved, so the migration keeps it either way ([16.5, Migrating to release packages](16-packaging.md#migrating-to-release-packages)).
+
+- **Taken: `v{version}`.** The migration moves the records into `work/releases/main/` and adds no tag: `v0.1.0-rc.1` already matches the template, and the next release is `v0.1.0-rc.2`. The `v*` tag ruleset, the plugin's `version` equal to its tag ([16.3](16-packaging.md#163-how-a-consuming-project-gets-the-plugin)) and every consumer's `ref` keep their meaning. There is still one model, a named package with a template; HITLD-757's renaming then applies to the records, not the tags.
+- **Alternative not taken: the default, `main@{version}`.** The tags have the shape every other repository's default gives. The migration adds `main@0.1.0-rc.1` on the same commit with `v0.1.0-rc.1` kept beside it, the tag ruleset adds `main@*`, and each consumer moves its `ref` to the new shape at its next upgrade. A tag such as `main@0.1.0` also reads like git's `main@{...}` reflog syntax next to the branch `main`.
+
+### Q39. How is a package with no surface file bumped? (affects HITLD-759)
+
+*Decided: no proposed version, as recommended (the owner, 2026-11-22, HITLD-844).* `release propose` proposes no version for a package with no surface file, and the owner names it with `--version`, a patch included, because a change that cannot be measured is never taken for a fix.
+
+The interface is measured from a committed surface file (HITLD-755), and HITLD-759's tests include a package that declares none: a new module, or a project whose tool does not write one yet.
+
+- **Taken: no surface file, no proposed bump.** `release propose` says the interface is not measured and proposes no version; `release make` takes the version from the owner's own turn (`--version`), a patch included, and no patch precedent applies. A change that cannot be measured is never taken for a fix (principle 10).
+- **Alternative not taken: patch unless the owner names another bump.** Less to do for a package with no public interface, but a breaking change ships as a patch whenever no one looks.
 
 ## Before later milestones
 
@@ -269,7 +289,9 @@ Agents draft every reply; sensitive replies always go through a human ([part 9](
 
 ### Q20. DCO or CLA for inbound contributions? (blocks Outside contributors; also applies to this repository)
 
-*Decided: DCO, as recommended.* Inbound contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/). It applies to this repository's own commits too. The owner signs off the first public commit. For a commit an agent made, the person who approves its merge signs it off. CI checks it: a pull request needs each person's commit signed by its author, and each commit pushed to main needs a person's sign-off, which on an agent pull request is the approver's on the squash commit (`core/bin/dco-check.mjs`). See [9.6](09-contributors.md#96-legal).
+*Decided: DCO, as recommended.* Inbound contributions carry a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/). It applies to this repository's own commits too. The owner signs off the first public commit. Outside contributors keep their own sign-offs. An agent never adds a `Signed-off-by`; it names itself with `Agent-Role`. The squash of an agent pull request carries the owner's `Signed-off-by`, and on it, as on every squash made by delegation, the line is the owner's standing certification that the output of their sessions is submitted under the project license, not a review (*decided 2026-11-29, HITLD-1095*). Approval is a separate trailer: `Approved-by` naming who approved in the owner's place, with `Delegated-by` naming the decision that let them, and `Reviewed-by` when a reviewer gave a verdict ([14.2](14-integration.md#142-the-queue)). CI checks the sign-offs: a pull request needs each person's commit signed by its author, and each commit pushed to main needs a person's sign-off, which on an agent pull request is the owner's on the squash commit (`core/bin/dco-check.mjs`). See [9.6](09-contributors.md#96-legal).
+
+*History, written 2026-11-29.* From 2026-11-22, when the owner let the chief of staff approve merge-queue pull requests on its own (HITLD-855, scoped by HITLD-865), until HITLD-872 landed on 2026-11-29, a `Signed-off-by` on a chief-of-staff squash meant a standing delegated approval under HITLD-855 and HITLD-865, not the owner's personal review of that pull request. This note is the one place that says so; the commits are not rewritten.
 
 - **Recommend: DCO sign-off.** Light for contributors, no copyright assignment, and consistent with Apache-2.0's inbound-equals-outbound practice.
 - **Alternative: a CLA.** Lets the project relicense later, at the cost of friction for every contributor and an agreement to administer.
@@ -339,7 +361,7 @@ These are calls the design makes without asking. Each can be reversed cheaply no
 - A minimal acceptance author and the security baseline are part of "One signal end to end" ([part 21](21-scope.md)).
 - The checks of "One signal end to end" run on synthetic fixture repositories; an existing project's tracker is touched read-only there ([part 21](21-scope.md#done-when)).
 - The Copilot adapter comes right after "One signal end to end" and before Codex; that milestone's eval suite already checks the core against the Copilot cloud agent's constraints ([part 17](17-evals.md#177-portability)).
-- Session transcript files are never parsed for usage, because their format is not a documented interface; usage comes from documented sources ([part 12](12-reporting-and-limits.md#what-can-be-measured-by-harness)).
+- Session transcript files are never parsed for usage, because their format is not a documented interface; usage comes from documented sources ([part 12](12-reporting-and-limits.md#what-can-be-measured-by-harness)). One narrow written exception (the owner, HITLD-786): an executor's budget hook reads the token counts in its own transcript, counts only and never content, with the reconcile pass as the backstop ([12.5](12-reporting-and-limits.md#an-executors-budget)).
 - The status-line usage capture is opt-in: the first-run setup offers it, and it installs a status line command (wrapping the person's existing one, if any) only on a yes ([part 12](12-reporting-and-limits.md#what-can-be-measured-by-harness)). It is retired once the quota probe is built (HITLD-165).
 - There is no run object: the ledger, the tracker and GitHub carry continuity between orchestrator sessions (HITLD-484; [part 13](13-operations.md#131-orchestrator-continuity)). The run-state file of the built code is derived, and the ledger stays the truth until HITLD-492 removes it.
 - UX design and review is its own loop and part, beside verification ([part 7](07-ux.md)).
@@ -351,7 +373,8 @@ These are calls the design makes without asking. Each can be reversed cheaply no
 - Markdown stays the knowledge base's source of truth; any search index is a rebuildable cache ([part 8](08-knowledge-base.md#82-markdown-in-git-is-the-source-of-truth)).
 - Speculation cost is reported separately from waste ([part 5](05-execution.md#speculative-execution-later)).
 - Trust levels L0–L4 ([part 9](09-contributors.md#92-trust-levels)).
-- The private store's default path is `~/.local/share/human-in-the-lead/<project-id>/` ([part 3](03-data-model.md#private-store)).
+- The private store's default path is `~/.local/share/human-in-the-lead/<project-id>/`, and `%LOCALAPPDATA%\human-in-the-lead\<project-id>\` on Windows (HITLD-245); `XDG_DATA_HOME` overrides both ([part 3](03-data-model.md#private-store)).
 - Controllers move settings only inside owner-set bounds; anything else is a rule change ([part 11](11-metrics-and-control.md#112-who-moves-what)). Judgment weights are estimates, not settings, and have no owner bounds ([Q24](#q24-who-decides-a-change-to-a-persons-prior-weight-blocks-hl)).
 - New projects start in owner merge mode (`merge.mode: owner`): the owner decides each merge ([part 14](14-integration.md)).
 - For caps and limits, the strictest settings layer wins ([13.4](13-operations.md#precedence)).
+- Release packages ([part 3](03-data-model.md#release-package)), on the decisions of HITLD-752: a package's fields are `name`, `tag`, `paths`, `surface`, `version_from`, `depends_on`, `group` and `channels`, with `rc` the one channel when none is listed; a record whose tag holds a `/` is named with `-` in its place; a release train is a work item that needs several packages' release items and has no `release` key of its own, and a release it needs is not made alone while it is open; a dependency's pinned version is read from its `version_from` at the released commit; this repository's surface file is written by a script, and `npm run check` fails when it is stale ([16.5](16-packaging.md#165-releases-and-compatibility)).

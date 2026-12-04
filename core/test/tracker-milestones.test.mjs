@@ -534,13 +534,14 @@ test('migrate: project milestones and item milestone keys become milestone files
   assert.equal(done.code, 0, JSON.stringify(done.json));
   assert.match(
     git(root, 'log', '-1', '--format=%s').trim(),
-    /^migrate: milestone-entities, retire-priority, names-and-states, tracker-structure$/,
+    /^migrate: milestone-entities, retire-priority, names-and-states, tracker-structure, constraints-on-items$/,
   );
   assert.equal(git(root, 'status', '--porcelain'), '');
   const alpha = readFileSync(join(root, 'work/milestones/W-7-alpha.md'), 'utf8');
   assert.match(
     alpha,
-    /^---\nid: W-7\ntitle: Alpha\nkind: milestone\nstate: planned\ncreated: 2026-11-01\nproject: W-2\nconstraints: \[W-4 c\?, W-5 c\?\]\n---\n/,
+    /^---\nid: W-7\ntitle: Alpha\nkind: milestone\nstate: planned\ncreated: 2026-11-01\nproject: W-2\nconstraint_of: \[W-1 c\?\]\n---\n/,
+    'its constraints moved to its items (constraints-on-items), and it is a constraint of W-1',
   );
   assert.match(alpha, /From W-2:\n\n- \*\*alpha\*\* \(capability\)\. Outcome: it starts\./);
   assert.ok(existsSync(join(root, 'work/milestones/W-8-beta-two.md')));
@@ -552,14 +553,19 @@ test('migrate: project milestones and item milestone keys become milestone files
   assert.equal(existsSync(join(root, 'work/initiatives/W-1-goal.md')), false);
   assert.match(
     readFileSync(join(root, 'work/milestones/W-1-goal.md'), 'utf8'),
-    /^---\nid: W-1\ntitle: The goal\nkind: milestone\nstate: planned\nowner: owner\nconstraints: \[W-7 c\?, W-8 c\?\]\n---\n\n## Goal\n\nIt all works\.\n\n## Notes\n\nMade by `hitld work migrate` \(tracker-structure\) from the initiative W-1/,
+    /^---\nid: W-1\ntitle: The goal\nkind: milestone\nstate: planned\nowner: owner\n---\n\n## Goal\n\nIt all works\.\n\n## Notes\n\nMade by `hitld work migrate` \(tracker-structure\) from the initiative W-1/,
   );
   assert.ok(project.includes('title: "The project"'), 'other lines are left as they were');
   assert.ok(project.includes('\nstate: planned\n') && project.includes('\nowner: owner\n'));
   const item = readFileSync(join(root, 'work/items/W-4-second-step.md'), 'utf8');
   assert.equal(item.includes('milestone:'), false);
   assert.equal(item.includes('priority:'), false);
+  assert.ok(item.includes('\nconstraint_of: [W-7 c?]\n'), 'the link lives on the item');
   const t = open(root);
+  assert.deepEqual(t.get('W-1').constraints, [
+    { id: 'W-7', clause: null },
+    { id: 'W-8', clause: null },
+  ]);
   assert.deepEqual(t.check().problems, []);
   assert.deepEqual(t.get('W-7').to_shape, [
     'outcome',
@@ -706,11 +712,14 @@ test('the milestone graph: nodes, the one edge, progress, the check and the crit
   const t = open(graphRepo());
   assert.deepEqual(t.check().problems, []);
   const mg = t.milestoneGraph();
+  // W-4 weighs its own estimate; W-5 has none, so it weighs its sizing estimate (HITLD-995): with
+  // no plan, the tier-3 default.
+  const tier3 = Number(policyFor().dispatch?.default_estimates?.['3'] ?? 150000);
   assert.deepEqual(
     mg.nodes.map((n) => [n.id, n.state, n.constraints, n.check, n.remaining_tokens, n.critical]),
     [
       ['W-1', 'planned', { done: 0, total: 1 }, 'not yet due', 0, true],
-      ['W-7', 'planned', { done: 0, total: 2 }, 'not yet due', 301, true],
+      ['W-7', 'planned', { done: 0, total: 2 }, 'not yet due', 300 + tier3, true],
       ['W-8', 'done', { done: 1, total: 1 }, 'passed', 0, false],
     ],
   );
@@ -961,10 +970,10 @@ test('the dashboard counts tokens spent from the ledger, with corrections, again
     milestones: t.milestoneGraph({ tokens: tokensPerItem(ledger) }),
   });
   assert.equal(report.milestones?.nodes[1].tokens_spent, 150);
-  assert.match(renderHtml(report, /** @type {any} */ (policy)), />150 of 1000 tokens</);
+  assert.match(renderHtml(report), />150 of 1000 tokens</);
   // No tracker: no section.
   assert.doesNotMatch(
-    renderHtml(buildReport({ policy: /** @type {any} */ (policy) }), /** @type {any} */ (policy)),
+    renderHtml(buildReport({ policy: /** @type {any} */ (policy) })),
     /id="milestones"/,
   );
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // `npm run check:fast` (HITLD-131): what an executor runs while it works. The full `npm run check`
-// stays the gate before a report, and CI runs that.
+// is the gate before a merge, and CI runs it on the pull request; an executor runs it at most once
+// per dispatch round (HITLD-1086), and a passing run whose selection is all counts as that run.
 //
 //   1. the typecheck, whole (it takes about a second)
 //   2. the format check on the files the branch changes
@@ -125,6 +126,29 @@ export function selectTests(changed, tests, read) {
   return { tests: tests.filter((t) => chosen.has(t)), all: false, reasons };
 }
 
+/**
+ * What `--list` prints: the plan as JSON, with `all` when the selection is every test file.
+ * @param {{ base: string, changed: string[], format: string[],
+ *   plan: { tests: string[], all: boolean, reasons: string[] } }} r
+ */
+export const listOutput = ({ base, changed, format, plan }) =>
+  `${JSON.stringify({ base, changed, format, all: plan.all, tests: plan.tests, reasons: plan.reasons }, null, 2)}\n`;
+
+/**
+ * The last line of a run (HITLD-1086). A passing run whose selection is all ran every test file,
+ * so with the whole format check it is the executor's one full run, and `npm run check` is not
+ * run on top.
+ * @param {boolean} ok @param {string} base @param {boolean} all
+ */
+export const summaryLine = (ok, base, all) =>
+  `\ncheck:fast ${ok ? 'passed' : 'failed'} (base ${base.slice(0, 12)})${
+    !ok
+      ? ''
+      : all
+        ? '; the selection is all, so this was your one full test run: run `npm run format:check` too, not `npm run check` on top'
+        : '; CI runs the full `npm run check` on the pull request: run it yourself only when a Done-when line names it, once, after your last code change'
+  }\n`;
+
 /** @param {string[]} args @returns {{ status: number | null, stdout: string }} */
 function git(args) {
   const r = spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' });
@@ -183,9 +207,7 @@ function main(argv) {
   const plan = selectTests(changed, testFiles(), read);
   const format = changed.filter((p) => existsSync(join(ROOT, p)));
   if (argv.includes('--list')) {
-    process.stdout.write(
-      `${JSON.stringify({ base, changed, format, tests: plan.tests, reasons: plan.reasons }, null, 2)}\n`,
-    );
+    process.stdout.write(listOutput({ base, changed, format, plan }));
     return 0;
   }
   const bin = (/** @type {string} */ name) => join(ROOT, 'node_modules', '.bin', name);
@@ -210,9 +232,7 @@ function main(argv) {
   if (changed.some((p) => p.startsWith('work/'))) {
     ok = step('tracker check', process.execPath, ['core/bin/hitld.mjs', 'work', 'check']) && ok;
   }
-  process.stdout.write(
-    `\ncheck:fast ${ok ? 'passed' : 'failed'} (base ${base.slice(0, 12)}); run the full \`npm run check\` before you report\n`,
-  );
+  process.stdout.write(summaryLine(ok, base, plan.all));
   return ok ? 0 : 1;
 }
 

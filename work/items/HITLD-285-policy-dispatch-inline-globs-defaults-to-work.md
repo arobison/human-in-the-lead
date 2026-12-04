@@ -2,9 +2,12 @@
 id: HITLD-285
 title: Policy dispatch.inline_globs defaults to work/** and ignores tracker.json's work_dir
 kind: work
-state: proposed
+state: done
 created: 2026-11-16
 project: HITLD-15
+constraint_of: [HITLD-67 c2, HITLD-403 c4]
+claimed_by: D-01M87PRM5ZXXVCTD
+release_note: "The tracker's own folder (tracker.json `work_dir`) is always an inline path: an item that touches only tracker files runs inline, and a branch's claim and close edits are no longer reported outside its touches. `dispatch.inline_globs` now defaults to an empty list, was `work/**`."
 ---
 
 ## Why
@@ -28,3 +31,7 @@ Triage record (design part 2.2, quarantined triager; evidence is the triager's a
 ## Note on 2026-11-20 (HITLD-581)
 
 Discrete tiers are being replaced by an execution mode, a cost-ordered cascade and a measured budget (HITLD-561). This item stays an independent small fix of a default; where it says "tier", read the profile that replaces it.
+
+## Promoted on 2026-11-22
+
+Promoted to rc.2 on the owner's decision (2026-11-22).

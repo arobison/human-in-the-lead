@@ -57,7 +57,7 @@ One entry point for skills, hooks, adapters and people. Every subcommand reads a
 | `hitld ready` | The ready queue in priority order, with tiers (execution profiles once HITLD-561 lands) and estimates |
 | `hitld dispatch plan / start` | Choose items for free slots and serial resources; start them through the harness adapter |
 | `hitld merge` | Run the merge queue: rebase, fast checks, batch suite, bisection; with `merge.via: pull-request`, one pass over GitHub pull requests instead: open or update, wait for the named checks, bring up to date by merging `main`, squash-merge through `gh api` ([14.2](14-integration.md#142-the-queue)). Its tests run against a fake GitHub API |
-| `hitld run status / retire` and `hitld handover` | Read who holds the run lease and where wakes go; release the lease of a session that ended; write the hand-over and give up the lease ([part 13](13-operations.md#the-chief-of-staff-and-disposable-orchestrators)). Decided to go with the run object (HITLD-484); HITLD-492 replaces the run commands with one command that rebuilds an orchestrator's view from the ledger and the tracker |
+| `hitld run status / retire / context` and `hitld handover` | Read who holds the run lease and where wakes go; release the lease of a session that ended; record the context share the chief of staff measured for the holder (HITLD-796); write the hand-over and give up the lease ([part 13](13-operations.md#the-chief-of-staff-and-disposable-orchestrators)). Decided to go with the run object (HITLD-484); HITLD-492 replaces the run commands with one command that rebuilds an orchestrator's view from the ledger and the tracker |
 | `hitld ledger append / tail / in-flight / summary` | Ledger operations; `in-flight` for restart; `summary` for the run report |
 | `hitld rights who --file <question.json>` | Which decider, by which rule |
 | `hitld precedent match <question.json>` | Candidate precedents |
@@ -77,11 +77,12 @@ One entry point for skills, hooks, adapters and people. Every subcommand reads a
 | `hitld store export / import / sync` | Move or sync the private store between machines as an encrypted bundle ([part 3](03-data-model.md#private-store)) |
 | `hitld store device init / ask / list / remove` | Enroll, list and remove the devices the private store is encrypted to: the key pair, the private key in the OS keychain or a cloud environment variable, the device's request on the store repository, and the device decisions only the owner's answer settles ([0003 section 6](../0003-private-store-remote.md#6-enrolling-and-removing-a-device)) |
 | `hitld store remote set / clear / show`, `store push / pull / status` | Move the private store through its remote, encrypted to the devices the owner approved; the address is `HITLD_STORE_REMOTE`, else the person file, else this machine's override, never `policy.json`; `remote set` puts the address and the repository's names on the private term list ([design 0003](../0003-private-store-remote.md#8-when-sync-runs)) |
-| `hitld release propose [--pre rc] [--item <id>]` | The interface delta since the last full release, the bump it proposes and its reason, draft notes, items that changed public surface without a `release_note` line, and the gates of the release item for the proposed version (the work item whose `release` is that version, or `--item`): each item or milestone it needs that is not done or dropped ([3.2](03-data-model.md#release)) |
-| `hitld release make [--version v] [--pre rc] [--decision <id>] [--item <id>]` | Write the release record and an annotated tag on `main`, refused while a gate of the release item for that version is open; the owner's, from the main session; never pushes. Publishing after the eval gate is planned |
+| `hitld release propose [--package <name>] [--pre <channel>] [--item <id>]` | The package's interface delta since its last full release, the bump it proposes and its reason, draft notes, items that changed public surface without a `release_note` line, the gates of the release item for the proposed version (the work item whose `package` and `release` are that package and version, or `--item`): each item or milestone it needs that is not done or dropped, and, for a breaking change, the packages that depend on it ([3.2](03-data-model.md#release)). `--package` may be left out when one package is declared. For a package with no surface file it proposes no version ([Q39](22-open-questions.md#q39-how-is-a-package-with-no-surface-file-bumped-affects-hitld-759)); decided, not built (HITLD-759) |
+| `hitld release make [--package <name>] [--version v] [--pre <channel>] [--decision <id>] [--item <id>]` | Write the release record under `work/releases/<package>/` and an annotated tag from the package's template on `main` (one of each per member of a lockstep group, or per release a train item needs), refused while a gate of the release item for that version is open, and, for a package with no surface file, without `--version` ([Q39](22-open-questions.md#q39-how-is-a-package-with-no-surface-file-bumped-affects-hitld-759)); the record lists the release item under `items` unless it is dropped, and leaves its state alone (HITLD-838); the owner's, from the main session; never pushes. Publishing after the eval gate is planned |
 | `hitld feedback`, with `list`, `drop` and `render` | Capture feedback about the plugin, locally ([part 18](18-self-improvement.md#184-giving-feedback)) |
+| `hitld friction scan`, `friction messages` | Record the friction in a session record as `friction` events in the ledger, and give the independent reader the messages it classifies ([18.4, implicit friction signals](18-self-improvement.md#implicit-friction-signals)) |
 | `hitld mcp` (planned) | Serve the same operations over MCP (tools only) |
-| `hitld install` | Set up a consuming project: policy, contract block, `.claude/settings.json` pin (the plugin it enables carries the store-sync hooks: SessionStart pulls the private store, SessionEnd pushes it), the commit guard's pre-commit and commit-msg hooks, and the opt-in status-line capture (`--statusline`) |
+| `hitld install` | Set up a consuming project: policy (with its first release package, [3.2](03-data-model.md#release-package); decided, not built), contract block, `.claude/settings.json` pin (the plugin it enables carries the store-sync hooks: SessionStart pulls the private store, SessionEnd pushes it), the commit guard's pre-commit and commit-msg hooks, and the opt-in status-line capture (`--statusline`) |
 | `hitld upgrade plan [--to v] [--from v] [--records dir]` | What upgrading to the pinned release takes: the notes and interface delta of the releases on the way, the migrations, the restart, and what each role does, in order; reads only ([16.5, Upgrades](#upgrades)) |
 | `hitld install --harness <h>` (planned) | Place skills, agents, hooks and instructions where a harness reads them, for harnesses without a plugin path |
 
@@ -112,6 +113,7 @@ A code is lowercase kebab-case and means one thing. Two commands that refuse the
 
 - `policy`: policy.json is missing, invalid or not trusted.
 - `settings`: A settings file is invalid.
+- `settings-not-pulled`: The project's store holds the owner's settings and is not up to date here, so config write did not write them there (in a cloud session, nothing at all); pull the store first.
 - `tracker`: tracker.json is invalid.
 - `id-counter-unreachable`: A new ID is taken from the counter on the store repository, and it could not be reached or written; no ID was taken.
 - `contract`: The contract block in AGENTS.md could not be installed.
@@ -121,6 +123,9 @@ A code is lowercase kebab-case and means one thing. Two commands that refuse the
 - `no-eval-run`: No stored eval run has that ID, or none is stored yet.
 - `invalid-eval-run`: A stored eval run is not a valid eval result.
 - `setup-failed`: The worktree's setup commands failed.
+- `no-worktree`: The dispatch named holds no worktree.
+- `include-missing`: A worktree lacks a git-ignored file its .worktreeinclude lists; hitld env setup copies them.
+- `branch-names-taken`: An item's branch name and its fresh names (<name>-2 to <name>-99) are all taken, so no worktree was cut.
 - `version-not-pinned`: This session runs another release of the plugin than the pin in .claude/settings.json names, so no run starts or resumes.
 
 **The run lease and locks**
@@ -132,7 +137,12 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `lease-host-mismatch`: This session holds the run lease, but on another host than the call gives; the lease is not lost.
 - `lease-released`: This session released the run lease, so it can no longer record.
 - `lock-held`: A named resource lock is held by someone else.
+- `lock-held-elsewhere`: The holder name holds the lock for another live process: if that process is yours, pass its --pid; to end someone else's hold use --force (logged).
 - `lock-timeout`: A named resource lock was not free before the wait ended.
+
+**Quotas**
+
+- `invalid-snapshot`: The usage snapshot does not match its schema.
 
 **Ledger**
 
@@ -141,25 +151,61 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `forbidden-field`: The event carries a field this caller may not set.
 - `forbidden-correction`: The correction would change an entry this caller may not correct.
 - `already-corrected`: The ledger event was already corrected; correct the event that corrected it, which now stands.
+- `tokens-disagree`: The corrected token total disagrees with the parts given beside it; nothing was recorded. Leave the total out and it is computed from the parts.
 - `no-estimate`: The dispatch carries no start estimate of its own (a follow-up): correct the earlier dispatch it reads its estimate from.
 
 **Dispatch, handover and the merge queue**
 
 - `not-planned`: The item is not one the plan starts now (held, tier 0, no free slot, or not ready).
+- `not-awaiting`: The item or branch named as a stuck merge (dispatch start --fixes-merge) is not awaiting merge.
 - `disk-floor`: Free disk is below the machine file's disk_floor_mb, so no new work starts until space is freed.
 - `not-in-flight`: The dispatch is not in flight.
+- `no-report-block`: An executor that reports by message (an interactive session) would get a brief without the communication block, because no session ID it could send its report to is known: pass --session or set HITLD_SESSION, or run in a harness that gives one.
 - `tokens-over-estimate`: The completion's token count is three times the dispatch's estimate or more; nothing was recorded. Give output plus fresh input (never cache reads), or confirm with --tokens-over-estimate.
+- `report-shape`: The executor's report does not have the fixed shape; nothing was recorded and the dispatch is still in flight. Send the executor report_errors, then complete the same dispatch with its corrected report.
+- `report-errors`: The executor's report names another item or a branch the repository does not have; nothing was recorded and the dispatch is still in flight. Send the executor report_errors, then complete the same dispatch with its corrected report.
 - `unknown-dispatch`: The dispatch has no recorded harness reference, so it cannot be continued.
 - `still-running`: The dispatch is still running; its completion notice comes first.
+- `follow-up-pending`: The item has a follow-up launched as a run of its own that dispatch handle has not recorded yet; handle it with its reference, or let a failed launch remove it, before starting the item again.
+- `cannot-follow-up`: The dispatch cannot be continued: a follow-up that resumes a run needs its earlier session ID and worktree. Nothing was recorded.
 - `handover-due`: This session's hand-over is due, so nothing new starts.
+- `no-scope`: No run scope of the owner's is recorded, so the chief of staff starts nothing.
+- `outside-scope`: The item, or the decision named, is not in the owner's run scope: starting it is the owner's to ask for.
+- `scope-expired`: The owner's run scope has passed its end time, so nothing more starts under it.
+- `scope-budget`: The owner's run scope has spent its token budget, or this start's estimate would pass it.
+- `scope-ended`: The owner's run scope was ended, or was answered in or belongs to another run, so nothing more starts under it.
+- `scope-not-confirmed`: The decision is not the owner's yes to a run-scope question, so it opens no scope.
+- `scope-invalid`: The run scope's times do not hold: its record or the owner's yes is dated after now, or it ends before the yes or more than 168 hours after it.
+- `scope-changed`: The decision no longer states the scope the owner said yes to (items, budget or end time changed since), so nothing starts under it.
+- `start-lock-timeout`: Another start on this machine held the start lock past the wait, so nothing was started; run it again once that start has finished.
+- `scope-merge-unguarded`: Owner merge mode does not hold every guard, policy, rights or skill change for the owner's yes, so no run scope is allowed.
+- `state-behind-ledger`: The run state names a ledger event the ledger does not hold; hitld run rebuild remakes the state.
 - `draining`: Executors still report to this session, and no successor would hear of them.
 - `cap`: The maximum number of live executors is reached.
 - `merge-busy`: The merge queue is held by another process.
 - `not-presented`: The branch was not presented to the owner, or nothing has been presented yet.
 - `not-waiting`: The branch is not waiting to merge.
 - `stale`: A presented branch changed after the owner saw it.
+- `no-pull-request`: There is no such pull request, or it is not open: nothing to approve or merge.
+- `not-tracker-only`: The pull request changes a file outside the tracker's folder, changes nothing, or does not merge into the main branch; it goes through the merge queue. Nothing was merged.
+- `foreign-head`: The pull request's head branch is in another repository, or the remote's branch is not at the pull request's head. Nothing was merged.
+- `duplicate-id`: Merged into the main branch, the pull request would leave two tracker items with one ID. Nothing was merged.
+- `owner-only-state`: The pull request makes a tracker change only the owner's decision makes, such as promoting an item out of proposed; it merges only with the owner's own yes. Nothing was merged.
+- `waits-for-owner`: The pull request changes the tracker beyond the answers and choices the rights flow recorded, or adds a symbolic link, or changes an owner path; it merges only with the owner's own yes. Nothing was merged.
+- `dispatch-branch`: The pull request's branch has a live dispatch: the merge queue serves it (hitld merge), and --tracker-only serves only an item-less publish branch. Nothing was merged.
+- `checks-pending`: The named checks have not all passed on the head yet; run it again once they have. Nothing was merged.
+- `checks-failed`: A named check failed on the head. Nothing was merged.
+- `no-signoff`: No delegation of the owner's or no sign-off of theirs is known for a merge without asking, or no sign-off of theirs is recorded for a delegated approval to carry (it carries only the one the owner's own latest approval recorded); put it to the owner. Nothing was merged or approved.
+- `no-delegation`: No entry of merge.pull_request.delegated_approvals names that decision: the owner sets a delegation's areas and end date; put the pull request to the owner. Nothing was approved.
+- `delegation-expired`: The delegation's last day (merge.pull_request.delegated_approvals) has passed: only the owner extends it; put the pull request to the owner. Nothing was approved.
+- `needs-review`: A delegated approval needs an independent read-only reviewer's verdict (--reviewed-by, --review-verdict): stop and ask the owner. Nothing was approved.
+- `review-not-independent`: The reviewer named is the agent that built the branch or the one approving it: a delegated approval needs a different agent. Nothing was approved.
+- `signoff-mismatch`: The --signoff given is not the owner's recorded sign-off: a delegated approval carries only the one the owner's own latest approval recorded. Nothing was approved.
+- `review-not-approved`: The reviewer's verdict is not approve: put the pull request to the owner with the review. Nothing was approved.
 - `ambiguous`: The name matches more than one presented branch, or a branch other than the item was dispatched on.
 - `no-github-remote`: merge.via is pull-request, and the git remote merge.pull_request.remote names no GitHub repository.
+- `no-forge-token`: hitld check forge found no read-only token in the environment variable it reads; nothing was read.
+- `no-forge-repo`: hitld check forge was given no repository as owner/name, and the git remote names none.
 
 **Decisions and precedents**
 
@@ -167,6 +213,7 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `incomplete-question`: The question does not stand alone; it lacks fields a decider needs.
 - `invalid-default`: The default if unanswered is not allowed here: not a two-way door, or not one of the options.
 - `invalid-decision`: The decision record or answer is not valid.
+- `invalid-trust-event`: The trust event the question would record does not match its schema; nothing was recorded.
 - `answer-matches-no-option`: The answer names none of the decision's options, or words that fit more than one; nothing was recorded.
 - `answer-question-changed`: The question the answer would apply to is not the one shown: its check code differs from the one given or last shown, the tracker item and the ask record disagree, or the device action it would apply is another; nothing was recorded.
 - `not-created`: The tracker refused to create the decision item.
@@ -184,6 +231,11 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `invalid-call`: The logged call is empty or not valid.
 - `nothing-to-rate`: No decision has been answered yet.
 - `not-found`: The ID is not in the tracker or the store.
+- `item-not-open`: The item named is done, so it no longer tracks anything new.
+- `item-changed`: The item changed since it was read; read it again.
+- `item-claimed`: An executor has claimed the item, and its branch owns the file until it closes.
+- `unsafe-evidence`: The text holds a shape that must not reach the tracker (a key or token, an absolute path, a hostname, a model ID or an environment ID); the refusal names the option and the kind, never the text.
+- `not-seen`: The source is text someone else wrote (a tool result, a report, a file, pasted material or a message), not something the caller saw happen; nothing was recorded.
 
 **Design walk-throughs**
 
@@ -226,6 +278,13 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 
 - `release-gates-open`: The release item for this version still needs an item or milestone that is not done or dropped.
 - `release-item-mismatch`: The release item named is the release item for another version.
+- `no-packages`: No release package is declared in policy.json release.packages.
+- `package-required`: Several release packages are declared, and the command names none.
+- `unknown-package`: No release package by that name is declared.
+- `dependency-out-of-range`: A package this release depends on has no release in the range the package declares.
+- `not-a-train`: The item named is not a release train: it needs no two packages' release items.
+- `release-in-train`: An open release train needs this release, so it is not made alone: it is made with the train.
+- `not-a-channel`: The pre-release label, given with --pre or in --version, is not <channel>.<n> under one of the package's channels.
 
 **Security and quarantine**
 
@@ -259,6 +318,7 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `cannot-open`: The file does not open: the passphrase is wrong, or the file was changed or damaged.
 - `damaged`: The file is damaged.
 - `git-failed`: A git command failed inside the store.
+- `store-gitlink`: The store holds another git checkout that would be committed as a gitlink; nothing was committed.
 - `bad-bundle`: The bundle does not verify or does not match its manifest.
 - `bad-path`: The export file is inside the store.
 - `another-project`: The file is from another project.
@@ -288,6 +348,14 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `device-name-taken`: The device name is used by another key, approved or asking.
 - `device-unknown`: No device the owner approved has that name.
 - `device-no-keychain`: This machine has no OS keychain hitld can store the device key in.
+- `device-key-file-inside`: The file for a new device key is inside the project's checkout or the private store, where a commit or a push would carry it.
+- `device-key-file-invalid`: The device key file holds no private key hitld can read.
+- `device-key-file-unreadable`: The device key file is a directory, or cannot be read.
+- `device-key-file-unsafe`: The device key file is a symbolic link or not a regular file, other users can read it, or other users can write the directory that holds it (the default key directory is tightened to 0700 instead).
+- `device-key-file-exists`: Another process wrote the device key file while init was making a key; it is never overwritten.
+- `device-key-file-unwritable`: The device key file could not be written.
+- `device-key-file-empty`: --key-file was given with no path.
+- `device-key-file-unused`: --key-file was given where no key file is written: without --cloud, or with HITLD_STORE_IDENTITY set.
 - `device-not-enrolled`: This device has no key, or the owner has not approved its key (or removed it), so it may not push.
 
 
@@ -306,6 +374,19 @@ The run-lease codes, `no-run` and `handover-due` go with the run object when HIT
 - `private-term-invalid`: A term is not one the private term list takes: too short or long, more than one line, or of an unknown kind.
 - `private-term-unknown`: No term on the private term list has that ID or matches that term.
 - `private-list-invalid`: A line of the private term list does not read, so nothing is checked or committed until it is fixed.
+
+**The reproducer**
+
+- `invalid-signal`: The signal record given to reproduce is not a valid signal.
+- `not-a-bug`: The signal is not a reported bug, and only a bug is reproduced.
+- `invalid-reply`: The reproducer's reply does not match the reply in schemas/reproduction.schema.json.
+- `outside-the-test`: The reproducer changed a file other than its one test file in the sandbox, so the reproduction is refused.
+- `reproduction-refused`: The reply claims a reproduction, and the check found none: the test passes, does not run, needs the network, or fails another way.
+- `not-reproduced`: The bug has no kept reproduction, so nothing can be made from one.
+- `already-reproduced`: The signal already has a kept reproduction, which is never replaced.
+- `bad-reproduction`: The ref for a reproduction holds something other than one commit on its base that adds its test.
+- `sandbox-unsafe`: The reproducer's sandbox cannot be trusted here: Node is older than the floor, the canary run got past a limit, or a part of the sandbox was replaced by a link.
+- `other-repository`: The sandbox was opened from another repository than the one the command runs in.
 
 **Secrets and the environment**
 
@@ -391,7 +472,7 @@ The consumer commits `.claude/settings.json`:
 
 ### Releases
 
-- A release is a **tag** (`vMAJOR.MINOR.PATCH`) on `main`, with a changelog generated from this repository's own item files. It is made through a release pull request, and the release workflow tags it ([16.5, Release mechanics](#release-mechanics)).
+- A release is a **tag** (`vMAJOR.MINOR.PATCH`) on `main`, with a changelog generated from this repository's own item files. With release packages, this repository is one package, `main`, whose tag template is `v{version}`, so its tags keep this shape and the next is `v0.1.0-rc.2` ([Q38](22-open-questions.md#q38-what-tag-template-does-this-repositorys-main-package-take-affects-hitld-759-and-the-next-release), HITLD-843). It is made through a release pull request, and the release workflow tags it ([16.5, Release mechanics](#release-mechanics)).
 - A release is **gated by the eval suite**: the visible suite passes on the supported harnesses, the head-to-head against the previous release shows no regression beyond tolerance, and for skill or policy changes the sealed set passes ([part 18](18-self-improvement.md#183-guardrails-against-gaming-its-own-grading)). The changelog cites the eval run IDs.
 - **The first release** has no previous release, no live runner and no sealed set yet. It is gated on the offline suite passing against the owner-accepted baseline, which is committed in `evals/baselines/` ([17.5](17-evals.md#175-how-it-runs)); the release workflow fails when no committed baseline matches. The live evals, the comparison with the previous release and the sealed set join the gate once each exists.
 - **A consumer upgrades by committing a change to the `ref`**, then running the migrations the release notes name (`hitld data migrate`, `hitld work migrate` or `hitld config migrate`); `hitld upgrade plan` lists them in order. Rolling back is reverting that commit ([16.5, Upgrades](#upgrades)).
@@ -420,6 +501,8 @@ Known limits, from the documentation read on 2026-11-14: cloud sessions do not l
 
 The plugin's **public interface** is: the executor contract; the report shape; the data schemas (items, decisions, precedents, signals, studies, ledger, `policy.json`, eval scenarios and results); the adapter interfaces; the `hitld` command's and MCP server's JSON; and the commit trailers. Semantic versioning applies to that interface. The adapter interface and capability set are public and labeled experimental until a second adapter proves their shape. The schemas of the person and machine files ([13.4](13-operations.md#134-settings-in-four-layers)) are part of it.
 
+**This repository as a release package.** *Decided, not built (HITLD-759).* This repository declares one release package, `main`, with the tag template `v{version}` ([3.2, Release package](03-data-model.md#release-package); [Q38](22-open-questions.md#q38-what-tag-template-does-this-repositorys-main-package-take-affects-hitld-759-and-the-next-release), HITLD-843). Its surface file is written by a script from the interface above, one line per schema field, command argument and declared JSON field, report key, trailer and contract clause, with the read API's `api_version`; `npm run check` fails when the committed file is stale. `release propose` then measures it as it measures any package, and its `interface_delta` entries keep the areas of [3.4](03-data-model.md#file-format).
+
 **While the version is 0.y.z** (before 1.0), a minor release may break formats or commands, and ships the migration for whatever it changes: `hitld data migrate` for data files, `hitld work migrate` for the tracker format. Patch releases never break. Minor and major releases are the owner's call; a patch release may follow a precedent the owner confirmed. The first tag is `v0.1.0`. The rules below apply from 1.0.
 
 **What a 0.y.z release still keeps.** Data people keep (tracker files, settings, the ledger, private-store records) follows the rename rule below even before 1.0: an old name is read for one minor release, with a warning, and the release ships its migration. Output (error codes, the `hitld` command's JSON and text, generated pages) may change in any minor release with no fallback; the release notes list each change. The error codes are listed in [16.2](#failed-commands-and-their-error-codes).
@@ -446,7 +529,7 @@ A project runs the release its pin names, and only a commit the owner merges mov
 - A pin ahead of the release that last wrote the data says an upgrade is due (`upgrade.due` in the output), with `hitld upgrade plan` as the next step. It clears once a session on the new release takes the lease.
 - A pin to a commit or a branch names no release, so nothing is compared. A branch gets a warning, since it moves; so does `"autoUpdate": true` on the marketplace entry.
 
-**`hitld upgrade plan`** reads the release records from the release that last wrote the data up to the pinned one: the target's `work/releases/<tag>.md` and those before it, from the marketplace's own clone in the plugins directory, or from `--records`. A pre-release is left out when its full release is on the way. From the notes and the interface delta it lists, in order, what to run and who does it:
+**`hitld upgrade plan`** reads the release records from the release that last wrote the data up to the pinned one: the target's `work/releases/<tag>.md` and those before it (`work/releases/main/<tag>.md` once release packages are built, [Migrating to release packages](#migrating-to-release-packages)), from the marketplace's own clone in the plugins directory, or from `--records`. A pre-release is left out when its full release is on the way. From the notes and the interface delta it lists, in order, what to run and who does it:
 
 1. The owner merges the pull request that moves the pin.
 2. The chief of staff asks the orchestrator to hand over.
@@ -491,17 +574,33 @@ Not documented either way, and not yet checked (open checks, not results):
 
 *Decided and built (HITLD-79, [Q37](22-open-questions.md#q37-how-is-a-release-tagged-when-the-owner-has-no-terminal-affects-releases)).* A release goes through a **release pull request**, as release-please and Changesets do; the release decision itself (the interface delta, the bump and the record, [3.2](03-data-model.md#release)) stays HITLd's.
 
-1. **`hitld release make --branch <name>`** runs in the owner's own turn, with the same guard and checks as on main ([3.2](03-data-model.md#release)), including the gates of the release item for the version: the work item whose `release` key is that version, which needs the items and milestones the release waits for. It writes the record on a new branch made from main, refuses a branch that exists here or at a remote, checks out main again, and never tags or pushes. It returns the pull request's title and body: the version, the bump, the notes and the interface delta.
+1. **`hitld release make --branch <name>`** (with `--package` where more than one package is declared) runs in the owner's own turn, with the same guard and checks as on main ([3.2](03-data-model.md#release)), including the gates of the release item for the version: the work item whose `release` key is that version, which needs the items and milestones the release waits for. It writes the record on a new branch made from main, refuses a branch that exists here or at a remote, checks out main again, and never tags or pushes. It returns the pull request's title and body: the version, the bump, the notes and the interface delta.
 2. **The orchestrator pushes the branch and opens the pull request.** CI and the DCO check run on it like any other.
-3. **The owner's squash merge is the release decision.** The squash commit on main adds `work/releases/<tag>.md` and carries the owner's `Signed-off-by` (HITLD-59).
-4. **One workflow run** (`.github/workflows/release.yml`) starts on that push. Its first job runs the record-to-tag check (`core/bin/release-check.mjs`) with read access only, then reads the `release` environment's protection rules through the GitHub API (`scripts/release-environment.mjs`, HITLD-140) and refuses the run when the environment is missing, has no required reviewer, or cannot be read: GitHub creates a missing environment with no rules when a job first uses it and runs that job at once, so the approval would otherwise rest on a setting nothing checked. The second job runs in the `release` environment, which waits for the owner's approval in GitHub. It checks the record again, runs the checks and the offline evals, packages, creates the annotated tag on that exact commit, pushes the tag with the run's own token, attests build provenance and drafts the GitHub release (a pre-release for a tag with a `-`). Tagging and releasing happen in the same run: a push made with the Actions token starts no other workflow, so nothing waits on one, and no long-lived token is stored.
+3. **The owner's squash merge is the release decision.** The squash commit on main adds the release record (`work/releases/<package>/<tag>.md` once packages are built) and carries the owner's `Signed-off-by` (HITLD-59).
+4. **One workflow run** (`.github/workflows/release.yml`) starts on that push. Its first job runs the record-to-tag check (`core/bin/release-check.mjs`) with read access only, then reads the `release` environment's protection rules and deployment branch rules through the GitHub API (`scripts/release-environment.mjs`, HITLD-140, HITLD-229) and refuses the run when the environment is missing, has no required reviewer, lets administrators bypass its rules (`can_admins_bypass`), takes deployments from anything but the branch `main` alone, or cannot be read: GitHub creates a missing environment with no rules when a job first uses it and runs that job at once, so the approval would otherwise rest on a setting nothing checked. The second job runs in the `release` environment, which waits for the owner's approval in GitHub. It checks the record again, runs the checks and the offline evals, packages, creates the annotated tag on that exact commit (one per record, from each record's package template), pushes the tags with the run's own token, attests build provenance and drafts the GitHub release (a pre-release when the version has a pre-release part; a `-` in the tag is not enough, since a template such as `{name}-v{version}` puts one in every tag). Tagging and releasing happen in the same run: a push made with the Actions token starts no other workflow, so nothing waits on one, and no long-lived token is stored.
 5. **The owner publishes the draft.** With immutable releases on, the published release, its assets and its tag can no longer change.
 
-**The record-to-tag check** refuses unless the commit adds exactly one record; the record passes the tracker's checks and the release schema; its tag does not exist; its version is the one `release propose` gives at the commit's parent, for the same pre-release label or a full release, and its `previous` is that proposal's base; and the commit is on main, has one parent, and its subject ends with the `(#N)` a squash merge adds, where N is a merged pull request GitHub links the commit to. When a work item's `release` is the record's version, everything it needs, read at the commit's parent, is done or dropped; an open item or milestone refuses the record, so a record made by hand cannot skip a gate. A commit that adds no record releases nothing. A version above the proposal (`release make --version`) does not pass; it is tagged by hand. Edge: when another pull request merges between `release make --branch` and the release merge and changes the proposal, the check refuses, and the record is made again from the new main.
+**The record-to-tag check** refuses unless the commit adds exactly one record (with release packages: the records of one release, which is one package's record, one per member of a lockstep group, or one per release a train item needs, each checked as below); the record passes the tracker's checks and the release schema; its tag, filled from its package's template, does not exist; its version is the one `release propose` (for its package) gives at the commit's parent, for the same pre-release label or a full release, and its `previous` is that proposal's base; and the commit is on main, has one parent, and its subject ends with the `(#N)` a squash merge adds, where N is a merged pull request GitHub links the commit to. When a work item's `release` is the record's version, everything it needs, read at the commit's parent, is done or dropped; an open item or milestone refuses the record, so a record made by hand cannot skip a gate. A commit that adds no record releases nothing. A version above the proposal (`release make --version`) does not pass; it is tagged by hand. Edge: when another pull request merges between `release make --branch` and the release merge and changes the proposal, the check refuses, and the record is made again from the new main.
 
 **By hand.** `hitld release make` on main still writes the record and the annotated tag for a person at a terminal, who pushes both; the same workflow's `tagged` job builds, attests and drafts on that tag push. A tag ruleset on `v*` refuses that push unless the person is on its bypass list.
 
-**Repository settings** that make this hold (the owner's, written as click-paths in `CONTRIBUTING.md`, Releases): a tag ruleset on `v*` so tags are not moved or deleted, and are created only by the release workflow where GitHub's bypass list allows it; immutable releases; and the `release` environment, with the owner as required reviewer, self-review allowed (one maintainer), and deployments from `main` only. The run refuses without a required reviewer; the other settings are not checked by the workflow.
+**Repository settings** that make this hold (the owner's, written as click-paths in `CONTRIBUTING.md`, Releases): a tag ruleset on `v*` (with release packages, on every package's tag pattern) so tags are not moved or deleted, and are created only by the release workflow where GitHub's bypass list allows it; immutable releases; and the `release` environment, with the owner as required reviewer, self-review allowed (one maintainer), no administrator bypass, and deployments from `main` only. The run refuses without a required reviewer, with administrator bypass on, or without the `main`-only rule (HITLD-380); the tag ruleset and immutable releases are not checked by the workflow.
+
+### Migrating to release packages
+
+*Decided, not built (HITLD-757, HITLD-783; the build is HITLD-759).* The repository-wide releases of the earlier model move into a named package, `main`, so there is one model afterwards and no code path without packages ([3.2, Release package](03-data-model.md#release-package)). A `hitld work migrate` step, `release-packages`:
+
+1. declares `main` in `policy.json`, owning every path, with the repository's surface file, its version source and the tag template `v{version}`, which every existing tag already matches ([Q38](22-open-questions.md#q38-what-tag-template-does-this-repositorys-main-package-take-affects-hitld-759-and-the-next-release), HITLD-843);
+2. moves each record from `work/releases/<tag>.md` to `work/releases/main/<tag>.md` and adds `package: main`, keeping its `id`;
+3. adds `package: main` to every milestone and every release item.
+
+A second run does nothing. The records and the tags are the repository's release history and consuming projects pin its tags, so the step changes nothing until the owner's own turn: `--dry-run` prints the diff, and the real run, from the owner's turn, commits it as one commit. It writes, deletes and moves no tag: under `v{version}` the existing tags are already `main`'s.
+
+**How `v0.1.0-rc.1` stays resolvable.** This repository's `v0.1.0-rc.1` is published, and consuming projects pin it as their marketplace `ref`.
+
+- **The tag stays where it is.** Nothing deletes, moves or recreates it: the migration writes no such change, and the tag ruleset and immutable releases would refuse one ([Release mechanics](#release-mechanics)). A `ref` that names it resolves to the same commit, and the plugin there is the same release.
+- **Its record keeps its name.** At `work/releases/main/v0.1.0-rc.1.md` it keeps `id: v0.1.0-rc.1`. For one minor release, readers that look a record up by its tag (`hitld upgrade plan`, the record-to-tag check, the latest-tag lookup) also read `work/releases/<tag>.md`, under the rename rule above.
+- **`main` finds it as its own.** The latest-tag lookup for `main` reads it as `main`'s release `0.1.0-rc.1`, so the next pre-release counts on to `rc.2` and the next full release measures from the same base. It matches `main`'s template, `v{version}`, as it is, so no second tag and no alias are needed, and the `v*` tag ruleset covers `main`'s future tags.
 
 ## 16.6 What lives in a consuming project
 
@@ -514,7 +613,7 @@ The plugin holds only generic machinery. The project holds:
   .claude/settings.json          # marketplace pin and enabled plugin
   .claude/settings.local.json    # this machine only, git-ignored: the opt-in status-line capture
   .human-in-the-lead/
-    policy.json                  # settings with bounds, decision rights, area map, ID key, paths, harnesses
+    policy.json                  # settings with bounds, decision rights, area map, ID key, paths, harnesses, release packages
     tracker.json                 # tracker backend choice and its paths
   work/                          # files backend data (path configurable)
   precedents/                    # public precedents
@@ -524,7 +623,7 @@ The plugin holds only generic machinery. The project holds:
 
 Outside the repository, with the person: the person file (`~/.config/human-in-the-lead/person.json`) and the machine file, written by the first-run setup ([13.4](13-operations.md#134-settings-in-four-layers)).
 
-Outside the repository, in the private store: the ledger, private signals, confidential decisions, precedents and knowledge, research, contributor records, process studies, digests, dashboard intents, and the project's sealed eval scenarios if it keeps any ([part 3](03-data-model.md#private-store)). **Anything confidential lives there, never in the plugin or the repository.**
+Outside the repository, in the private store (`$XDG_DATA_HOME/human-in-the-lead/<project-id>/` when `XDG_DATA_HOME` is set, on every platform; else `%LOCALAPPDATA%\human-in-the-lead\<project-id>\` on Windows and `~/.local/share/human-in-the-lead/<project-id>/` elsewhere; a store at the old Windows place, `~/.local/share`, is moved once, with a message): the ledger, private signals, confidential decisions, precedents and knowledge, research, contributor records, process studies, digests, dashboard intents, and the project's sealed eval scenarios if it keeps any ([part 3](03-data-model.md#private-store)). **Anything confidential lives there, never in the plugin or the repository.**
 
 The decision log is the set of decision items plus the generated `kb/decisions.md`.
 
