@@ -31,7 +31,8 @@ For each open item, look for:
 - work done in practice but still open: what it asks for has merged;
 - duplicates: two items that ask for the same thing;
 - a plan a later decision or design change has changed;
-- a release or milestone placement that no longer fits.
+- a release or milestone placement that no longer fits;
+- an open item filed from a request from outside the run (a `source_issue`, another project's chief of staff, a note the owner left for later) with no `Need:` block in its Notes, or whose recommended general form names no other case as evidence (the chief of staff skill's section "Reading an outside request for its need"). Adding the record or narrowing the item changes what it asks for: list it under `questions`, never write the need yourself.
 
 ## 3. Route each finding by decision rights
 
