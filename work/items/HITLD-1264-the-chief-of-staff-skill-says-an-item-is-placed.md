@@ -2,7 +2,7 @@
 id: HITLD-1264
 title: The chief of staff skill says an item is placed in a release by the release item's `needs` or the item's `constraint_of`, never in prose, and a check finds a decision that names a release for an item the release does not need
 kind: work
-state: in-progress
+state: done
 created: 2026-12-04
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
