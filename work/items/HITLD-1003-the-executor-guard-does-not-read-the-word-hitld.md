@@ -21,3 +21,5 @@ The branch names the dispatch tool prints start with `hitld/`, and the guard's p
 ## Notes
 
 rc.3. Not a ship blocker: executors work around it. Review doubt to check while here: other words the pattern may catch (a directory named hitld, a file path under .human-in-the-lead).
+
+Seen again on 2026-12-04 by the HITLD-1116 executor (dispatch D-01M91MF3F5H6JDS3, PR 795): the guard's hitldCalls flags the `hitld/` branch name as a hitld call (core/harness/claude-code/hooks/guard.mjs:39,125). Independent read agreed it is separate from that diff.
