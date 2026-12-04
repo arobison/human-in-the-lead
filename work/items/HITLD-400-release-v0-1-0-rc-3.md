@@ -6,7 +6,7 @@ state: planned
 created: 2026-11-16
 project: HITLD-15
 release: 0.1.0-rc.3
-needs: [HITLD-137, HITLD-190, HITLD-404, HITLD-1221, HITLD-333, HITLD-1254]
+needs: [HITLD-137, HITLD-190, HITLD-404, HITLD-1221, HITLD-333, HITLD-1254, HITLD-955]
 ---
 
 ## Why
