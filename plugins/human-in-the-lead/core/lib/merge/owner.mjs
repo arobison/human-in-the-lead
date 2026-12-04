@@ -6,7 +6,12 @@
 //                when both settings are empty). owner_paths is read in order, the last glob a
 //                file matches deciding, and a glob that starts with "!" takes the files it
 //                matches back out: ["**", "!work/**"] holds everything but the tracker. An
-//                entry that names a folder ("core/" or "core") holds everything under it
+//                entry that names a folder ("core/" or "core") holds everything under it. A
+//                branch its paths let through still waits when its tracker changes are not ones a
+//                merge without the owner may carry: a decision answer the rights flow did not
+//                record, or anything beyond the branch's own item, its recorded answers and its
+//                recorded choices (answers.mjs, as a pull request and the tracker-only merge check
+//                them, HITLD-1127); one that promotes an item out of proposed is sent back
 //   2. check     the queue rebases the owner's branches, runs the commit guard, the fast checks,
 //                the scanners and the full suite, and holds the tested commit (queue.mjs, hold);
 //                a branch that fails is sent back and never shown
@@ -30,6 +35,7 @@ import { matchesAny } from '../precedent/glob.mjs';
 import { diffSurface, emptySurface } from '../release/delta.mjs';
 import { schemaFields } from '../release/surface.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
+import { delegatedTrackerScope, unverifiedAnswers } from './answers.mjs';
 import { advanceTo, runMergeQueue } from './queue.mjs';
 
 /**
@@ -65,6 +71,25 @@ import { advanceTo, runMergeQueue } from './queue.mjs';
  * @property {DirectedRead[]} reads
  * @property {string} [dispatch]
  * @property {string[]} [closed] the items the branch's `Closes:` trailers close in the same merge
+ * @property {{ decision: string, path: string, why: string }[]} [answer_unverified] the decision
+ *   answers it changes that no recorded answer matches: why it waits, when its paths alone would
+ *   not have held it (HITLD-1127)
+ * @property {import('./answers.mjs').ScopeFinding[]} [outside_claim] the tracker changes it makes
+ *   beyond its own item, its recorded answers and its recorded choices: why it waits, as above
+ *
+ * @typedef {object} TrackerRecords what the rights flow recorded, which the tracker check of a
+ *   branch its paths do not hold reads (answers.mjs, HITLD-1127). Without them nothing is
+ *   recorded: every changed answer and every added decision waits for the owner
+ * @property {Record<string, any>[]} [answers] recordedAnswers: the ledger's effective events and
+ *   each precedent's application
+ * @property {(id: string) => import('../rights/flow.mjs').AskedRecord | null} [asked] a decision's
+ *   ask record, when the ledger records it asked
+ * @property {import('../tracker/files/config.mjs').Layout | null} [layout] the tracker's layout,
+ *   which an added decision's file is written again with
+ *
+ * @typedef {{ answer_unverified: { decision: string, path: string, why: string }[],
+ *   outside_claim: import('./answers.mjs').ScopeFinding[] }} TrackerHeld why the tracker check
+ *   holds a branch for the owner
  *
  * @typedef {object} Presentation the batch put to the owner, kept at PRESENTED_KEY
  * @property {1} schema_version
@@ -252,6 +277,82 @@ export function waitsForOwner(files, policy) {
 }
 
 /**
+ * Step 1 in owner mode: which waiting branches wait for the owner, which go through the queue, and
+ * which are sent back. A branch waits for the owner when its paths say so (waitsForOwner). One its
+ * paths let through gets the tracker check a pull request gets before it merges without the owner
+ * (pull-request.mjs), the one the tracker-only merge runs too (HITLD-1127): from the diff between
+ * its merge base with main and its tip, each decision answer it changes must be one the rights
+ * flow recorded (unverifiedAnswers), and in the tracker it may change only its own item by the
+ * claim and close flow, a decision on main only by its recorded answer, and add a decision only as
+ * the file the rights flow writes from its ask record and its recorded answer
+ * (delegatedTrackerScope). One that does not hold waits for the owner, with why; one that promotes
+ * an item out of proposed is sent back, as the pull-request queue sends it back.
+ * @param {{ repoRoot: string, main: string, entries: Entry[], policy: Policy, workDir?: string,
+ *   records?: TrackerRecords, changed?: (branch: string) => string[] }} o changed: a branch's
+ *   files as changedOnBranch gives them, when the caller has them already
+ * @returns {{ toOwner: Entry[], toQueue: Entry[], refused: import('./queue.mjs').Rejected[],
+ *   held: Map<string, TrackerHeld> }} held: by branch, why the tracker check holds it
+ */
+export function routeToOwner(o) {
+  const files = o.changed ?? ((/** @type {string} */ b) => changedOnBranch(o.repoRoot, o.main, b));
+  /** @type {Entry[]} */
+  const toOwner = [];
+  /** @type {Entry[]} */
+  const toQueue = [];
+  /** @type {import('./queue.mjs').Rejected[]} */
+  const refused = [];
+  /** @type {Map<string, TrackerHeld>} */
+  const held = new Map();
+  const events = o.records?.answers ?? [];
+  for (const e of o.entries) {
+    const changed = files(e.branch);
+    if (waitsForOwner(changed, o.policy)) {
+      toOwner.push(e);
+      continue;
+    }
+    const head = branchTip(o.repoRoot, e.branch);
+    const base = head ? git(o.repoRoot, ['merge-base', `refs/heads/${o.main}`, head]) : null;
+    // A branch whose tip or merge base cannot be read is not checked here: the queue sends it back.
+    if (!head || !base?.ok) {
+      toQueue.push(e);
+      continue;
+    }
+    const diff = { dir: o.repoRoot, base: base.out, head, paths: changed };
+    const unverified = unverifiedAnswers({ ...diff, events });
+    const scope = delegatedTrackerScope({
+      ...diff,
+      workDir: o.workDir ?? 'work',
+      claimed: e.item,
+      dispatch: e.dispatch ?? null,
+      unverified: unverified.map((x) => x.path),
+      events,
+      layout: o.records?.layout ?? null,
+      ...(o.records?.asked ? { asked: o.records.asked } : {}),
+    });
+    if (scope.refused.length) {
+      const why = scope.refused.map((x) => x.why);
+      refused.push({
+        item: e.item,
+        branch: e.branch,
+        reason: 'owner_state',
+        files: scope.refused.map((x) => x.path),
+        output: why.join('\n'),
+        ...(e.dispatch ? { dispatch: e.dispatch } : {}),
+        message: `Your branch makes a change in the tracker that only the owner's decision makes: ${why.join('; ')}. Take it out of the branch; if the item should be promoted, say so under questions.`,
+      });
+      continue;
+    }
+    if (unverified.length || scope.waits.length) {
+      held.set(e.branch, { answer_unverified: unverified, outside_claim: scope.waits });
+      toOwner.push(e);
+      continue;
+    }
+    toQueue.push(e);
+  }
+  return { toOwner, toQueue, refused, held };
+}
+
+/**
  * The file names of the new-dependency trigger of design 6.6: a change to a file of one of these
  * names, in any folder, fires it. They are the manifests and lockfiles of every ecosystem profile,
  * the built-in ones and the project's own in policy.json `ecosystems.profiles` (HITLD-921), so the
@@ -411,23 +512,31 @@ export const batchQuestion = (n) =>
 /**
  * Steps 1 to 3: route the waiting branches, merge those outside the owner's paths through the
  * queue, and check the rest without moving main. Only the branches that pass are presented.
+ * Step 1 is routeToOwner: a branch its paths let through still waits when its tracker changes do
+ * not hold, and one that promotes an item out of proposed is sent back (`refused`, a result with
+ * only those rejections, recorded as the queue's are; null when there are none).
  * @param {{ repoRoot: string, entries: Entry[], settings: Settings, policy: Policy,
  *   exec?: Exec, security?: SecurityGate, scanners?: string[],
  *   regenerateViews?: (dir: string) => void, events?: Record<string, any>[], now?: () => Date,
- *   changed?: Map<string, string[]> }} o `changed`: each branch's files as changedOnBranch gives
- *   them, when the caller has them already
- * @returns {Promise<{ queued: QueueResult | null, checked: QueueResult | null, presentation: Presentation | null }>}
+ *   changed?: Map<string, string[]>, records?: TrackerRecords }} o `changed`: each branch's files
+ *   as changedOnBranch gives them, when the caller has them already; `records`: what the rights
+ *   flow recorded, for the tracker check
+ * @returns {Promise<{ refused: QueueResult | null, queued: QueueResult | null, checked: QueueResult | null, presentation: Presentation | null }>}
  */
 export async function presentToOwner(o) {
   const main = o.settings.mainBranch;
   const now = o.now ?? (() => new Date());
-  const toOwner = o.entries.filter((e) =>
-    waitsForOwner(
-      o.changed?.get(e.branch) ?? changedOnBranch(o.repoRoot, main, e.branch),
-      o.policy,
-    ),
-  );
-  const toQueue = o.entries.filter((e) => !toOwner.includes(e));
+  const route = routeToOwner({
+    repoRoot: o.repoRoot,
+    main,
+    entries: o.entries,
+    policy: o.policy,
+    ...(o.settings.workDir ? { workDir: o.settings.workDir } : {}),
+    ...(o.records ? { records: o.records } : {}),
+    changed: (b) => o.changed?.get(b) ?? changedOnBranch(o.repoRoot, main, b),
+  });
+  const { toOwner, toQueue } = route;
+  const refused = route.refused.length ? sentBackOnly(o.repoRoot, main, route.refused) : null;
   const common = {
     repoRoot: o.repoRoot,
     settings: o.settings,
@@ -437,18 +546,18 @@ export async function presentToOwner(o) {
   };
   const queued = toQueue.length ? await runMergeQueue({ ...common, entries: toQueue }) : null;
   if (queued?.incident) {
-    return { queued, checked: null, presentation: null };
+    return { refused, queued, checked: null, presentation: null };
   }
   const checked = toOwner.length
     ? await runMergeQueue({ ...common, entries: toOwner, hold: true })
     : null;
   const ready = checked && !checked.incident ? checked.ready : null;
-  if (!ready) return { queued, checked, presentation: null };
+  if (!ready) return { refused, queued, checked, presentation: null };
   const byItem = new Map(o.entries.map((e) => [e.item, e]));
   const events = o.events ?? [];
   const tip = branchTips(o.repoRoot);
-  const branches = ready.branches.map((t) =>
-    evidenceFor({
+  const branches = ready.branches.map((t) => {
+    const evidence = evidenceFor({
       repoRoot: o.repoRoot,
       tested: t,
       branchSha: tip(t.branch) ?? '',
@@ -458,9 +567,15 @@ export async function presentToOwner(o) {
       settings: o.settings,
       scanners: o.scanners,
       policy: o.policy,
-    }),
-  );
+    });
+    // Why the tracker check holds it, when its paths alone would not have (HITLD-1127).
+    const why = route.held.get(t.branch);
+    if (why?.answer_unverified.length) evidence.answer_unverified = why.answer_unverified;
+    if (why?.outside_claim.length) evidence.outside_claim = why.outside_claim;
+    return evidence;
+  });
   return {
+    refused,
     queued,
     checked,
     presentation: {
@@ -471,6 +586,31 @@ export async function presentToOwner(o) {
       question: batchQuestion(branches.length),
       branches,
     },
+  };
+}
+
+/**
+ * A queue result that only sends branches back, checked by nothing and merging nothing: main
+ * stays where it is.
+ * @param {string} repoRoot @param {string} main @param {import('./queue.mjs').Rejected[]} rejected
+ * @returns {QueueResult}
+ */
+function sentBackOnly(repoRoot, main, rejected) {
+  const at = branchTip(repoRoot, main) ?? '';
+  return {
+    merged: [],
+    rejected,
+    flakes: [],
+    failures: [],
+    excused: [],
+    burn_ins: [],
+    setup: { runs: [], reused: 0 },
+    suite_runs: 0,
+    bisection_runs: 0,
+    batches: 0,
+    main: { before: at, after: at },
+    incident: null,
+    ready: null,
   };
 }
 
