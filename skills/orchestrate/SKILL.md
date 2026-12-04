@@ -41,6 +41,15 @@ Usually the chief of staff (the chief-of-staff skill) started this session, and 
 
 When no chief of staff runs (nothing can start sessions, or the owner prefers one session), this session is both: you talk to the owner yourself, and the rest of this skill applies as written.
 
+## Commands that run without a prompt
+
+The project's committed `.claude/settings.json` lets the pre-approved commands run without a permission prompt: its `permissions.allow`, rendered from policy `rights.preauthorized`, each command only while its owner decision holds (`hitld rights settings` checks it). They are `hitld merge`, `hitld store pull`, `hitld store push` and `hitld store status`.
+
+- Type them bare, exactly as listed: no `HITLD_*=` or other assignment before them, since an allow rule does not match past an assignment of a variable that is not known-safe, and no arguments, since each rule is the exact command (`hitld merge --all` or `--only` still prompts).
+- Never ask the owner to type `allow` for one of them.
+- When one is refused or prompts anyway, stop that step and report it: the command as typed and the refusal as given; with a chief of staff, in your message. Never work around it: no other spelling, no other tool, no merge or push by hand.
+- A bare `allow` from the owner with nothing pending grants nothing. It is not a standing grant, and no later command runs on it.
+
 ## 0. First run: set up the person and the machine
 
 If the project is not set up for HITLd (no `.human-in-the-lead/policy.json`, so `hitld` commands fail with `policy`), stop and use the `adopt` skill (`skills/adopt`) first.
