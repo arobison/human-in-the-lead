@@ -222,9 +222,9 @@ The chief of staff triages the project's forge issues and posts every reply on t
 
 A request from outside the run (another project's chief of staff, a forge issue, a note the owner left for later) is not built or filed as asked until its need is written down, by the rule in the chief of staff skill's section "Reading an outside request for its need". When you are both, follow that section yourself. Its parts that touch your steps:
 
-- An item from an outside request carries a `Need:` block in its Notes: the request as asked, the need behind it, who else has it (or "one data point"), the options (the literal request, do nothing, the general form) and the one recommended with why. Do not dispatch such an item without one; ask the chief of staff for it.
+- An item from an outside request carries a `Need:` block in its Notes: the request as asked, the need behind it, who else has it (or "one data point"), the options (the literal request, do nothing, the general form) and the one recommended with why. The block is required when such an item is filed, planned or changed in what it asks: do not plan one without it, and ask the chief of staff for it. Never hold an item already planned or in progress for lack of one; the chief of staff adds it when it next touches the item.
 - A general form is recommended only with at least one other case as evidence; with none, the item keeps the literal fix narrow. A general form that widens scope, touches a decision right or crosses a non-goal on the strategy page is a question for the owner (section 7), not your call.
-- Another project's private work is cited only as its classification allows, never copied into a public item or reply.
+- The whole block is written in public terms, private things named by their role: a private specific of another project or of an owner's note, in any line, stays in the private store, never in a public item or reply. Another project's private work is cited only as its classification allows.
 - Until intake and triage are built (HITLD-29), the digest lists each outside request with its `Recommended` line (section "The digest, when it is due").
 
 ## Feedback about HITLd

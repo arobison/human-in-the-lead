@@ -185,7 +185,9 @@ For a bug report the need is usually that the documented behavior holds; say so 
 
 - **A general form needs evidence.** It may be recommended only when `Who else` names at least one other case. With none, the line says `one data point`, and the recommendation is the literal request, kept as narrow as it was asked. Nothing is built for a need no one has shown.
 - **A general form that widens scope is the owner's.** When it widens the item's scope, touches a decision right, or crosses a non-goal on the strategy page (design part 8), you do not choose it: put it to the owner as a decision (section 3), and the `Recommended` line names that decision.
-- **Private evidence stays private.** Cite another project's private work only as that project's classification allows. Never copy it into a public item or an issue reply; where it may not be named, leave it out, and count only what may be named.
+- **The whole block is written in public terms.** `Asked` and `Need` restate the request, so they can carry another project's or an owner note's private specifics as easily as `Who else` can: write every line in public terms, naming private things by their role, and keep a private specific in the private store, never in a public item or an issue reply. Cite another project's private work only as that project's classification allows; where it may not be named, leave it out, and count only what may be named.
+
+**Which items.** The rule holds when you file an item from an outside request, and when you plan one (`proposed` to `planned`) or change what it asks. An item already planned or in progress without a `Need:` block is not held for lack of one: add the block when you next touch it.
 
 **In the digest.** Until intake and triage are built (HITLD-29), add a line to each digest you send for every outside request read since the last one: where it came from, the item or issue it went to, and its `Recommended` line. The rest of the record is in the item.
 
