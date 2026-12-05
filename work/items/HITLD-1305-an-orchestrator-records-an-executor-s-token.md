@@ -21,4 +21,6 @@ Recording tokens for an interactive tier-3 dispatch took about 6k tokens of raw 
 
 Next release by default (the rc.2 freeze, HITLD-874), unless the owner places it. Suggested by orch-24. Related: HITLD-1125, HITLD-1162.
 
+HITLD-1324 builds on this: the cross-check and the rule that a quoted figure comes from the command, after a wrong subagent reading reached the owner in the HITLD-1142 run.
+
 Checked: searched work/items for correct-tokens, per-result-event and usage figures; found HITLD-1125 (the correction command), HITLD-1162 (its source field), HITLD-1163, none of which reads usage compactly.
