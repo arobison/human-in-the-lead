@@ -38,4 +38,6 @@ The owner chose, after a second Opus design pass: the unit is cost (cache reads 
 
 Data fixes, not owner-held and done by the curator or chief of staff: HITLD-1054 reads 210,997 (its parts sum to that, not 330,997); HITLD-871's figures are taken from its session records; `ledger correct-tokens` refuses a total that disagrees with its parts (HITLD-1125).
 
+Seen again in the rc.2 run: the HITLD-1127 executor's cloud hook read its cap from the Budget-Tokens trailer of its original claim and summed its whole transcript, so four follow-up rounds spent the one cap (240,016 of 234,626) and round 5 was blocked with nothing written; hitld has no command to raise a cap, and a fresh dispatch of an item awaiting merge is refused. The owner raised it once (decision HITLD-1310). The Done-when line that gives a follow-up round its own budget is the fix; this item was placed in rc.3 (HITLD-1292), and this is the instance that cost a round in rc.2.
+
 Checked: searched work/items for wrap, closing calls, guard-stopped and cost unit; HITLD-786 (hook plus backstop), 532 and 581 are done and kept; the amended items are HITLD-1082, 846, 560, 561, 1079, 497, 848, 558, 1078 and 873, linked below.
