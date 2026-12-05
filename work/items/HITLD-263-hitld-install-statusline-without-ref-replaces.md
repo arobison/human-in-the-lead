@@ -2,10 +2,11 @@
 id: HITLD-263
 title: Hitld install --statusline without --ref replaces the pinned marketplace with a machine path
 kind: work
+state: done
 created: 2026-11-16
 project: HITLD-15
-state: planned
 constraint_of: [HITLD-67 c1]
+claimed_by: D-01M93J7MQVB6G9HV
 source_issue: 121
 ---
 
