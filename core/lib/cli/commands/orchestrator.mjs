@@ -137,6 +137,7 @@ import {
   revertCommand,
   runPullRequestQueue,
   updatePullState,
+  updatePullStateAfterMerge,
   validSignoff,
 } from '../../merge/pull-request.mjs';
 import { delegationRefusal, delegationUnusable } from '../../merge/delegation.mjs';
@@ -1379,14 +1380,19 @@ function trackerOnlyMerge(p, ctx, input, notes) {
   // The owner's yes it merged with is used: removed from the state as it is now, under the
   // state's short lock (HITLD-1077), and only while it is still the approval used.
   const used = m.approval;
+  // Merged on GitHub already: a state write that cannot take the lock goes to the retry list
+  // (HITLD-1142), and the merge is still recorded below.
+  const stateWrite = used
+    ? updatePullStateAfterMerge(p.store, [m], (now) => {
+        const a = now.approved_ahead?.[m.branch];
+        if (!a || a.number !== used.number || a.head !== used.head || a.at !== used.at)
+          return false;
+        const { [m.branch]: _, ...rest } = now.approved_ahead ?? {};
+        now.approved_ahead = rest;
+        return true;
+      })
+    : null;
   if (used) {
-    updatePullState(p.store, (now) => {
-      const a = now.approved_ahead?.[m.branch];
-      if (!a || a.number !== used.number || a.head !== used.head || a.at !== used.at) return false;
-      const { [m.branch]: _, ...rest } = now.approved_ahead ?? {};
-      now.approved_ahead = rest;
-      return true;
-    });
     appendEvent(p.store, {
       event: 'merge-approved',
       branches: [m.branch],
@@ -1417,6 +1423,8 @@ function trackerOnlyMerge(p, ctx, input, notes) {
     merged: m,
     // The items it set done that another branch is the work of: no `merged` event for them.
     ...(notRecorded.length ? { not_recorded: notRecorded } : {}),
+    // The queue's state could not be written; the next write of it does (HITLD-1142).
+    ...(stateWrite?.deferred ? { state_deferred: stateWrite.message } : {}),
     // Whether the private term list was read for the commit guard (HITLD-824).
     list_found: said.list_found === true,
     next: m.delegated_by
@@ -1955,7 +1963,10 @@ async function pullRequestMerge(o) {
   const worked = new Set(o.entries.map((e) => e.branch));
   const done = new Set([...result.merged, ...result.rejected].map((x) => x.branch));
   const events = readLedger(p.store).events;
-  updatePullState(p.store, (now) => {
+  // A merged pull request is on GitHub whatever happens here: when the state's lock cannot be
+  // taken, the merges go to the retry list and the next write of the state writes them, and the
+  // merges are still recorded below (HITLD-1142).
+  const stateWrite = updatePullStateAfterMerge(p.store, result.merged, (now) => {
     applyPassResult(now, prior, result.state, {
       worked,
       done,
@@ -2047,6 +2058,8 @@ async function pullRequestMerge(o) {
         : `Merge all ${waiting.length}? yes, or list the ones to merge`
       : null,
     incident: result.incident,
+    // The queue's state could not be written; the merges wait in its retry list (HITLD-1142).
+    ...(stateWrite.deferred ? { state_deferred: stateWrite.message } : {}),
     next: result.incident
       ? 'an incident: tell the owner at once'
       : [

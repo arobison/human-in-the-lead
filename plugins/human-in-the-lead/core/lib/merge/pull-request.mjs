@@ -185,13 +185,74 @@ export const emptyPullState = () => ({
  * @param {import('../store/store.mjs').PrivateStore} store @returns {PullQueueState}
  */
 export function readPullState(store) {
+  return readWithRetries(store).state;
+}
+
+/**
+ * The state file as written, with the merges still waiting in the retry list folded in, and the
+ * retry keys it folded.
+ * @param {import('../store/store.mjs').PrivateStore} store
+ * @returns {{ state: PullQueueState, retried: string[] }}
+ */
+function readWithRetries(store) {
+  /** @type {PullQueueState} */
+  let state;
   try {
     const s = JSON.parse(store.read(PULL_STATE_KEY) ?? 'null');
-    return s && s.schema_version === 1 && s.branches && typeof s.branches === 'object'
-      ? { ...emptyPullState(), ...s }
-      : emptyPullState();
+    state =
+      s && s.schema_version === 1 && s.branches && typeof s.branches === 'object'
+        ? { ...emptyPullState(), ...s }
+        : emptyPullState();
   } catch {
-    return emptyPullState();
+    state = emptyPullState();
+  }
+  /** @type {string[]} */
+  const retried = [];
+  for (const key of store.list(PULL_RETRY_PREFIX)) {
+    let m;
+    try {
+      m = JSON.parse(store.read(key) ?? 'null');
+    } catch {
+      continue;
+    }
+    if (!m || typeof m.branch !== 'string' || !Number.isInteger(m.number)) continue;
+    foldMerged(state, m);
+    retried.push(key);
+  }
+  return { state, retried };
+}
+
+/**
+ * Merges GitHub made whose state write could not take the short lock (HITLD-1142): one store key
+ * per pull request, beside the state file and synced with it. A key is written by the one writer
+ * that merged that pull request, so it needs no lock. Every read of the state folds them in, so
+ * the pull request reads as merged at once, and the next write of the state writes them and
+ * removes them.
+ */
+export const PULL_RETRY_PREFIX = 'merge/pull-requests-retry/';
+
+/** @typedef {{ branch: string, number: number, commit?: string, at?: string }} MergedRetry */
+
+/**
+ * A merged pull request, applied to the state as the pass that merged it applies it: its branch
+ * is no longer waiting, its approval ahead is used and it is no longer presented. Only while the
+ * entry is still that pull request's: a new pull request from the same branch stays.
+ * @param {PullQueueState} state @param {MergedRetry} m
+ */
+function foldMerged(state, m) {
+  if (state.branches[m.branch]?.number === m.number) {
+    const { [m.branch]: _, ...rest } = state.branches;
+    state.branches = rest;
+  }
+  if (state.approved_ahead?.[m.branch]?.number === m.number) {
+    const { [m.branch]: _, ...rest } = state.approved_ahead;
+    state.approved_ahead = rest;
+  }
+  if (state.presented) {
+    const shown = state.presented.branches.filter(
+      (x) => !(x.branch === m.branch && x.number === m.number),
+    );
+    state.presented = shown.length ? { ...state.presented, branches: shown } : null;
   }
 }
 
@@ -217,17 +278,77 @@ export function updatePullState(store, change, options = {}) {
   return withShortLock(
     join(store.root, PULL_STATE_LOCK),
     () => {
-      const state = readPullState(store);
+      const { state, retried } = readWithRetries(store);
+      // Merges waiting in the retry list are written even by a change that writes nothing.
+      const folded = retried.length ? structuredClone(state) : null;
       const out = change(state);
-      if (out !== false) store.write(PULL_STATE_KEY, JSON.stringify(state));
+      const written = out !== false ? state : folded;
+      if (written) store.write(PULL_STATE_KEY, JSON.stringify(written));
+      for (const key of retried) rmSync(join(store.root, key), { force: true });
       return out;
     },
     options,
   );
 }
 
-/** @param {unknown} a @param {unknown} b */
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * updatePullState for the write that follows merges GitHub has already made (HITLD-1142). When
+ * the short lock cannot be taken (another writer holds it past the timeout), the merges go into
+ * the retry list instead of being lost: every read of the state folds them in at once, and the
+ * next write writes them. The caller goes on to record the merges; the rest of its change waits
+ * for the next pass, which works it out again. A failure after the lock was taken (the change
+ * refused, or the write failed) throws as before.
+ * @param {import('../store/store.mjs').PrivateStore} store
+ * @param {MergedRetry[]} merged the pull requests GitHub merged
+ * @param {(state: PullQueueState) => unknown} change
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {{ deferred: false } | { deferred: true, message: string }}
+ */
+export function updatePullStateAfterMerge(store, merged, change, options = {}) {
+  let entered = false;
+  try {
+    updatePullState(
+      store,
+      (s) => {
+        entered = true;
+        return change(s);
+      },
+      options,
+    );
+    return { deferred: false };
+  } catch (e) {
+    if (entered || !merged.length) throw e;
+    const at = new Date().toISOString();
+    for (const m of merged) {
+      const retry = { branch: m.branch, number: m.number, commit: m.commit ?? null, at };
+      store.write(`${PULL_RETRY_PREFIX}${m.number}.json`, `${JSON.stringify(retry)}\n`);
+    }
+    return { deferred: true, message: /** @type {Error} */ (e).message };
+  }
+}
+
+/**
+ * Whether two parts of the state are equal, whatever order their keys were written in.
+ * @param {unknown} a @param {unknown} b
+ */
+const same = (a, b) => canonical(a) === canonical(b);
+
+/** @param {unknown} v */
+const canonical = (v) =>
+  JSON.stringify(v, (_, x) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([p], [q]) => (p < q ? -1 : p > q ? 1 : 0)))
+      : x,
+  );
+
+/** The top-level fields applyPassResult merges one by one; any other the pass changed is copied. */
+const PASS_FIELDS = new Set([
+  'schema_version',
+  'branches',
+  'approved_ahead',
+  'presented',
+  'owner_signoff',
+]);
 
 /**
  * Apply one queue pass's result to the state as it is now (HITLD-1077), as a change per branch
@@ -294,6 +415,16 @@ export function applyPassResult(fresh, prior, next, o) {
       }
     : null;
   if (!same(prior.owner_signoff, next.owner_signoff)) fresh.owner_signoff = next.owner_signoff;
+  // A top-level field the pass changed that none of the above names is written as the pass left
+  // it (HITLD-1142), never dropped for the fresh copy's.
+  const was = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (prior));
+  const now = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (next));
+  const out = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (fresh));
+  for (const k of new Set([...Object.keys(was), ...Object.keys(now)])) {
+    if (PASS_FIELDS.has(k) || same(was[k], now[k])) continue;
+    if (k in now) out[k] = now[k];
+    else delete out[k];
+  }
   return fresh;
 }
 
