@@ -21,4 +21,6 @@ HITLD-1127 (PR 799, the local owner-mode queue's answer check) needed three revi
 
 Next release by default (the rc.2 freeze, HITLD-874), unless the owner places it. Suggested by orch-23 on 2026-12-04. Related: HITLD-1127, HITLD-871, HITLD-1077.
 
+After HITLD-1302 (the local path holds any branch that changes a decision, with no answer check) several cases in the table disappear by construction; keep the cases that remain and the one stated invariant. Build it after HITLD-1127 lands.
+
 Checked: owner.mjs, fail open, cannot verify. Found HITLD-1127 (the answer check this follows), HITLD-871 (the same check on the other paths); neither states the invariant. No duplicate.
