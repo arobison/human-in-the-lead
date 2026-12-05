@@ -2,11 +2,11 @@
 id: HITLD-263
 title: Hitld install --statusline without --ref replaces the pinned marketplace with a machine path
 kind: work
-state: proposed
 created: 2026-11-16
 project: HITLD-15
-needs: [HITLD-165]
-constraint_of: [HITLD-402 c1]
+state: planned
+constraint_of: [HITLD-67 c1]
+source_issue: 121
 ---
 
 ## Why
@@ -30,3 +30,13 @@ Triage record (design part 2.2, quarantined triager; evidence is the triager's a
 ## Decided on 2026-11-20 (HITLD-606)
 
 The owner decided that this item closes when the quota probe (HITLD-165) lands: that item retires the status-line usage capture (decision HITLD-173), so nothing is left to fix here. It needs HITLD-165 and is not built separately.
+
+## Triage note, GitHub issue 787 (a duplicate of #121)
+
+The status line option is not the cause: `hitld install` without --ref rewrites the pinned marketplace source in the committed .claude/settings.json to a machine path whether or not a status line is installed; the status line entry itself goes only to settings.local.json.
+
+## Reopened on 2026-12-05 (GitHub issues 121 and 787)
+
+The decision of 2026-11-20 (HITLD-606) parked this item until the quota probe lands, on the reasoning that retiring the status line leaves nothing to fix. That reasoning does not hold. `hitld install` rewrites `extraKnownMarketplaces` in the committed .claude/settings.json to a machine-local directory path whenever it is run without `--ref` and `--repo`, status line or not (core/lib/install/install.mjs: the directory source branch); only the status line entry itself goes to settings.local.json. So any re-run of install on a project pinned to a tag moves the pin. Issue 787 reports it again from rc.1.
+
+The owner asked in the chief of staff session for this to be fixed in rc.2, so it needs nothing from HITLD-165 and is planned under Consumer live clause c1. Done when, in addition to the failing test first: an install run without `--ref` leaves an existing pinned marketplace source in .claude/settings.json as it is (and says so), and writes a directory source only when none exists or `--marketplace` is given.

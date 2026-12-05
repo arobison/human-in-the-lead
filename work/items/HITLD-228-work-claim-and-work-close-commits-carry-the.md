@@ -7,6 +7,7 @@ created: 2026-11-16
 project: HITLD-15
 needs: [HITLD-203]
 constraint_of: [HITLD-191 c2]
+source_issue: 748
 ---
 
 ## Why
@@ -22,3 +23,9 @@ constraint_of: [HITLD-191 c2]
 ## Notes
 
 Found by the executor of HITLD-140 (dispatch D-15) and relayed by orch-1; filed under HITLD-181. Related to HITLD-203 (the model ID in the trailer), which settles what the model value holds.
+
+## Triage note, GitHub issue 748
+
+GitHub issue 748 adds: on main `Agent-Role: executor` is now written by claim and close (HITLD-1037), but Agent-Model and Agent-Effort are not, while skills/execute/SKILL.md still says to commit with all five trailers; the skill and the code disagree.
+
+Checked: searched work/items for the issue's terms (chief-of-staff triage, 2026-12-05); this item is the closest and does not yet cover it.

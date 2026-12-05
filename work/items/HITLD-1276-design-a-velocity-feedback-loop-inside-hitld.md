@@ -5,6 +5,7 @@ kind: work
 state: proposed
 created: 2026-12-04
 project: HITLD-15
+source_issue: 771
 ---
 
 ## Done when
@@ -23,3 +24,9 @@ The velocity report found the biggest delay is the system standing still, and no
 From the chief of staff's scratchpad sweep of 2026-12-04 (HITLD-1253), which moved this finding out of a scratchpad file into the tracker. The design sketch is section 7 of the velocity report of 2026-11 (kept with the scratchpad material). Owner-held (design). Related: HITLD-595 and HITLD-596 (friction signals and the controller), HITLD-559 and HITLD-509 (executor count from measured use), HITLD-337 (dashboard flow view). Next release by default (the rc.2 freeze, HITLD-874).
 
 Checked: velocity, feedback loop, self-tuning and knobs. Found HITLD-596 (a friction controller), HITLD-559 and HITLD-509, HITLD-1087 and HITLD-1088; none designs the velocity loop. No duplicate.
+
+## Triage note, GitHub issue 771
+
+GitHub issue 771 adds: per-branch gates should type-check per package and incrementally, not across the whole repository; a capacity budget could cap tooling, test and process work to a small share of executor slots (one in four) unless it unblocks feature work; the orchestrator could report the share of work that goes to features. The budget itself is a design choice for the owner.
+
+Checked: searched work/items for the issue's terms (chief-of-staff triage, 2026-12-05); this item is the closest and does not yet cover it.
