@@ -30,6 +30,7 @@
 //                proposed there, and the owner decides
 
 import { spawnSync } from 'node:child_process';
+import { posix } from 'node:path';
 import { allWithin, globsOverlap, inlineGlobs, sample } from '../dispatch/item.mjs';
 import { builtinProfiles, resolveProfiles } from '../ecosystems/profiles.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
@@ -311,32 +312,48 @@ function itemAt(dir, commit, path) {
  * Generated tracker files are left out: the queue writes them again. No answer is checked against
  * a record on this path: a changed decision is the owner's to see. One that promotes an item out
  * of proposed is refused. Anything that keeps the judgment from completing holds the branch.
+ * The tracker folder is matched as normalized ('./work' is 'work'; '.' puts every file in the
+ * tracker, so every file not an item waits) and without regard to case, so a branch cannot step
+ * around it by spelling it otherwise. The queue runs it again on the whole batch, from main to the
+ * commit main would move to (`entries`, each branch's own item counting as its own), and requires
+ * the files it judged (`judged`) to be the files that land (HITLD-1127).
  * @param {{ policy: Policy, workDir?: string, generated?: string[] }} o generated: the globs of
  *   files the queue regenerates
  * @returns {import('./queue.mjs').OwnerCheck}
  */
 export function ownerCheck(o) {
-  const prefix = `${(o.workDir ?? 'work').replace(/\/+$/, '')}/`;
+  const folder = posix
+    .normalize(o.workDir ?? 'work')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const prefix = folder === '.' || folder === '' ? '' : `${folder}/`;
   const generated = o.generated ?? [];
-  return ({ dir, tip, head, entry, closed }) => {
+  return ({ dir, tip, head, entry, closed, entries }) => {
     /** @type {string[]} */
     const waits = [];
     /** @type {string[]} */
     const refused = [];
+    /** @type {string[] | null} */
+    let judged = null;
+    const owners = entries ?? [entry];
     try {
       const paths = listChanged(dir, tip, head);
       if (paths === null) {
-        return { waits: ['the files it changes cannot be read in full'], refused };
+        return { waits: ['the files it changes cannot be read in full'], refused, judged };
       }
+      judged = paths;
       if (waitsForOwner(paths, o.policy)) {
         waits.push('it changes a file under merge.owner_paths or merge.owner_areas');
       }
       for (const path of paths) {
-        if (!path.startsWith(prefix) || matchesAny(generated, path)) continue;
+        if (!path.toLowerCase().startsWith(prefix)) continue;
         const before = itemAt(dir, tip, path);
         const after = itemAt(dir, head, path);
         const b = before?.data ?? null;
         const a = after?.data ?? null;
+        // A file the queue regenerates is its own, unless it is a decision on either side.
+        const decides = b?.kind === 'decision' || a?.kind === 'decision';
+        if (matchesAny(generated, path) && !decides) continue;
         const id = (a ?? b)?.id !== undefined ? String((a ?? b)?.id) : null;
         const name = id ?? path;
         if (b && a && b.state === 'proposed' && PROMOTED.includes(String(a.state))) {
@@ -349,12 +366,13 @@ export function ownerCheck(o) {
           waits.push(`it ${!b ? 'adds' : !a ? 'removes' : 'changes'} decision ${name}`);
           continue;
         }
-        const own = id !== null && (id === entry.item || closed.includes(id));
+        const owner = id === null ? undefined : owners.find((e) => e.item === id);
+        const own = id !== null && (owner !== undefined || closed.includes(id));
         if (own && b?.kind === 'work' && a?.kind === 'work' && b.id === a.id && before && after) {
           const beyond = claimedBeyond(
             { data: b, body: before.body },
             { data: a, body: after.body },
-            id === entry.item && entry.dispatch ? entry.dispatch : null,
+            owner?.dispatch ?? null,
           );
           if (beyond.length)
             waits.push(`${name} changes beyond its claim and close: ${beyond.join('; ')}`);
@@ -373,7 +391,7 @@ export function ownerCheck(o) {
     } catch (e) {
       waits.push(`its changes could not be checked: ${/** @type {Error} */ (e).message}`);
     }
-    return { waits, refused };
+    return { waits, refused, judged };
   };
 }
 

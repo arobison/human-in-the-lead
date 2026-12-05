@@ -12,7 +12,7 @@ release_note: In owner merge mode without pull requests, the queue holds for the
 
 ## Done when
 
-- A local (non-pull-request) owner-mode queue merge of a branch that adds a decision, or answers one already on main, applies the same regenerated-file answer check as `hitld merge --tracker-only` (the answer text comes from the ledger, the file must equal what the rights flow's writers make), or refuses the branch.
+- A local (non-pull-request) owner-mode queue merge of a branch that adds a decision, or answers one already on main, refuses the branch: under decision HITLD-1302 the queue holds it for the owner (a hold counts as refusing the branch), judged on the exact commit main would move to, so no decision reaches main without the owner.
 - A test covers a local owner-mode branch with a decision that differs from its recorded answer.
 - `hitld work check` and `npm run check` pass.
 

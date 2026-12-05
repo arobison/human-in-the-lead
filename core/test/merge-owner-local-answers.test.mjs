@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { changedOnBranch, ownerCheck, presentToOwner, waitsForOwner } from '../lib/merge/owner.mjs';
-import { runMergeQueue } from '../lib/merge/queue.mjs';
+import { finalOwnerHold, runMergeQueue } from '../lib/merge/queue.mjs';
 import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { tempDir } from './helpers/tmp.mjs';
 
@@ -255,4 +255,236 @@ test('a branch that gains a commit after its paths were read is judged on what t
     [['it changes a file under merge.owner_paths or merge.owner_areas', 'it adds decision D-9']],
   );
   assert.equal(git(root, 'rev-parse', 'main'), main);
+});
+
+/** A decision D-9, answered, as a branch-run command writes it. */
+const D9 = decision('D-9', answered('A. Yes'));
+/** A script that writes D9 at this path when run. @param {string} path */
+const writes = (path) =>
+  `import { mkdirSync, writeFileSync } from 'node:fs';\nimport { dirname } from 'node:path';\nmkdirSync(dirname(${JSON.stringify(path)}), { recursive: true });\nwriteFileSync(${JSON.stringify(path)}, ${JSON.stringify(D9)});\n`;
+
+/**
+ * The queue without the owner on `w1`, with an owner check over these settings: what merged, what
+ * was held and why, and the files main moved by.
+ * @param {string} root @param {Partial<import('../lib/merge/queue.mjs').Settings>} over
+ */
+async function queue(root, over = {}) {
+  const settings = { ...SETTINGS, ...over };
+  const before = git(root, 'rev-parse', 'main');
+  const result = await runMergeQueue({
+    repoRoot: root,
+    entries: ENTRIES,
+    settings,
+    ownerCheck: ownerCheck({
+      policy: CORE,
+      workDir: settings.workDir,
+      generated: settings.generated.flatMap((g) => g.globs),
+    }),
+  });
+  const after = git(root, 'rev-parse', 'main');
+  const landed =
+    before === after
+      ? []
+      : git(root, 'diff', '--name-only', '--no-renames', before, after).split('\n');
+  return { result, before, after, landed };
+}
+
+test('a fast check that writes a decision into the worktree cannot put it on main (the regenerate commit stages only generated files)', async () => {
+  const { root, main } = setup({ 'src/fc.mjs': writes('work/items/D-9.md') });
+  const { result, landed } = await queue(root, { fastChecks: ['node src/fc.mjs'] });
+  assert.equal(result.incident, null);
+  assert.deepEqual(
+    result.merged.map((m) => m.item),
+    ['W-1'],
+  );
+  assert.deepEqual(landed, ['src/fc.mjs'], 'only what was judged lands');
+  assert.throws(() => git(root, 'cat-file', '-e', 'main:work/items/D-9.md'));
+  assert.notEqual(git(root, 'rev-parse', 'main'), main);
+});
+
+test('a generator that writes a decision inside its globs holds the batch: judged on the commit main would move to', async () => {
+  const { root, main } = setup({ 'src/gen.mjs': writes('work/items/D-9.md') });
+  const { result } = await queue(root, {
+    generated: [{ globs: ['work/**'], regenerate: 'node src/gen.mjs' }],
+  });
+  assert.deepEqual(result.merged, []);
+  assert.deepEqual(
+    result.held.map((h) => h.why),
+    [['on the commit main would move to: it adds decision D-9']],
+  );
+  assert.equal(git(root, 'rev-parse', 'main'), main);
+});
+
+test('the tracker folder is matched without regard to case, so Work/items/D-9.md waits', async () => {
+  for (const path of ['Work/items/D-9.md', 'WORK/ITEMS/D-9.md']) {
+    const { root, main } = setup({ [path]: D9 });
+    const { result } = await queue(root);
+    assert.deepEqual(result.merged, [], path);
+    assert.deepEqual(
+      result.held.map((h) => h.why),
+      [['it adds decision D-9']],
+      path,
+    );
+    assert.equal(git(root, 'rev-parse', 'main'), main, path);
+  }
+});
+
+test("a work_dir of './work', 'work/' or '.' is normalized: the check stays on", async () => {
+  for (const workDir of ['./work', 'work/', './work/', '.']) {
+    const { root, main } = setup({ 'work/items/D-9.md': D9 });
+    const { result } = await queue(root, { workDir });
+    assert.deepEqual(result.merged, [], workDir);
+    assert.ok(result.held[0]?.why.includes('it adds decision D-9'), workDir);
+    assert.equal(git(root, 'rev-parse', 'main'), main, workDir);
+  }
+  // With '.' the whole repository is the tracker: a code file is a tracker file other than an
+  // item, so even a code branch waits for the owner.
+  const code = setup({ 'src/app.txt': 'two\n' });
+  const { result } = await queue(code.root, { workDir: '.' });
+  assert.deepEqual(
+    result.held.map((h) => h.why),
+    [['it changes src/app.txt, a tracker file other than an item']],
+  );
+});
+
+test("an undispatched branch's Closes: trailer closes another planned item without the owner (documented, kept)", () => {
+  // The documented behavior (ownerCheck's docstring): the close of an item the branch's Closes:
+  // trailers name counts as its own, whether or not the branch has a dispatch. Kept as is.
+  const { root } = setup({});
+  put(root, { 'work/items/W-2.md': work('W-2', 'planned') });
+  commit(root, 'W-2 planned');
+  const base = git(root, 'rev-parse', 'main');
+  git(root, 'checkout', '-q', 'w1');
+  git(root, 'reset', '-q', '--hard', 'main');
+  put(root, { 'work/items/W-2.md': work('W-2', 'done', 'release_note: It works.\n') });
+  commit(root, 'Close W-2');
+  const head = git(root, 'rev-parse', 'w1');
+  const check = ownerCheck({ policy: CORE, workDir: 'work' });
+  const entry = { item: 'W-1', branch: 'w1' };
+  assert.deepEqual(check({ dir: root, tip: base, head, entry, closed: ['W-2'] }).waits, []);
+  assert.deepEqual(check({ dir: root, tip: base, head, entry, closed: [] }).waits, [
+    'it changes W-2, which is not its own item',
+  ]);
+});
+
+test('the invariant: main moves only when the files that land are the files judged, and fails closed', () => {
+  const { root } = setup({ 'src/app.txt': 'two\n', 'src/b.txt': 'b\n' });
+  const base = git(root, 'rev-parse', 'main');
+  const head = git(root, 'rev-parse', 'w1');
+  const batch = [{ ...ENTRIES[0], closed: [] }];
+  /** @param {string[] | null} judged @returns {import('../lib/merge/queue.mjs').OwnerCheck} */
+  const judging = (judged) => () => ({ waits: [], refused: [], judged });
+  assert.deepEqual(
+    finalOwnerHold(judging(['src/app.txt', 'src/b.txt']), root, base, head, batch),
+    [],
+  );
+  assert.deepEqual(finalOwnerHold(judging(['src/app.txt']), root, base, head, batch), [
+    'the files main would move to are not the files the owner check judged: src/b.txt lands unjudged',
+  ]);
+  assert.match(
+    finalOwnerHold(judging(['src/app.txt', 'src/b.txt', 'src/c.txt']), root, base, head, batch)[0],
+    /src\/c\.txt was judged but does not land/,
+  );
+  assert.equal(finalOwnerHold(judging(null), root, base, head, batch).length, 1);
+  const throwing = () => {
+    throw new Error('boom');
+  };
+  assert.deepEqual(finalOwnerHold(throwing, root, base, head, batch), [
+    'the commit main would move to could not be judged: boom',
+  ]);
+  assert.equal(finalOwnerHold(judging([]), root, base, 'no-such-commit', batch).length, 1);
+});
+
+/**
+ * Branch shapes for the property below: each puts files on `w1` (checked out) and gives the
+ * queue settings; `decides` when its commits add, change or remove a decision.
+ * @type {{ name: string, decides: boolean, make: (root: string) => void,
+ *   over?: Partial<import('../lib/merge/queue.mjs').Settings> }[]}
+ */
+const SHAPES = [
+  { name: 'code only', decides: false, make: (r) => put(r, { 'src/app.txt': 'two\n' }) },
+  { name: 'decision added', decides: true, make: (r) => put(r, { 'work/items/D-9.md': D9 }) },
+  {
+    name: 'decision answered',
+    decides: true,
+    make: (r) => put(r, { [D1]: decision('D-1', answered('A. Yes')) }),
+  },
+  {
+    name: 'decision renamed out of the tracker',
+    decides: true,
+    make: (r) => git(r, 'mv', D1, 'src/D-1.md'),
+  },
+  {
+    name: 'decision via a merge commit',
+    decides: true,
+    make: (r) => {
+      git(r, 'checkout', '-q', '-b', 'side', 'main');
+      put(r, { 'work/items/D-9.md': D9 });
+      commit(r, 'side');
+      git(r, 'checkout', '-q', 'w1');
+      put(r, { 'src/app.txt': 'two\n' });
+      commit(r, 'w1 work');
+      git(r, 'merge', '-q', '--no-ff', '--no-edit', 'side');
+    },
+  },
+  {
+    name: 'a fast check writes a decision',
+    decides: false,
+    make: (r) => put(r, { 'src/fc.mjs': writes('work/items/D-9.md') }),
+    over: { fastChecks: ['node src/fc.mjs'] },
+  },
+  {
+    name: 'setup writes a decision',
+    decides: false,
+    make: (r) => put(r, { 'src/fc.mjs': writes('work/items/D-9.md'), 'package.json': '{}\n' }),
+    over: { setup: ['node -e "0"', 'node src/fc.mjs || true'] },
+  },
+  {
+    name: 'a generator writes a decision in its globs',
+    decides: false,
+    make: (r) => put(r, { 'src/fc.mjs': writes('work/items/D-9.md') }),
+    over: { generated: [{ globs: ['work/**'], regenerate: 'node src/fc.mjs' }] },
+  },
+  { name: 'Work/ case', decides: true, make: (r) => put(r, { 'Work/items/D-9.md': D9 }) },
+  { name: 'wORK/ case', decides: true, make: (r) => put(r, { 'wORK/items/D-9.md': D9 }) },
+];
+
+test('property: across branch shapes and work_dir spellings, nothing lands outside what was judged and no decision lands', async () => {
+  for (const shape of SHAPES) {
+    for (const workDir of ['work', './work', '.']) {
+      const label = `${shape.name}, work_dir ${workDir}`;
+      const { root } = setup({});
+      git(root, 'checkout', '-q', 'w1');
+      shape.make(root);
+      if (git(root, 'status', '--porcelain')) commit(root, shape.name);
+      git(root, 'checkout', '-q', 'main');
+      const branchFiles = git(root, 'diff', '--name-only', '--no-renames', 'main...w1').split('\n');
+      const over = shape.over ?? {};
+      const { result, before, after, landed } = await queue(root, { ...over, workDir });
+      const generated = (over.generated ?? []).flatMap((g) => g.globs);
+      for (const f of landed) {
+        // Nothing reaches main that the branch's commits did not carry, but the queue's
+        // regenerated files.
+        assert.ok(
+          branchFiles.includes(f) || generated.some((g) => f.startsWith(g.replace('**', ''))),
+          `${label}: ${f} landed outside the judged set`,
+        );
+        // No decision reaches main without the owner.
+        for (const at of [before, after]) {
+          let text = '';
+          try {
+            text = git(root, 'show', `${at}:${f}`);
+          } catch {
+            continue;
+          }
+          assert.doesNotMatch(text, /^kind: decision$/m, `${label}: decision ${f} landed`);
+        }
+      }
+      if (shape.decides) {
+        assert.deepEqual(result.merged, [], `${label}: merged`);
+        assert.equal(after, before, `${label}: main moved`);
+        assert.equal(result.held.length + result.rejected.length, 1, `${label}: not held`);
+      }
+    }
+  }
 });

@@ -110,12 +110,15 @@ import {
  *   message?: string, findings?: import('./security.mjs').SentBack[] }} Rejected
  * @typedef {{ item: string, branch: string, dispatch?: string, why: string[] }} Held a branch the
  *   owner check held back for the owner (OwnerCheck): nothing of it merged in this run
- * @typedef {(o: { dir: string, tip: string, head: string, entry: Entry, closed: string[] }) =>
- *   { waits: string[], refused: string[] }} OwnerCheck in owner mode, on a run that merges without
+ * @typedef {(o: { dir: string, tip: string, head: string, entry: Entry, closed: string[],
+ *   entries?: Entry[] }) => { waits: string[], refused: string[], judged?: string[] | null }}
+ *   OwnerCheck in owner mode, on a run that merges without
  *   the owner: what the branch, rebased onto the tip (`head`, the commit the queue would
  *   fast-forward, with its trailer closes), changes that the owner must see (`waits`, and it is
  *   held for them) or that no merge without the owner's decision may carry (`refused`, and it is
- *   sent back with reason owner_state). `closed`: the items its Closes: trailers closed
+ *   sent back with reason owner_state). `closed`: the items its Closes: trailers closed.
+ *   `entries`: on the batch's final judgment, every branch in it, each one's item its own.
+ *   `judged`: the files it judged, which must be the files that land (HITLD-1127)
  * @typedef {{ runs: number, failures: number }} SideRuns
  * @typedef {{ commit: string, command: string, output: string,
  *   outcome: 'preexisting' | 'introduced' | 'inconclusive' | 'real', items: string[],
@@ -175,6 +178,95 @@ function gitOk(cwd, args) {
   const r = git(cwd, args);
   if (!r.ok) throw new Error(`git ${args.join(' ')}: ${r.err || r.out}`);
   return r.out;
+}
+
+/**
+ * Stage only the changes to files under these globs, the files the queue regenerates; whether
+ * anything is staged. Whatever else a command run in the worktree left there (a fast check, the
+ * burn-in, a scanner, setup or a generator writing outside its globs) stays out of the queue's
+ * own commit, so it cannot reach main unjudged (HITLD-1127).
+ * @param {string} cwd @param {string[]} globs @returns {boolean}
+ */
+export function stageGenerated(cwd, globs) {
+  const listing = spawnSync(
+    'git',
+    ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'],
+    { cwd, encoding: 'utf8', maxBuffer: 1024 * 1024 * 1024 },
+  );
+  if (listing.error || listing.status !== 0) {
+    throw new Error(`git status failed in the queue's worktree: ${listing.stderr ?? ''}`);
+  }
+  const paths = (listing.stdout ?? '')
+    .split('\0')
+    .filter((r) => r.length > 3)
+    .map((r) => r.slice(3))
+    .filter((p) => matchesAny(globs, p));
+  for (let i = 0; i < paths.length; i += 500) {
+    gitOk(cwd, ['add', '--all', '--', ...paths.slice(i, i + 500).map((p) => `:(literal)${p}`)]);
+  }
+  return paths.length > 0 && !git(cwd, ['diff', '--cached', '--quiet']).ok;
+}
+
+/**
+ * The files that differ between two commits, a rename as both of its paths; null when git cannot
+ * list them. The queue's own reading, apart from the owner check's, of what a fast-forward lands.
+ * @param {string} cwd @param {string} from @param {string} to @returns {string[] | null}
+ */
+function landingFiles(cwd, from, to) {
+  const r = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', from, to], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 1024,
+  });
+  if (r.error || r.signal || r.status !== 0) return null;
+  return (r.stdout ?? '').split('\0').filter(Boolean);
+}
+
+/**
+ * The batch's final owner judgment (HITLD-1127, decision HITLD-1302: judge what lands): the owner
+ * check on the whole batch, from main to the exact commit main would be fast-forwarded to (the
+ * queue's regenerate commit included), and the invariant that the files it judged are the files
+ * that land, read again here. The reasons to hold every branch of the batch; none when it may
+ * merge. Fails closed: a throw, an unread listing or any difference holds.
+ * @param {OwnerCheck} check @param {string} dir @param {string} base @param {string} final
+ * @param {(Entry & { closed: string[] })[]} batch @returns {string[]}
+ */
+export function finalOwnerHold(check, dir, base, final, batch) {
+  try {
+    const judged = check({
+      dir,
+      tip: base,
+      head: final,
+      entry: batch[0],
+      entries: batch,
+      closed: batch.flatMap((b) => b.closed),
+    });
+    const why = [...judged.waits, ...judged.refused].map(
+      (w) => `on the commit main would move to: ${w}`,
+    );
+    const landing = landingFiles(dir, base, final);
+    if (!judged.judged || !landing) {
+      why.push('the files main would move to could not be read in full against what was judged');
+      return why;
+    }
+    const seen = new Set(judged.judged);
+    const lands = new Set(landing);
+    const unjudged = landing.filter((f) => !seen.has(f));
+    const gone = judged.judged.filter((f) => !lands.has(f));
+    if (unjudged.length || gone.length) {
+      why.push(
+        `the files main would move to are not the files the owner check judged: ${[
+          ...unjudged.map((f) => `${f} lands unjudged`),
+          ...gone.map((f) => `${f} was judged but does not land`),
+        ].join('; ')}`,
+      );
+    }
+    return why;
+  } catch (e) {
+    return [
+      `the commit main would move to could not be judged: ${/** @type {Error} */ (e).message}`,
+    ];
+  }
 }
 
 /**
@@ -808,7 +900,12 @@ export async function runMergeQueue(r) {
         if (!out.ok) throw new Error(`regenerating ${g.globs.join(', ')} failed: ${out.output}`);
       }
       r.regenerateViews?.(dir);
-      if (stageAll(dir)) {
+      if (
+        stageGenerated(
+          dir,
+          s.generated.flatMap((g) => g.globs),
+        )
+      ) {
         gitOk(dir, [
           'commit',
           '--quiet',
@@ -958,6 +1055,24 @@ export async function runMergeQueue(r) {
         base = tip;
         pending = later;
         continue;
+      }
+
+      // Owner mode, merging without the owner: judged again on the exact commit main would move
+      // to, and that only if the files judged are the files that land (HITLD-1127).
+      if (r.ownerCheck) {
+        const why = finalOwnerHold(r.ownerCheck, dir, base, tip, batch);
+        if (why.length) {
+          for (const b of batch) {
+            result.held.push({
+              item: b.item,
+              branch: b.branch,
+              ...(b.dispatch ? { dispatch: b.dispatch } : {}),
+              why,
+            });
+          }
+          pending = later;
+          continue;
+        }
       }
 
       // Advance main to the tested commit, only if it has not moved meanwhile.
