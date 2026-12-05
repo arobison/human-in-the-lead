@@ -2,9 +2,10 @@
 id: HITLD-497
 title: Follow-up work that outlives the session that dispatched it is reached, or re-briefed from what is durable
 kind: work
-state: proposed
+state: planned
 created: 2026-11-18
 project: HITLD-15
+constraint_of: [HITLD-404 c3]
 ---
 
 ## Done when
@@ -26,3 +27,17 @@ Triaged 2026-11-18: proposed, one cause (work that outlives the session or run t
 ## Folded in on 2026-11-20 (HITLD-604)
 
 HITLD-314 (a follow-up refused for an interactive dispatch) is folded into this item. Its substance: `dispatch follow-up` must work for an interactive dispatch by recording the follow-up on the ledger (a new dispatch ID on the same agent) with no worktree or result file, or say plainly which dispatch kinds it supports; its headless-only check must come before any ledger event is written, so a refused follow-up leaves no phantom dispatch holding an executor slot; and a re-opened dispatch must be able to report again, not return the earlier report. A test covers an interactive dispatch.
+
+## Promoted in part on 2026-11-22 (HITLD-736, HITLD-735)
+
+The narrow part, a relayed follow-up to an interactive executor recorded as a dispatch of its own so its branch reaches the merge queue, is promoted to rc.2 as HITLD-739. This item stays proposed for the rest.
+
+## Promoted on 2026-11-22
+
+Promoted to planned by the owner's decision HITLD-779: re-briefing an executor from durable state (the branch, the report, the queue's evidence) becomes the normal path. It keeps its place in milestone HITLD-404.
+
+## Amended 2026-11-29 (HITLD-1076 design)
+
+Later: a long job relays to a fresh successor briefed from the wrap packet and the branch when the context passes `dispatch.relay_context_share` (0.4, measured) or a follow-up arrives after a cache-cold pause.
+
+Checked: searched work/items for the same change before amending; no duplicate.

@@ -25,6 +25,25 @@
 // reset, a background agent that went quiet during the pause, and never progressed after the
 // reset, was cut off by the limit: it is continued as a follow-up (reason limit), which is not a
 // failure and does not count on the ladder.
+//
+// A headless run is a durable process (HITLD-746): while its process is alive no timer stops it,
+// neither its stall time nor its deadline; it is shown with its evidence and its budget is its cap
+// (HITLD-782). Its process ending without its result event is the stall, and is abandoned.
+//
+// An interactive session that ended its turn without sending its report (HITLD-147) is not a stall
+// to wait out: the harness shows its session ended or idle while its dispatch is still in flight.
+// Only the harness knows that, so the caller passes the sessions it shows so (`ended`), and each
+// such dispatch is `unreported`: the chief of staff reads its final state and relays the report,
+// or pokes it to send one. It is chased, not waited on, and takes no step of the ladder.
+//
+// A background agent runs inside the session that started it (its parent, the orchestrator), and
+// dies with it (HITLD-737). Once that process has exited and the dispatch has not reported, it is
+// stalled at once (reason exited), without waiting for its stall time or a quota reset: there is
+// no agent left to poke or continue, so its step is to abandon it (or ask). The caller passes the
+// dispatches whose recorded parent has exited (`parentExited`, core/lib/dispatch/parent.mjs). A
+// headless run or an interactive session lives in its own process, judged by its own liveness, so
+// the rule does not apply to them. Each such verdict names the uncommitted work its worktree
+// holds, from its last worktree sample, so it can be saved before the worktree is removed.
 
 import { lastProcess, progressTimes } from './progress.mjs';
 import { startEstimate } from '../ledger/ledger.mjs';
@@ -44,7 +63,7 @@ import { startEstimate } from '../ledger/ledger.mjs';
  * @property {string | null} mode headless or interactive for tier 3
  * @property {string | null} harness_ref
  * @property {string | null} model
- * @property {'progressing' | 'stalled' | 'overdue' | 'cut_off' | 'waiting_for_reset' | 'finished' | 'foreign'} state
+ * @property {'progressing' | 'stalled' | 'overdue' | 'cut_off' | 'waiting_for_reset' | 'finished' | 'foreign' | 'unreported'} state
  * @property {StallReason | null} reason
  * @property {Step | null} step the step due now, or null
  * @property {string | null} last_progress_at
@@ -52,6 +71,10 @@ import { startEstimate } from '../ledger/ledger.mjs';
  * @property {number} stall_after_seconds
  * @property {string} deadline_at
  * @property {Step[]} steps_taken the ladder so far, since the item's last report
+ * @property {boolean} parent_exited the process that started it has exited, and it ran inside it
+ * @property {string | null} branch
+ * @property {string | null} worktree as recorded at dispatch; null when the harness made its own
+ * @property {number} uncommitted_files files its worktree held uncommitted at the last sample
  * @property {string} why
  */
 
@@ -107,8 +130,12 @@ export function rungsFor(entry) {
  *   host?: string,
  *   pause?: Pause | null,
  *   timedPause?: Pause | null,
+ *   ended?: ReadonlySet<string>,
+ *   parentExited?: ReadonlySet<string>,
  * }} r
- *   pause: the pause in force; timedPause: the latest pause that named its reset
+ *   pause: the pause in force; timedPause: the latest pause that named its reset; ended: the
+ *   interactive sessions the harness shows as ended or idle, by harness reference or dispatch ID;
+ *   parentExited: the dispatches whose recorded parent process has exited
  * @returns {Verdict[]}
  */
 export function watchDispatches(r) {
@@ -145,6 +172,13 @@ export function watchDispatches(r) {
       itemEvents.findLastIndex((e) => e.event === 'reported') + 1,
     );
     const steps = sinceReport.filter((e) => e.event === 'stalled' && e.reason !== 'limit');
+    // Its parent has exited, it ran inside it, and it has not reported.
+    const orphaned =
+      Boolean(r.parentExited?.has(entry.dispatch)) &&
+      entry.mode !== 'headless' &&
+      entry.mode !== 'interactive' &&
+      !r.events.some((e) => e.event === 'reported' && e.dispatch === entry.dispatch);
+    const lastTree = signals.findLast((s) => s.source === 'worktree');
 
     /** @param {Verdict['state']} state @param {Partial<Verdict>} [more] @returns {Verdict} */
     const verdict = (state, more = {}) => ({
@@ -162,28 +196,51 @@ export function watchDispatches(r) {
       stall_after_seconds: limits.stall_after,
       deadline_at: iso(deadlineAt),
       steps_taken: steps.map((s) => /** @type {Step} */ (s.step)),
+      parent_exited: orphaned,
+      branch: entry.branch ?? null,
+      worktree: entry.worktree ?? null,
+      uncommitted_files: lastTree?.dirty ?? 0,
       why: '',
       ...more,
     });
 
+    // Before the host: the harness's own view of the session holds wherever the watch runs.
+    if (
+      entry.mode === 'interactive' &&
+      (r.ended?.has(entry.dispatch) || (entry.harness_ref && r.ended?.has(entry.harness_ref)))
+    ) {
+      return verdict('unreported', {
+        why: 'its session has ended or is idle and its dispatch has no completed report (its report may be unsent, or sent and not yet completed): chase it, do not wait',
+      });
+    }
     if (r.host && entry.host && entry.host !== r.host) {
       return verdict('foreign', {
         why: `it runs on ${entry.host}: the watchdog there judges it`,
       });
     }
     const proc = entry.mode === 'headless' ? lastProcess(signals) : null;
-    if (proc && proc.alive === false && (proc.output_bytes ?? 0) > 0) {
+    // Ended with its result. A sample from before the result field (HITLD-746) has only its size.
+    if (proc && proc.alive === false && (proc.result ?? (proc.output_bytes ?? 0) > 0)) {
       return verdict('finished', {
-        why: 'its process has ended and written its result: record its completion',
+        why: 'its process has ended and written its result: hitld dispatch reconcile records its completion',
       });
     }
-    const exited = Boolean(proc && proc.alive === false);
+    // A durable process that is alive is never stopped by a timer (HITLD-746): its budget is its
+    // cap (HITLD-782). However long it is quiet, or past its deadline, it is shown with the
+    // evidence and nothing acts on it; only its process ending without a result is a stall.
+    if (proc && proc.alive === true) {
+      return verdict('progressing', {
+        why: `its process is alive (output ${proc.output_bytes ?? 0} bytes, quiet for ${quiet}s${overdue ? `, past its deadline of ${iso(deadlineAt)}` : ''}): a durable executor is not stopped by a timer; nothing acts on it`,
+      });
+    }
+    const exited = Boolean(proc && proc.alive === false) || orphaned;
     const quietTooLong = quiet >= limits.stall_after || exited;
 
-    // Paused at the quota gate, before the reset: a quiet executor may have hit the limit too.
+    // Paused at the quota gate, before the reset: a quiet executor may have hit the limit too. One
+    // whose parent has exited did not: it is gone, whatever the quota.
     const pausedNow =
       r.pause && (r.pause.resets_at === null || r.now < Date.parse(r.pause.resets_at));
-    if (pausedNow && (quietTooLong || overdue)) {
+    if (pausedNow && !orphaned && (quietTooLong || overdue)) {
       return verdict('waiting_for_reset', {
         why: `dispatch is paused at ${r.pause?.limit}${r.pause?.resets_at ? ` until ${r.pause.resets_at}` : ''}; a quiet executor may have hit the limit, so the ladder waits for the reset`,
       });
@@ -192,7 +249,7 @@ export function watchDispatches(r) {
     // After a reset: a background or interactive agent that went quiet during the pause and has not
     // progressed since the reset was cut off by the limit. Continue it; this is not a failure.
     const timed = r.timedPause;
-    if (timed?.resets_at && entry.harness_ref && entry.mode !== 'headless') {
+    if (timed?.resets_at && entry.harness_ref && entry.mode !== 'headless' && !orphaned) {
       const reset = Date.parse(timed.resets_at);
       const pausedAt = Date.parse(timed.at);
       const handled = r.events.some(
@@ -246,24 +303,38 @@ export function watchDispatches(r) {
           : `quiet for ${quiet}s of ${limits.stall_after}s; deadline ${iso(deadlineAt)}`,
       });
     }
-    const rungs = rungsFor(entry);
+    // No agent is left to poke or continue: abandon it.
+    const rungs = orphaned ? /** @type {Step[]} */ (['abandon']) : rungsFor(entry);
     /** @type {Step} */
     let step = rungs[Math.min(segment.length, rungs.length - 1)];
     // A step not open to this dispatch (it took one of a longer ladder before) moves to the next.
     if (segment.length >= rungs.length) step = 'abandon';
     if (step === 'abandon' && abandons >= maxRedispatch) step = 'ask';
-    return verdict(overdue ? 'overdue' : 'stalled', {
+    return verdict(overdue && !orphaned ? 'overdue' : 'stalled', {
       reason,
       step,
       why:
         reason === 'deadline'
           ? `past its deadline of ${iso(deadlineAt)}`
-          : reason === 'exited'
-            ? 'its process ended without a result'
-            : `no progress for ${quiet}s (its stall time is ${limits.stall_after}s)${segment.length ? ` since the ${segment[segment.length - 1].step}` : ''}`,
+          : orphaned
+            ? `the process that started it (its orchestrator) has exited, and it ran inside it without reporting${lastTree?.dirty ? `: its worktree holds ${lastTree.dirty} uncommitted ${lastTree.dirty === 1 ? 'file' : 'files'}` : ''}`
+            : reason === 'exited'
+              ? 'its process ended without a result'
+              : `no progress for ${quiet}s (its stall time is ${limits.stall_after}s)${segment.length ? ` since the ${segment[segment.length - 1].step}` : ''}`,
     });
   });
 }
+
+/**
+ * What the chief of staff does with an interactive session that ended without its report.
+ * @param {Verdict} v
+ */
+export const chaseStep = (v) =>
+  `first check whether ${v.dispatch}'s report already reached the orchestrator (then it only waits for hitld dispatch complete); if not, read the final state of session ${v.harness_ref ?? `of ${v.dispatch}`} (its last message, its result events): when it holds the report in the fixed shape, relay it to the orchestrator holding the lease as reported ${v.dispatch}; otherwise send it the report request (report_request). Do not wait for it`;
+
+/** The message that asks a session that ended its turn without reporting to send its report. @param {string} dispatch */
+export const reportRequest = (dispatch) =>
+  `Report check for ${dispatch}: your turn ended without sending your report. Send it now to the orchestrator's session your brief names, with the harness's message tool, in the fixed shape (or your exact blocker), even if nothing changed.`;
 
 /** The ladder steps due now. @param {Verdict[]} verdicts */
 export const dueSteps = (verdicts) => verdicts.filter((v) => v.step !== null);

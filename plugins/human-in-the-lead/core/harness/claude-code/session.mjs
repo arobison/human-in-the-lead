@@ -14,6 +14,9 @@ export const SESSION_VARIABLES = Object.freeze([
   'CLAUDE_CODE_SESSION_ID',
 ]);
 
+/** The shape of a session ID: one word, no spaces or line breaks, at most 128 characters. */
+export const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
 /**
  * This session's ID as Claude Code gives it, or null outside Claude Code.
  * @param {NodeJS.ProcessEnv | undefined} env
@@ -22,7 +25,27 @@ export const SESSION_VARIABLES = Object.freeze([
 export function sessionIdOf(env) {
   for (const name of SESSION_VARIABLES) {
     const v = env?.[name];
-    if (typeof v === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(v)) return v;
+    if (typeof v === 'string' && SESSION_ID_PATTERN.test(v)) return v;
   }
   return null;
+}
+
+/**
+ * The variable that holds the process ID of the Claude Code process a shell command runs under:
+ * the session's own process, in which its background agents run. Observed in a cloud session on
+ * 2026-11-22 (it matched the parent of the command's shell); not documented.
+ */
+export const PROCESS_VARIABLE = 'CLAUDE_PID';
+
+/**
+ * The process ID of the session that runs this command, or null outside Claude Code. The watchdog
+ * marks the session's background agents stalled once it has exited (core/lib/dispatch/parent.mjs).
+ * @param {NodeJS.ProcessEnv | undefined} env
+ * @returns {number | null}
+ */
+export function sessionProcessOf(env) {
+  const v = env?.[PROCESS_VARIABLE];
+  if (typeof v !== 'string' || !/^[1-9][0-9]{0,9}$/.test(v)) return null;
+  const pid = Number(v);
+  return pid > 1 ? pid : null;
 }

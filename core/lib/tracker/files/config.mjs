@@ -5,6 +5,7 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { readTrustedPolicy } from '../../policy/policy.mjs';
+import { declaredPackages } from '../../release/packages.mjs';
 import { schemas } from '../../schema/registry.mjs';
 import { reservedFieldNames } from './format.mjs';
 
@@ -34,6 +35,10 @@ import { reservedFieldNames } from './format.mjs';
  * @property {string} classificationCeiling policy.project.classification_ceiling
  * @property {string[]} privatePaths policy.project.private_paths: globs never public (design part 10.3)
  * @property {{ name: string, from: number, to: number | null }[]} blocks reserved ID blocks
+ * @property {import('../../release/packages.mjs').Package[]} packages policy.release.packages,
+ *   the release packages, with their defaults filled in
+ * @property {import('../../ecosystems/profiles.mjs').Ecosystems} ecosystems policy.ecosystems:
+ *   the ecosystem profiles in use and the project's own profiles
  */
 
 /** A relative path of plain segments. */
@@ -44,6 +49,21 @@ export const TRACKER_CONFIG_PATH = join('.human-in-the-lead', 'tracker.json');
 
 /** tracker.json settings renamed by HITLD-82, read under the old name until the next minor. */
 const LEGACY_SETTINGS = /** @type {Record<string, string>} */ ({ lists_readme: 'lists_file' });
+
+/**
+ * Optional keys that are always on, whatever optional_keys lists: the executor contract, the
+ * sizer, the overlap rule and the merge evidence read `touches`, and the sizer honors
+ * `tier_override` as the owner's override, so a fresh project must be able to write them
+ * (HITLD-286). Triage records the issue an item comes from in `source_issue`, and the release
+ * step lists those issues to close, in any project (HITLD-1015). Listing them changes nothing.
+ */
+export const ALWAYS_ON_OPTIONAL_KEYS = ['touches', 'tier_override', 'source_issue'];
+
+/**
+ * The names tracker.json optional_keys may turn on, from schemas/tracker.schema.json.
+ * @returns {string[]}
+ */
+export const optionalKeyNames = () => schemas().get('tracker').properties.optional_keys.items.enum;
 
 /** optional_keys names renamed by HITLD-82. */
 const LEGACY_OPTIONAL_KEYS = /** @type {Record<string, string>} */ ({
@@ -196,8 +216,7 @@ export function loadTrackerConfig({ repoRoot, configDir }) {
 function fieldDeclarationErrors(config) {
   /** @type {ValidationError[]} */
   const errors = [];
-  const optional = schemas().get('tracker').properties.optional_keys.items.enum;
-  const reserved = reservedFieldNames(optional);
+  const reserved = reservedFieldNames(optionalKeyNames());
   const seen = new Set();
   for (const [i, f] of (config.fields ?? []).entries()) {
     const path = `fields[${i}]`;
@@ -286,12 +305,17 @@ export function resolveLayout(config, policy) {
     listsFile: config.lists_file,
     mainBranch: String(config.legacy_main_branch ?? policy.merge?.main_branch ?? 'main'),
     bundleRefs: config.bundle_refs,
-    optionalKeys: config.optional_keys,
+    optionalKeys: [
+      ...config.optional_keys,
+      ...ALWAYS_ON_OPTIONAL_KEYS.filter((k) => !config.optional_keys.includes(k)),
+    ],
     fields: config.fields ?? [],
     defaultClassification: config.default_classification,
     classificationCeiling: policy.project.classification_ceiling ?? 'public',
     privatePaths: policy.project.private_paths ?? [],
     blocks,
+    packages: declaredPackages(policy),
+    ecosystems: policy.ecosystems ?? {},
   };
 }
 

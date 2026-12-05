@@ -43,12 +43,14 @@ const MILESTONE_KEYS = [
   'outcome',
   'done_when',
   'constraints',
+  'constraint_of',
   'contributions',
   'appetite_tokens',
   'deadline',
   'check',
   'check_results',
   'reason',
+  'package',
 ];
 
 /**
@@ -71,17 +73,28 @@ export const DECISION_ANSWER_KEYS = [
  * `owner`, who is accountable for it; without one, that is the owner.
  */
 export const KEYS = /** @type {Record<string, string[]>} */ ({
-  work: [...COMMON_KEYS, 'project', 'owner', 'needs', 'claimed_by', 'reason', 'release'],
+  work: [
+    ...COMMON_KEYS,
+    'project',
+    'owner',
+    'needs',
+    'constraint_of',
+    'claimed_by',
+    'reason',
+    'release',
+    'package',
+  ],
   decision: [
     ...COMMON_KEYS,
     'project',
     'owner',
     'needs',
+    'constraint_of',
     'reason',
     'decider',
     ...DECISION_ANSWER_KEYS,
   ],
-  external: [...COMMON_KEYS, 'project', 'owner', 'needs', 'reason', 'waiting_on'],
+  external: [...COMMON_KEYS, 'project', 'owner', 'needs', 'constraint_of', 'reason', 'waiting_on'],
   project: [...COMMON_KEYS, 'owner', 'plan', ...SHAPING_KEYS, 'reason'],
   milestone: MILESTONE_KEYS,
 });
@@ -124,6 +137,7 @@ const OPTIONAL_LISTS = ['opened_from', 'touches', 'serial', 'credit'];
 /** Stored keys that hold a list, whatever the settings. */
 const LIST_KEYS = [
   'needs',
+  'constraint_of',
   'done_when',
   'constraints',
   'contributions',
@@ -253,6 +267,9 @@ export function fieldProblems(d, layout) {
   return problems;
 }
 
+/** Optional keys the item schema types as an integer, stored as text in the file. */
+const INTEGER_OPTIONAL_KEYS = ['estimate_tokens', 'tier_override', 'source_issue'];
+
 /** @param {unknown} v */
 const intOrSame = (v) => (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v);
 
@@ -280,13 +297,14 @@ export function toEntity(d, layout) {
   }
   if (d.decider !== undefined) e.decider = d.decider;
   if (kind === 'work' && d.release !== undefined) e.release = d.release;
+  if ((kind === 'work' || milestone) && d.package !== undefined) e.package = d.package;
   if (kind === 'decision') {
     for (const k of DECISION_ANSWER_KEYS) if (d[k] !== undefined) e[k] = d[k];
   }
   e.classification = d.classification ?? layout.defaultClassification;
   for (const k of layout.optionalKeys) {
     if (k === 'classification' || k === 'owner' || d[k] === undefined) continue;
-    e[k] = k === 'estimate_tokens' || k === 'tier_override' ? intOrSame(d[k]) : d[k];
+    e[k] = INTEGER_OPTIONAL_KEYS.includes(k) ? intOrSame(d[k]) : d[k];
   }
   for (const def of layout.fields) {
     if (d[def.name] !== undefined) e[def.name] = fieldValue(def, d[def.name]);

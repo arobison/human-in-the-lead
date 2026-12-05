@@ -20,10 +20,18 @@ import {
   findOrphans,
   unclaimItem,
 } from './claims.mjs';
-import { checkItems, findCollisions, unplacedWork } from './check.mjs';
+import {
+  checkItems,
+  findCollisions,
+  retiredConstraintLines,
+  unnumberedReleaseLinks,
+  unplacedWork,
+} from './check.mjs';
+import { mainMismatches } from './closing.mjs';
+import { descriptionWarnings } from './descriptions.mjs';
 import { feedbackProblem, feedbackRecordsIn } from '../../feedback/guard.mjs';
 import { LEVELS, checkTree, problemLines } from '../../guard/classification.mjs';
-import { writeStored } from './edit.mjs';
+import { versionOf, writeStored } from './edit.mjs';
 import {
   createExclusive,
   insidePath,
@@ -55,10 +63,13 @@ import { SHAPING_KEYS, betBy } from './projects.mjs';
 import {
   checkReleases,
   isPrerelease,
+  legacyReleaseWarnings,
   loadReleases,
   releaseEntity,
   releasedIn,
 } from './releases.mjs';
+import { checkPackages } from '../../release/packages.mjs';
+import { checkEcosystems } from '../../ecosystems/profiles.mjs';
 import { allocate, assertOrchestrator } from './ids.mjs';
 import { sharedIds } from './shared-ids.mjs';
 import { parseItem, renderItem, slugify } from './frontmatter.mjs';
@@ -74,6 +85,7 @@ import {
   renderLists,
   renderMilestonesView,
   replaceBetweenMarkers,
+  sizingWeight,
   viewBlocked,
   viewCriticalPath,
   viewDecisions,
@@ -91,6 +103,11 @@ import { CodedError } from '../../cli/errors.mjs';
  * @typedef {import('./tree.mjs').Entry} Entry
  * @typedef {import('./claims.mjs').ClaimedItem} ClaimedItem
  *
+ * @typedef {object} Consistency the main branch's commit trailers against its items (closing.mjs)
+ * @property {boolean} checked false when the checkout is not on the main branch
+ * @property {import('./closing.mjs').Mismatch[]} mismatches
+ * @property {{ kind: string, why: string }[]} skipped the kinds not checked, and why
+ *
  * @typedef {object} FilesExtras what the `hitld work` commands need beyond the interface
  * @property {() => Layout} layout
  * @property {() => string[]} warnings tracker.json names from before HITLD-82, still read
@@ -100,8 +117,10 @@ import { CodedError } from '../../cli/errors.mjs';
  *   against beyond this clone (store-counter, origin or local)
  * @property {() => ClaimedItem[]} claims claims read from branches
  * @property {(id: string, reason: string, branch?: string) => ReturnType<typeof unclaimItem>} unclaim
- * @property {(id: string, options?: { commit?: boolean }) => ReturnType<typeof closeItem>} close
- * @property {(options?: { branches?: boolean, inflight?: string[], terms?: import('../../guard/private-terms.mjs').Matcher[] }) => { problems: string[], files: number, warnings: string[] }} check
+ * @property {(id: string, options?: { commit?: boolean, report?: string }) => ReturnType<typeof closeItem>} close
+ * @property {(id: string, note: string, expectedVersion?: string) => { path: string, version: string }} appendNote append a
+ *   note to an entity's body, its front matter untouched (a later sighting of the cause it tracks)
+ * @property {(options?: { branches?: boolean, inflight?: string[], terms?: import('../../guard/private-terms.mjs').Matcher[], consistency?: boolean }) => { problems: string[], files: number, warnings: string[], consistency?: Consistency }} check
  * @property {(options?: { who?: string }) => Record<string, string>} renderViewTexts
  * @property {(options?: { outDir?: string, who?: string }) => { dir: string, written: string[], unchanged: string[] }} writeViews
  * @property {(options?: { tokens?: Map<string, number> }) => import('./views.mjs').MilestoneGraph} milestoneGraph
@@ -111,7 +130,7 @@ import { CodedError } from '../../cli/errors.mjs';
  *   committed state changes, oldest first, from one read of the work directory's history
  * @property {(options?: { only?: string, dryRun?: boolean, commit?: boolean, migrations?: readonly import('./migrate.mjs').Migration[] }) => ReturnType<typeof migrateTracker>} migrate
  *   apply the registered format migrations to every file (idempotent; dryRun shows the diff)
- * @property {() => Entry[]} releases the release records
+ * @property {() => import('./releases.mjs').Entry[]} releases the release records
  * @property {(ids: string[]) => Set<string>} authorRoles the roles that wrote the named items
  * @typedef {TrackerAdapter & FilesExtras} FilesTracker
  */
@@ -151,7 +170,7 @@ const letter = (i) => String.fromCharCode(65 + i);
  * recorded in the front matter.
  * @param {Record<string, any>} d @returns {string}
  */
-function decisionBody(d) {
+export function decisionBody(d) {
   const out = ['', '## Question', ''];
   if (d.question) out.push(String(d.question), '');
   if (d.context) out.push(String(d.context), '');
@@ -189,6 +208,80 @@ function decisionBody(d) {
   return out.join('\n');
 }
 
+/**
+ * A new entity's file, from its draft, as createEntity writes it before its ID is given: the
+ * stored front matter and the body. Pure: the checks on the draft and the ID are createEntity's.
+ * A merge checks a decision a branch adds against the file this writes from the decision's ask
+ * record (HITLD-871).
+ * @param {Record<string, any>} draft @param {Layout} layout @param {string} created YYYY-MM-DD
+ * @returns {{ data: Record<string, unknown>, body: string }}
+ */
+export function draftStored(draft, layout, created) {
+  const kind = String(draft.kind ?? 'work');
+  const isMilestone = MILESTONE_KINDS.includes(kind);
+  const state = String(draft.state ?? (isMilestone ? 'proposed' : 'planned'));
+  /** @type {Record<string, unknown>} */
+  const fields = {
+    title: String(draft.title).trim(),
+    kind,
+    state,
+    parent: draft.parent,
+    needs: isMilestone ? undefined : list(draft.needs),
+    constraints: isMilestone ? list(draft.constraints ?? draft.needs) : undefined,
+    constraint_of: list(draft.constraint_of),
+    outcome: isMilestone ? draft.outcome : undefined,
+    appetite_tokens:
+      isMilestone || kind === 'project' ? (draft.appetite_tokens ?? undefined) : undefined,
+    waiting_on: kind === 'external' ? draft.waiting_on : undefined,
+    decider: kind === 'decision' ? (draft.decider ?? 'owner') : undefined,
+    // Without an owner key, the owner is accountable: the default is not written.
+    owner: draft.owner,
+    plan: kind === 'project' ? draft.plan : undefined,
+    created,
+  };
+  if (kind === 'project') {
+    for (const k of SHAPING_KEYS) if (draft[k] !== undefined) fields[k] = draft[k];
+  }
+  for (const k of layout.optionalKeys) if (draft[k] !== undefined) fields[k] = draft[k];
+  for (const f of layout.fields) if (draft[f.name] !== undefined) fields[f.name] = draft[f.name];
+  const { stored: data, unsupported } = toStored(
+    Object.fromEntries(
+      Object.entries(fields).filter(
+        ([, v]) => v !== undefined && !(Array.isArray(v) && v.length === 0),
+      ),
+    ),
+    kind,
+    layout,
+  );
+  if (unsupported.length) {
+    throw new Error(
+      `this tracker's file format has no key for ${unsupported.join(', ')} on a ${kind}`,
+    );
+  }
+  const body =
+    typeof draft.body === 'string'
+      ? draft.body
+      : kind === 'decision' && draft.question
+        ? decisionBody(draft)
+        : BODY[kind];
+  return { data, body };
+}
+
+/**
+ * What a state change writes on an item's file (transition): the state, the reason a drop gives
+ * (any other change clears it), and, back to planned, no claimant. The checks are transition's.
+ * @param {string} kind @param {string} to @param {string | null | undefined} reason
+ * @returns {Record<string, unknown>}
+ */
+export function transitionChanges(kind, to, reason) {
+  /** @type {Record<string, unknown>} */
+  const changes = { state: to };
+  if (to === 'dropped') changes.reason = String(reason).trim();
+  else changes.reason = null;
+  if (to === 'planned' && kind === 'work') changes.claimed_by = null;
+  return changes;
+}
+
 /** Today as YYYY-MM-DD in local time. */
 const today = () => new Date().toLocaleDateString('sv');
 
@@ -221,6 +314,8 @@ export function openTracker({
     );
   }
   const layout = resolveLayout(loaded.config, policy);
+  // Every open item on a path weighs its sizing estimate, as the ready queue weighs it (HITLD-995).
+  const weightOf = () => sizingWeight(policy, { workDir: layout.workDir });
   // The paths from settings must stay inside the repository, through no symbolic link.
   for (const rel of [
     layout.workDir,
@@ -289,7 +384,8 @@ export function openTracker({
    * @param {Map<string, number>} [tokens] tokens spent per item, from the ledger
    */
   const derivedOf = (ctx, it, tokens) => {
-    const d = /** @type {Record<string, unknown>} */ (it.data ?? {});
+    // The constraints are derived from the items (HITLD-767), not read from the file alone.
+    const d = ctx.g.milestoneData(/** @type {any} */ (it));
     return milestoneDerived(d, {
       get: (id) => ctx.g.get(id)?.data,
       authorRoles: milestoneRoles(ctx, it),
@@ -315,6 +411,7 @@ export function openTracker({
    */
   const graphOf = (ctx, tokens) =>
     milestoneGraph(ctx.g, {
+      weight: weightOf(),
       checkOf: (m) => {
         const d = /** @type {Record<string, unknown>} */ (m.data);
         if (passingCheck(readMilestone(d), milestoneRoles(ctx, m))) return 'passed';
@@ -341,7 +438,10 @@ export function openTracker({
    */
   function entityOf(it, ctx = contextOf()) {
     const d = /** @type {Record<string, unknown>} */ (it.data ?? {});
-    const { schema_version: _, ...entity } = toEntity(d, layout);
+    const keys = MILESTONE_KINDS.includes(String(d.kind))
+      ? ctx.g.milestoneData(/** @type {any} */ (it))
+      : d;
+    const { schema_version: _, ...entity } = toEntity(keys, layout);
     for (const k of NATIVE_EXTRAS) if (d[k] !== undefined) entity[k] = d[k];
     const id = String(d.id);
     if (MILESTONE_KINDS.includes(String(d.kind))) Object.assign(entity, derivedOf(ctx, it));
@@ -544,11 +644,7 @@ export function openTracker({
           );
         }
       }
-      /** @type {Record<string, unknown>} */
-      const changes = { state: to };
-      if (to === 'dropped') changes.reason = String(reason).trim();
-      else changes.reason = null;
-      if (to === 'planned' && kind === 'work') changes.claimed_by = null;
+      const changes = transitionChanges(kind, to, reason);
       void via; // the file records the state; the commit that carries it is the caller's
       return rewrite(it, changes);
     },
@@ -585,7 +681,8 @@ export function openTracker({
       }
     },
 
-    claim: (id, claimant, branch) => claimItem(root, layout, id, claimant, { branch }),
+    claim: (id, claimant, branch, budgetTokens) =>
+      claimItem(root, layout, id, claimant, { branch, budgetTokens, env }),
 
     history(id) {
       const it = mustFind(id);
@@ -668,50 +765,14 @@ export function openTracker({
           `this tracker's files are all ${layout.defaultClassification} (tracker.json has no classification in optional_keys), so an item classified ${String(draft.classification)} cannot be written here`,
         );
       }
-      /** @type {Record<string, unknown>} */
-      const fields = {
-        title: String(draft.title).trim(),
-        kind,
-        state,
-        parent: draft.parent,
-        needs: isMilestone ? undefined : list(draft.needs),
-        constraints: isMilestone ? list(draft.constraints ?? draft.needs) : undefined,
-        outcome: isMilestone ? draft.outcome : undefined,
-        appetite_tokens:
-          isMilestone || kind === 'project' ? (draft.appetite_tokens ?? undefined) : undefined,
-        waiting_on: kind === 'external' ? draft.waiting_on : undefined,
-        decider: kind === 'decision' ? (draft.decider ?? 'owner') : undefined,
-        // Without an owner key, the owner is accountable: the default is not written.
-        owner: draft.owner,
-        plan: kind === 'project' ? draft.plan : undefined,
-        created: today(),
-      };
-      if (kind === 'project') {
-        for (const k of SHAPING_KEYS) if (draft[k] !== undefined) fields[k] = draft[k];
-      }
-      for (const k of layout.optionalKeys) if (draft[k] !== undefined) fields[k] = draft[k];
-      for (const f of layout.fields)
-        if (draft[f.name] !== undefined) fields[f.name] = draft[f.name];
-      const { stored: data, unsupported } = toStored(
-        Object.fromEntries(
-          Object.entries(fields).filter(
-            ([, v]) => v !== undefined && !(Array.isArray(v) && v.length === 0),
-          ),
-        ),
-        kind,
-        layout,
-      );
-      if (unsupported.length) {
+      // A link the files cannot hold is refused, not dropped: dropped, the item would lose the
+      // trace to what it came from without anyone being told (HITLD-160).
+      if (list(draft.opened_from).length && !layout.optionalKeys.includes('opened_from')) {
         throw new Error(
-          `this tracker's file format has no key for ${unsupported.join(', ')} on a ${kind}`,
+          `this tracker's file format has no "opened_from" link (turn on opened_from in tracker.json optional_keys), so an item opened from ${list(draft.opened_from).join(', ')} cannot be written here`,
         );
       }
-      const body =
-        typeof draft.body === 'string'
-          ? draft.body
-          : kind === 'decision' && draft.question
-            ? decisionBody(draft)
-            : BODY[kind];
+      const { data, body } = draftStored(draft, layout, today());
       const slug = slugify(String(draft.title));
       const folder = layout.folders[FOLDER_GROUP[/** @type {keyof typeof FOLDER_GROUP} */ (kind)]];
       const before = checkItems(read(), layout, { root });
@@ -751,6 +812,44 @@ export function openTracker({
     /** Claims read from branches. */
     claims,
 
+    /**
+     * Append a note to an entity's body (HITLD-387: a later sighting of the cause it tracks),
+     * leaving its front matter and the rest of its text as they are.
+     * Like creating one, it is the orchestrator's and the chief of staff's, on the main branch.
+     * `expectedVersion` refuses a write over a change not seen (two appends at once); an item an
+     * executor has claimed (in progress with claimed_by, or claimed on a branch) is refused, since
+     * its branch owns the file until it closes.
+     * @param {string} id @param {string} note Markdown, starting with its own heading
+     * @param {string} [expectedVersion] the version the caller read
+     * @returns {{ path: string, version: string }}
+     */
+    appendNote(id, note, expectedVersion) {
+      assertOrchestrator(root, layout, env);
+      const it = mustFind(id);
+      if (expectedVersion !== undefined && it.version !== expectedVersion) {
+        throw new CodedError(
+          'item-changed',
+          `${id} changed since it was read (version ${it.version}, expected ${expectedVersion}); read it again`,
+        );
+      }
+      // A claimed_by key counts only while the item is in progress: one left behind on an item that
+      // went back to proposed or planned by hand, or on a done one, claims nothing.
+      const inProgress = it.data?.state === 'in-progress' ? it.data?.claimed_by : undefined;
+      const claim = inProgress ?? claims().find((c) => c.id === id)?.claims[0]?.claimant;
+      if (claim) {
+        throw new CodedError(
+          'item-claimed',
+          `${id} is claimed (${String(claim)}): its branch owns the file until it closes; add the evidence after it closes, or tell the orchestrator`,
+        );
+      }
+      const full = insidePath(root, it.path);
+      const text = `${readNoFollow(full).replace(/\s*$/, '')}\n\n${note.replace(/\s*$/, '')}\n`;
+      const parsed = parseItem(text);
+      if (parsed.data?.id !== id) throw new Error(`not changed: ${id} would not read back`);
+      writeNoFollow(full, text);
+      return { path: it.path, version: versionOf(text) };
+    },
+
     /** Give up an abandoned claim on the main branch, with the reason. */
     unclaim: (
       /** @type {string} */ id,
@@ -759,23 +858,32 @@ export function openTracker({
     ) => unclaimItem(root, layout, id, reason, { branch }),
 
     /** Set an item to done in the working tree and commit the file. */
-    close: (/** @type {string} */ id, /** @type {{ commit?: boolean } | undefined} */ options) =>
-      closeItem(root, layout, id, options),
+    close: (
+      /** @type {string} */ id,
+      /** @type {{ commit?: boolean, report?: string } | undefined} */ options,
+    ) => closeItem(root, layout, id, { ...options, env }),
 
     /**
      * The batch check. `branches` adds ID collisions across every worktree and branch and
      * double claims; `inflight` (dispatch IDs from the ledger) adds the orphaned-claim check;
      * `terms` (from the private store) adds the private term rule to the classification check.
-     * `warnings` names each open work item under no milestone (a warning, not a problem).
-     * @param {{ branches?: boolean, inflight?: string[], terms?: import('../../guard/private-terms.mjs').Matcher[] }} [options]
+     * `warnings` names each open work item under no milestone and each milestone that still holds
+     * the retired `constraints` line, and release records from before packages while no package
+     * is declared (warnings, not problems).
+     * `consistency` adds, on the main branch only, the mismatches between main's commit trailers
+     * and its items (closing.mjs), as warnings and under `consistency`.
+     * @param {{ branches?: boolean, inflight?: string[], terms?: import('../../guard/private-terms.mjs').Matcher[], consistency?: boolean }} [options]
      */
-    check({ branches = false, inflight, terms } = {}) {
+    check({ branches = false, inflight, terms, consistency = false } = {}) {
       const items = read();
       const onMain = currentBranch(root) === layout.mainBranch;
       const g = buildGraph(items);
+      const records = releases();
       const problems = [
         ...checkItems(items, layout, { root, onMain, authorRoles }),
-        ...checkReleases(releases(), layout, (id) => g.get(id)?.data),
+        ...checkPackages(layout.packages ?? [], { root }),
+        ...checkEcosystems(layout.ecosystems, undefined, { root }),
+        ...checkReleases(records, layout, (id) => g.get(id)?.data),
         ...pendingMigrationProblems(root, layout),
       ];
       problems.push(...feedbackRecordsIn(root).map(feedbackProblem));
@@ -817,7 +925,32 @@ export function openTracker({
         }
         if (inflight) problems.push(...findOrphans(found, inflight));
       }
-      return { problems, files: items.length, warnings: unplacedWork(items) };
+      const warnings = [
+        ...unplacedWork(items),
+        ...unnumberedReleaseLinks(items, weightOf()),
+        ...descriptionWarnings(items),
+        ...retiredConstraintLines(items),
+        ...legacyReleaseWarnings(records, layout),
+      ];
+      if (!consistency) return { problems, files: items.length, warnings };
+      /** @type {Consistency} */
+      const found = onMain
+        ? {
+            checked: true,
+            ...mainMismatches(root, layout, `refs/heads/${layout.mainBranch}`, items),
+          }
+        : {
+            checked: false,
+            mismatches: [],
+            skipped: [
+              {
+                kind: 'all',
+                why: `this checkout is not on ${layout.mainBranch}; the trailers on ${layout.mainBranch} are checked there`,
+              },
+            ],
+          };
+      warnings.push(...found.mismatches.map((m) => `${m.path}: ${m.why}`));
+      return { problems, files: items.length, warnings, consistency: found };
     },
 
     releases,
@@ -836,10 +969,10 @@ export function openTracker({
         blocked: viewBlocked(g),
         decisions: viewDecisions(g, who),
         projects: viewProjects(g),
-        'critical-path': viewCriticalPath(g),
+        'critical-path': viewCriticalPath(g, 5, weightOf()),
         milestones: viewMilestones(g, (m) => derivedOf(ctx, m)),
         unreleased: viewUnreleased(g, ctx.released),
-        lists: renderLists(g),
+        lists: renderLists(g, { level: 2 }),
         'items-graph': mermaidItems(g),
         'projects-graph': mermaidProjects(g),
         'milestones-graph': mermaidMilestones(graphOf(ctx)),

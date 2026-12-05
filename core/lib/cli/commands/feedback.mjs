@@ -16,9 +16,8 @@ import {
   readRecords,
   recordFeedback,
 } from '../../feedback/record.mjs';
-import { renderIssueBody } from '../../feedback/render.mjs';
 import { SOURCES, routeFeedback } from '../../feedback/route.mjs';
-import { answerPublication, pending, recordDraft } from '../../feedback/publish.mjs';
+import { answerPublication, pending, recordDraft, renderView } from '../../feedback/publish.mjs';
 import { ghFiler } from '../../feedback/filer.mjs';
 import { GateRefusal, approvalRefusal } from '../../sendgate/gate.mjs';
 import { CodedError } from '../errors.mjs';
@@ -28,7 +27,7 @@ const STORE = {
   name: 'store',
   type: 'string',
   description:
-    "The private store directory. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead. Refused if it is inside the repository or a worktree",
+    "The private store directory. Default: the project's, from policy.json (project.id) under $XDG_DATA_HOME/human-in-the-lead, else %LOCALAPPDATA%\\human-in-the-lead on Windows and ~/.local/share/human-in-the-lead elsewhere. Refused if it is inside the repository or a worktree",
 };
 
 /**
@@ -214,7 +213,7 @@ export function makeCommands({ makeFiler }) {
     {
       name: 'feedback render',
       summary:
-        "Print a record's issue body under the headings of the issue forms (HITLd version, Harness, Loop, What happened, What you expected, Evidence)",
+        "Print a record's issue under the headings of the issue forms (HITLd version, Harness, Loop, What happened, What you expected, Evidence): once it has a public draft, the issue as it will be filed (title, labels, body); otherwise, or with --record, the private record. `shows` says which",
       built_by: 'feedback',
       args: [
         {
@@ -224,17 +223,25 @@ export function makeCommands({ makeFiler }) {
           required: true,
           description: 'The record, such as FB-3',
         },
+        {
+          name: 'record',
+          type: 'boolean',
+          description:
+            "Show the private record (the person's own words), not the draft that will be filed",
+        },
         STORE,
       ],
       run: (input, ctx) => {
         const store = openPrivate(input, ctx);
         const record = readRecord(store, String(input.id));
+        const view = renderView(record, { record: input.record === true });
         return {
           ok: true,
           id: record.id,
           kind: record.kind,
-          classification: record.classification,
-          body: renderIssueBody(record),
+          state: record.state,
+          classification: view.shows === 'draft' ? 'public' : record.classification,
+          ...view,
         };
       },
     },
@@ -371,7 +378,9 @@ export function makeCommands({ makeFiler }) {
             state: r.record.state,
             filed: r.filed,
             ...(r.record.url ? { url: r.record.url } : {}),
-            ...(r.issue ? { issue: r.issue } : {}),
+            ...('issue' in r && r.issue ? { issue: r.issue } : {}),
+            ...(r.list_found === undefined ? {} : { list_found: r.list_found }),
+            ...(r.warnings?.length ? { warnings: r.warnings } : {}),
           };
         } catch (e) {
           if (e instanceof GateRefusal) return { ok: false, error: e.code, message: e.message };

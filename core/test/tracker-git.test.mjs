@@ -118,13 +118,16 @@ test('update refuses a stale version, an unsupported field and a change that wou
   assert.notEqual(v1, v2);
   assert.equal(t.get('W-4').title, 'Second step, renamed');
   assert.throws(() => t.update('W-4', { title: 'Again' }, v1), /changed since it was read/);
-  assert.throws(() => t.update('W-4', { touches: ['x'] }, v2), /no key for touches/);
+  assert.throws(() => t.update('W-4', { area: 'x' }, v2), /no key for area/);
   assert.throws(() => t.update('W-4', { priority: 'high' }, v2), /no key for priority/);
   assert.throws(() => t.update('W-4', { kind: 'decision' }, v2), /kind cannot be changed/);
   assert.throws(() => t.update('W-4', { parent: 'W-99' }, v2), /project W-99 doesn't exist/);
   assert.throws(() => t.update('W-4', { state: 'Wip' }, v2), /state "Wip" isn't one of/);
-  t.update('W-4', { needs: null }, v2);
+  const v3 = t.update('W-4', { needs: null }, v2);
   assert.equal(t.get('W-4').needs, undefined);
+  // touches is on by default (HITLD-286), so a fresh tracker writes it.
+  t.update('W-4', { touches: ['src/**'] }, String(v3));
+  assert.deepEqual(t.get('W-4').touches, ['src/**']);
   assert.equal(
     readFileSync(join(root, 'work/items/W-4-second-step.md'), 'utf8').includes('needs'),
     false,
@@ -734,6 +737,21 @@ test('views are written to the views directory, only changed files are rewritten
   assert.equal(git(root, 'status', '--porcelain'), status);
 });
 
+test('the lists view never skips a heading level (markdownlint MD001)', () => {
+  const root = makeRepo();
+  const t = open(root);
+  const { dir } = t.writeViews();
+  const levels = readFileSync(join(dir, 'lists.md'), 'utf8')
+    .split('\n')
+    .flatMap((line) => (/^#+ /.test(line) ? [line.indexOf(' ')] : []));
+  assert.equal(levels[0], 1, 'the view opens with a level-1 heading');
+  assert.ok(levels.length > 1, 'the fixture has a project under the title');
+  levels.forEach((level, i) => {
+    if (i)
+      assert.ok(level <= levels[i - 1] + 1, `heading ${i} jumps from ${levels[i - 1]} to ${level}`);
+  });
+});
+
 test('views regenerate the lists between the README markers when tracker.json names the file', () => {
   const root = makeRepo({
     files: {
@@ -791,14 +809,36 @@ test('hitld work check, query, show and views run from the repository', async ()
   settings(root);
   const check = await hitld(['work', 'check'], root);
   assert.equal(check.code, 0);
-  // The fixture's open work items are under no milestone: a warning each, and still ok.
+  // The fixture's open work items are under no milestone: a warning each, and still ok. It has no
+  // private store, so no term list either, and says so (HITLD-187).
+  assert.match(check.json.warnings[0], /^the private term list was not checked: /);
   assert.deepEqual(check.json, {
     ok: true,
     files: 6,
     problems: [],
     warnings: [
+      check.json.warnings[0],
       'work/items/W-4-second-step.md: W-4 is open and under no milestone; make it a constraint of the milestone clause it serves',
       'work/items/W-5-third-step.md: W-5 is open and under no milestone; make it a constraint of the milestone clause it serves',
+      // The fixture's bodies are stubs, so the description check (HITLD-75) warns on each open
+      // entity, and the check still passes.
+      'work/projects/W-2-the-project.md: W-2 description (missing-summary): no Summary: say the problem, in the user’s terms, and the outcome',
+      'work/items/W-4-second-step.md: W-4 description (missing-why): no Why: say what the outcome is and who it serves',
+      'work/items/W-4-second-step.md: W-4 description (missing-done-when): no Done when: write the exit condition as checks a reader can run',
+      'work/items/W-5-third-step.md: W-5 description (missing-why): no Why: say what the outcome is and who it serves',
+      'work/items/W-5-third-step.md: W-5 description (missing-done-when): no Done when: write the exit condition as checks a reader can run',
+      'work/milestones/W-1-goal.md: W-1 description (missing-outcome): no outcome: one sentence, the state for users',
+      'work/milestones/W-1-goal.md: W-1 description (missing-clauses): no done-when clauses',
+      'work/milestones/W-1-goal.md: W-1 description (missing-check): no check: demo, integration-test or study, and what it runs',
+    ],
+    // On main: the trailers checked against the items (tracker-closing.test.mjs). No commit names
+    // an item yet, so done items are not checked.
+    mismatches: [],
+    mismatches_skipped: [
+      {
+        kind: 'done-without-commit',
+        why: 'no commit on main names an item in a Work-Item, Closes or Refs trailer yet, so no done item could have one',
+      },
     ],
     summary: '6 files, no problems',
   });
@@ -901,6 +941,44 @@ test('hitld work new, claim, close, claims and unclaim walk the lifecycle', asyn
   assert.equal(parsed.json.commit, null);
 });
 
+test('hitld work close changes only the state line, leaving keys in a non-canonical order where they are (HITLD-261)', async () => {
+  // claimed_by sits above project and needs, not in the canonical order, and a list is a block list.
+  const before = [
+    '---',
+    'id: W-4',
+    'title: Second step',
+    'kind: work',
+    'state: in-progress',
+    'claimed_by: D-9',
+    'created: 2026-01-02',
+    'needs:',
+    '  - W-3',
+    'project: W-2',
+    '---',
+    '',
+    '## Why',
+    '',
+    'A reason.',
+    '',
+  ].join('\n');
+  const root = makeRepo({ files: { 'work/items/W-4-second-step.md': before } });
+  settings(root);
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'settings');
+  git(root, 'checkout', '-q', '-b', 'exec/w-4');
+  const closed = await hitld(['work', 'close', 'W-4', '--no-commit'], root);
+  assert.equal(closed.code, 0, closed.out);
+  assert.equal(closed.json.commit, null);
+  const after = readFileSync(join(root, 'work/items/W-4-second-step.md'), 'utf8');
+  assert.equal(after, before.replace('state: in-progress', 'state: done'));
+  assert.equal(
+    git(root, 'diff', '--numstat').trim(),
+    '1\t1\twork/items/W-4-second-step.md',
+    'the closing diff is the one state line',
+  );
+  assert.equal(open(root).get('W-4').state, 'done');
+});
+
 test('--repo and --config read a tracker with its settings kept outside it, writing nothing there', async () => {
   const root = makeRepo();
   const cfg = tempDir('hitld-cfg-');
@@ -928,6 +1006,101 @@ test('--repo and --config read a tracker with its settings kept outside it, writ
   assert.match(missing.json.message, /policy\.json/);
 });
 
+test('work ref names each item by its title, with a link to its file on main or on the branch that holds it (HITLD-807)', async () => {
+  const root = makeRepo();
+  settings(root);
+  commitAll(root, 'settings');
+  git(root, 'remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+  git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  // W-7 is on a pushed pull request branch only; the checkout on main holds it in its working
+  // tree, as `work publish` leaves it.
+  git(root, 'checkout', '-q', '-b', 'tracker/add-w-7');
+  const w7 = itemText({ id: 'W-7', title: 'A new step', kind: 'work', state: 'planned' });
+  put(root, { 'work/items/W-7-a-new-step.md': w7 });
+  commitAll(root, 'add W-7');
+  git(root, 'update-ref', 'refs/remotes/origin/tracker/add-w-7', 'HEAD');
+  git(root, 'checkout', '-q', 'main');
+  put(root, { 'work/items/W-7-a-new-step.md': w7 });
+  // W-8 is on no branch at all yet.
+  put(root, {
+    'work/items/W-8-not-yet.md': itemText({
+      id: 'W-8',
+      title: 'Not yet filed',
+      kind: 'work',
+      state: 'planned',
+    }),
+  });
+
+  const r = await hitld(['work', 'ref', 'W-4,W-7, W-8,W-4'], root);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.json.lines, [
+    'W-4: Second step (https://github.com/acme/widgets/blob/main/work/items/W-4-second-step.md)',
+    'W-7: A new step (https://github.com/acme/widgets/blob/tracker/add-w-7/work/items/W-7-a-new-step.md)',
+    'W-8: Not yet filed (work/items/W-8-not-yet.md, on no branch yet)',
+  ]);
+  assert.equal(r.json.text, r.json.lines.join('\n'));
+  assert.deepEqual(
+    r.json.refs.map((/** @type {any} */ x) => [x.id, x.branch, x.on_main, x.pushed]),
+    [
+      ['W-4', 'main', true, true],
+      ['W-7', 'tracker/add-w-7', false, true],
+      ['W-8', null, false, false],
+    ],
+  );
+
+  // A branch this checkout published is found by `work publish`'s own record of it.
+  const w10 = itemText({ id: 'W-10', title: 'Published', kind: 'work', state: 'planned' });
+  git(root, 'checkout', '-q', '-b', 'tracker/add-w-10');
+  put(root, { 'work/items/W-10-published.md': w10 });
+  git(root, 'add', 'work/items/W-10-published.md');
+  git(root, 'commit', '-q', '-m', 'add W-10');
+  const published = git(root, 'rev-parse', 'HEAD').trim();
+  git(root, 'checkout', '-q', 'main');
+  git(root, 'branch', '-q', '-D', 'tracker/add-w-10');
+  git(root, 'update-ref', 'refs/hitld/published/tracker/add-w-10', published);
+  put(root, { 'work/items/W-10-published.md': w10 });
+  assert.deepEqual((await hitld(['work', 'ref', 'W-10'], root)).json.lines, [
+    'W-10: Published (https://github.com/acme/widgets/blob/tracker/add-w-10/work/items/W-10-published.md)',
+  ]);
+
+  // Once W-7 reaches main, its link moves there.
+  git(root, 'add', 'work/items/W-7-a-new-step.md');
+  git(root, 'commit', '-q', '-m', 'merge W-7');
+  git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  const merged = await hitld(['work', 'ref', 'W-7'], root);
+  assert.deepEqual(merged.json.lines, [
+    'W-7: A new step (https://github.com/acme/widgets/blob/main/work/items/W-7-a-new-step.md)',
+  ]);
+
+  // A branch of the checkout's own that is not pushed gets no link: it would lead nowhere.
+  git(root, 'checkout', '-q', '-b', 'mine');
+  put(root, {
+    'work/items/W-9-local.md': itemText({
+      id: 'W-9',
+      title: 'Local',
+      kind: 'work',
+      state: 'planned',
+    }),
+  });
+  commitAll(root, 'add W-9');
+  const local = await hitld(['work', 'ref', 'W-9'], root);
+  assert.deepEqual(local.json.lines, ['W-9: Local (work/items/W-9-local.md on mine, not pushed)']);
+  assert.equal(local.json.refs[0].link, null);
+
+  // An ID the tracker does not hold refuses, naming every one.
+  const unknown = await hitld(['work', 'ref', 'W-4,W-98,W-99'], root);
+  assert.equal(unknown.code, 1);
+  assert.equal(unknown.json.error, 'not-found');
+  assert.match(unknown.json.message, /W-98, W-99/);
+
+  // A remote that is not on github.com gives no link, and says why.
+  git(root, 'remote', 'set-url', 'origin', 'https://git.example.invalid/acme/widgets.git');
+  const elsewhere = await hitld(['work', 'ref', 'W-4'], root);
+  assert.deepEqual(elsewhere.json.lines, [
+    'W-4: Second step (work/items/W-4-second-step.md; the remote origin is not on github.com)',
+  ]);
+});
+
 test('every command this piece owns is built', async () => {
   const { COMMANDS } = await import('../lib/cli/table.mjs');
   const mine = COMMANDS.filter((c) => c.built_by === 'a');
@@ -936,6 +1109,7 @@ test('every command this piece owns is built', async () => {
     [
       'work new',
       'work show',
+      'work ref',
       'work query',
       'work claim',
       'work unclaim',

@@ -54,6 +54,43 @@
           "description": "In owner mode, the owner's decision that delegated merging, without asking, the pull requests that change nothing under merge.owner_paths or in merge.owner_areas. With it, such a pull request's squash commit carries the owner's Signed-off-by (the one their latest approval gave) and a Delegated-by trailer naming this decision; with no sign-off of theirs known yet, it waits for the owner. Without it, such a pull request merges with no sign-off, as in queue mode.",
           "$ref": "common#/$defs/id"
         },
+        "delegated_approvals": {
+          "description": "In owner mode, the owner's decisions that let the chief of staff approve presented pull requests in their place (HITLD-872), each a scoped unlock the owner sets: the areas it covers and the last day it holds. The chief of staff gives such an approval with hitld merge approve --delegated-by <decision>, only with an independent read-only reviewer's verdict of approve (--reviewed-by, --review-verdict), the reviewer being neither the agent that built the branch nor the one approving it; without one, it asks the owner. A pull request falls under it only when every file it changes is in one of its areas and under one of its subareas, and none is a guard, policy, rights, skill or design-rule file, which no entry can cover. Its squash keeps the owner's Signed-off-by as their standing certification of origin (HITLD-1095) and adds Approved-by: chief-of-staff, Delegated-by naming the decision and Reviewed-by naming the reviewer; it is recorded with the chief of staff as decider and counts in none of the owner's approval figures (HITLD-1096). With none, every presented pull request waits for the owner's own yes.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "description": "The owner's decision that delegated it, the Delegated-by trailer's value.",
+                "$ref": "common#/$defs/id"
+              },
+              "areas": {
+                "description": "The areas (policy rights.areas, or \"unassigned\") whose changes it covers.",
+                "type": "array",
+                "items": { "$ref": "common#/$defs/name" },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "subareas": {
+                "description": "The folders or globs it may clear (HITLD-1143), for example [\"core/lib/report/**\", \"evals/README.md\", \"work/items/*.md\"]: a pull request falls under it only when every file it changes, a renamed file under its old and its new name, is under one of them. Each covers what it matches (a folder, a file or a glob) and everything under that; a built plugin's copy counts only when a glob takes it in (\"**/core/lib/report\"). A path under none is refused, so a new file the owner did not name waits for them. .gitattributes and evals/scenarios/** are covered only by a subarea that names them. The fixed never-delegated files stay refused whatever it names. Each is a path inside the repository: not empty, not starting with /, and with no .. segment. An entry without subareas clears no file.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!/)(?!(?:.*/)?\\.\\.(?:/|$))(?=.*\\S).+$"
+                },
+                "uniqueItems": true
+              },
+              "until": {
+                "description": "The last day it holds, YYYY-MM-DD in UTC; from the day after, the chief of staff asks the owner again.",
+                "type": "string",
+                "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+              }
+            },
+            "required": ["decision", "areas", "until"],
+            "additionalProperties": false
+          },
+          "default": []
+        },
         "remote": {
           "description": "The git remote that is the GitHub repository; its URL names the repository.",
           "$ref": "common#/$defs/name",
@@ -63,7 +100,7 @@
       "additionalProperties": false
     },
     "owner_paths": {
-      "description": "In owner mode, limits what waits for the owner: a branch that changes a file under these globs waits; a branch that changes nothing here or in owner_areas goes through the queue as in queue mode (with merge.via pull-request, it is merged once its named checks pass). The globs are read in order and the last one a file matches decides; one that starts with \"!\" takes the files it matches back out, so [\"**\", \"!work/**\"] holds everything but the tracker. A file no glob matches does not wait. With this and owner_areas both empty, every branch waits.",
+      "description": "In owner mode, limits what waits for the owner: a branch that changes a file under these globs waits; a branch that changes nothing here or in owner_areas goes through the queue as in queue mode (with merge.via pull-request, it is merged once its named checks pass). The globs are read in order and the last one a file matches decides; one that starts with \"!\" takes the files it matches back out, so [\"**\", \"!work/**\"] holds everything but the tracker. An entry that names a folder holds everything under it: \"core/\" and \"core\" are read as \"core/**\" (a bare name also holds a file of that name), and \"work/*\" holds only the files directly in work/. A file no entry matches does not wait, and hitld check policy warns about an entry that matches no file in the repository. With this and owner_areas both empty, every branch waits.",
       "$ref": "common#/$defs/globs",
       "default": []
     },
@@ -168,6 +205,11 @@
       "minimum": 0,
       "maximum": 5,
       "default": 1
+    },
+    "require_private_list": {
+      "description": "Whether hitld merge refuses (private-list-invalid) when the private term list is not there to check every commit against, as in a session that has not pulled the private store. Off by default: the merge then checks the terms implied here (the store address in use, device names) and warns that the list was not checked, so a cloud session with the store address and no device key keeps merging. Turn it on where the store is always pulled before a merge.",
+      "type": "boolean",
+      "default": false
     }
   },
   "additionalProperties": false

@@ -34,10 +34,11 @@ needs: [APP-2]
 
 Install nothing yet. Describe your tracker to `hitld` in a scratch directory outside the repository, and compare. This changes no file in your project.
 
-1. **Get the tag** once, outside your project:
+1. **Get the release bundle** once, outside your project (see [Before any of them](README.md#before-any-of-them)):
 
    ```bash
-   git clone --branch v0.1.0-rc.1 --depth 1 https://github.com/arobison/human-in-the-lead.git
+   mkdir hitld-v0.1.0-rc.1
+   curl -fsSL https://github.com/arobison/human-in-the-lead/releases/download/v0.1.0-rc.1/human-in-the-lead-plugin-v0.1.0-rc.1.tgz | tar -xz -C hitld-v0.1.0-rc.1
    ```
 
 2. **Write the two settings files in a scratch directory.** `key` is your tracker ID key. `work_dir` is the folder that holds your item folders (default `work`); name `folders` too if yours are not `items`, `projects` and `milestones`:
@@ -71,7 +72,7 @@ Install nothing yet. Describe your tracker to `hitld` in a scratch directory out
      }
      ```
 
-     A declared field is kept when `hitld` rewrites a file, and `hitld work query --field effort_points=3` can match it. A key from the format's own list (for example `area` or `touches`) goes in `optional_keys` instead.
+     A declared field is kept when `hitld` rewrites a file, and `hitld work query --field effort_points=3` can match it. A key from the format's own list (for example `area` or `estimate_tokens`) goes in `optional_keys` instead; the check says so (`turn it on in .human-in-the-lead/tracker.json optional_keys`). `touches`, `tier_override` and `source_issue` are always on.
    - Files in an older layout: `hitld work migrate --dry-run --config "$cfg"` lists the registered format migrations and the diff each would make. Nothing is written with `--dry-run`.
    - `0 files` when you have items: `work_dir` or `folders` is wrong.
    - Anything else that differs, with data that is plainly valid, is a bug in the backend. Report it (see [Giving feedback](../../README.md#giving-feedback)) and keep working with your scripts until it is fixed.

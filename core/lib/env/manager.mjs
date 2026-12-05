@@ -3,21 +3,28 @@
 // seam piece (h)'s dispatch planner uses.
 
 import { realPath } from './fsx.mjs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { envSettings } from './config.mjs';
+import { siblingEntry } from '../store/data-home.mjs';
 import { acquireLock, lockStatus, releaseLock } from './locks.mjs';
 import { leasePort, releasePort, startServer } from './ports.mjs';
 import { logEvent, readEvents, readRegistry } from './registry.mjs';
-import { secretReader, withoutSecrets } from './secrets.mjs';
+import { createRedactor, secretReader, withoutSecrets } from './secrets.mjs';
 import { execTask } from './tasks.mjs';
-import { adoptWorktree, createWorktree, releaseWorktree, runSetup } from './worktree.mjs';
+import {
+  adoptWorktree,
+  createWorktree,
+  discardFailedSetup,
+  releaseWorktree,
+  runSetup,
+} from './worktree.mjs';
 
 /**
  * The machine-wide directory for state shared by every project on this machine (the locks). It
  * sits beside the project stores; project IDs cannot start with an underscore, so it cannot clash.
  * @param {string} storeRoot a project's private store directory
  */
-export const machineRootFor = (storeRoot) => join(dirname(storeRoot), '_machine');
+export const machineRootFor = (storeRoot) => siblingEntry(storeRoot, '_machine');
 
 /** @param {string} p */
 function realpathOr(p) {
@@ -31,7 +38,10 @@ function realpathOr(p) {
 /**
  * @param {{ repoRoot: string, store: import('../store/store.mjs').PrivateStore,
  *   policy: Record<string, any>, env?: NodeJS.ProcessEnv, machineRoot?: string,
- *   secretReader?: import('./secrets.mjs').SecretReader }} options
+ *   secretReader?: import('./secrets.mjs').SecretReader,
+ *   capacity?: Record<string, number> }} options
+ *   capacity: the machine profile's capacity per resource (design 13.4); a resource with no
+ *   entry has capacity 1
  */
 export function openEnv(options) {
   const { repoRoot, store, policy } = options;
@@ -41,12 +51,33 @@ export function openEnv(options) {
   const locks = {
     machineRoot: options.machineRoot ?? machineRootFor(store.root),
     repoRoot: realpathOr(repoRoot),
+    capacity: options.capacity,
     log: (/** @type {string} */ kind, /** @type {Record<string, unknown>} */ data) =>
       logEvent(store, kind, data),
   };
   const read =
     options.secretReader ??
     secretReader({ provider: settings.secretProvider, projectId: policy.project.id, env });
+
+  /**
+   * Redacts the values of every secret policy declares (env.secret_tasks), for output that leaves
+   * the manager, such as a failed setup's (HITLD-934). Read only when called. A secret that cannot
+   * be read here is one no command could have been given, so it is skipped.
+   */
+  const declaredRedactor = () => {
+    /** @type {Record<string, string>} */
+    const values = {};
+    for (const name of new Set(settings.secretTasks.flatMap((t) => t.secrets))) {
+      try {
+        const v = read(name);
+        if (v) values[name] = v;
+      } catch {
+        // not readable here
+      }
+    }
+    const r = createRedactor(values);
+    return (/** @type {string} */ text) => r.redact(text);
+  };
 
   /** @param {string} resource */
   const checkSerial = (resource) => {
@@ -66,9 +97,15 @@ export function openEnv(options) {
       createWorktree(wt, r),
     adoptWorktree: (/** @type {Parameters<typeof adoptWorktree>[1]} */ r) => adoptWorktree(wt, r),
     runSetup: (/** @type {Parameters<typeof runSetup>[1]} */ r) =>
-      runSetup(wt, { env: withoutSecrets(env), ...r }),
+      runSetup(wt, { env: withoutSecrets(env), ...r, redact: () => declaredRedactor() }),
     releaseWorktree: (/** @type {Parameters<typeof releaseWorktree>[1]} */ r) =>
       releaseWorktree(wt, r),
+    /** A worktree whose setup failed: removed with the branch it made, and its port released. */
+    async discardFailedSetup(/** @type {{ holder: string }} */ r) {
+      const worktree = await discardFailedSetup(wt, { ...r, redact: () => declaredRedactor() });
+      if (worktree.discarded) await releasePort({ store }, { holder: r.holder });
+      return worktree;
+    },
 
     leasePort: (/** @type {{ holder: string }} */ r) =>
       leasePort({ store, range: settings.portRange }, r),
@@ -81,7 +118,7 @@ export function openEnv(options) {
       checkSerial(r.resource);
       return await acquireLock(locks, { ttlSeconds: settings.lockExpirySeconds, ...r });
     },
-    /** @param {Parameters<typeof releaseLock>[1]} r */
+    /** @param {Parameters<typeof releaseLock>[1]} r by name: for a process, by token, or forced */
     releaseLock(r) {
       checkSerial(r.resource);
       return releaseLock(locks, r);
@@ -110,16 +147,18 @@ export function openEnv(options) {
 
     /**
      * Release everything a holder has: its worktree, its port (stopping only a server the
-     * manager started), and any locks it holds.
+     * manager started), and any locks it holds. The locks go forced, whatever process holds them
+     * (a hung one too), and each forced removal of a live hold is logged as lock_forced: this is
+     * how the watchdog and the merge end a finished dispatch's holds.
      * @param {{ holder: string, result: 'merged' | 'abandoned' | 'failed', removeAdopted?: boolean }} r
      */
     async releaseHolder(r) {
       const worktree = await releaseWorktree(wt, r);
       const port = await releasePort({ store }, { holder: r.holder });
       const released = lockStatus(locks, settings.serialResources)
-        .filter((l) => l.held_by === r.holder)
+        .filter((l) => l.holders.some((h) => h.holder === r.holder))
         .map((l) => {
-          releaseLock(locks, { resource: l.resource, holder: r.holder });
+          releaseLock(locks, { resource: l.resource, holder: r.holder, force: true });
           return l.resource;
         });
       return { worktree, port, locks: released };

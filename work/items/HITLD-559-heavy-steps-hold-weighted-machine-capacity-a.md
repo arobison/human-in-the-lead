@@ -5,6 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-19
 project: HITLD-15
+constraint_of: [HITLD-567 c2]
 ---
 
 ## Why
@@ -31,3 +32,9 @@ Builds on HITLD-41 (resource capacities), HITLD-42 (load-aware admission) and HI
 
 The consumer's session reported timing measurements that shared an 8-core machine with test suites at a load average near 50, so the measurements proved nothing. Its orchestrator had to pass a hand-written rule ("wait for a one-minute load under 4") into every brief. This is the case this item exists for: heavy steps must be gated by measured load, not by a rule in a brief. A status call from the tool that makes the measurement (HITLD-609) would give HITLD the gate.
 
+
+GitHub issues 668 and 669 (feedback, 2026-11-25) ask for the same machine-wide quiet this item gates: a measurement holds the machine exclusively while heavy jobs from any project hold it shared, one status that every project reads, and work that needs a quiet machine told apart from ordinary heavy work so a strict load rule does not stall everything else. They belong with the benchmark gate here and with HITLD-983 and HITLD-1013; no new item. Replies are posted on both issues.
+
+GitHub issue 677 (2026-11-25): the dispatcher's count should also follow the merge queue's backlog; that hold is HITLD-1046's (derived from `merge.batch_max`). The merge gate's priority for machine capacity belongs with this item and HITLD-1011.
+
+GitHub issue 734 (2026-11-29, closed as a duplicate of 669) adds: the quiet-machine hold also blocks low-priority merge work that only needs a share of the machine. A hold set by policy should say which work passes it (merge work that takes a share) and which waits for the quiet machine.

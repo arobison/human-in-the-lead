@@ -139,16 +139,32 @@
         "name": "policy",
         "paths": [".human-in-the-lead/**"]
       }
+    ],
+    "preauthorized": [
+      {
+        "kind": "merge",
+        "decision": "HITLD-1104",
+        "allow": ["hitld merge"]
+      },
+      {
+        "kind": "store-sync",
+        "decision": "HITLD-1104",
+        "allow": ["hitld store pull", "hitld store push", "hitld store status"]
+      }
     ]
+  },
+  "orchestrator": {
+    "handover_context_share": 0.3,
+    "handover_after_completions": 8
   },
   "sweep": {
     "proposed_max_age": 30
   },
   "execution": {
     "max_executors": {
-      "value": 4,
+      "value": 8,
       "min": 1,
-      "max": 6
+      "max": 8
     }
   }
 }

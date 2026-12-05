@@ -1,10 +1,13 @@
 ---
 id: HITLD-74
-title: "Ledger event and dispatch IDs are unique by construction, and each writer appends to its own ledger file, so store sync never conflicts"
+title: Ledger event and dispatch IDs are unique by construction, and each writer appends to its own ledger file, so store sync never conflicts
 kind: work
-state: planned
+state: done
 created: 2026-11-14
 project: HITLD-15
+constraint_of: [HITLD-67 c1, HITLD-190 c1]
+claimed_by: D-40
+release_note: Ledger event and dispatch IDs are unique by construction (`D-` or `E-` and 16 characters of Crockford base32, time then random), and each writer appends to its own `ledger/<writer>.jsonl` in the private store, so two stores that both appended sync with no conflict. The single `ledger.jsonl` of before is still read, first, and never appended to; numbered IDs such as `D-1` to `D-38` keep their meaning. Ledger lines are schema version 3 and the ledger index layout version 2; `hitld ledger tail` reads through the index and adds `dispatch_numbers`, this machine's display numbers. Eval scenarios can pass on what an earlier step returned as `{{steps.<id>.<path>}}`. Until every machine runs this release, an older one can still append version-2 lines to `ledger.jsonl`, which sort first in the ledger.
 ---
 
 ## Done when
@@ -26,3 +29,7 @@ Related: HITLD-490 (the ledger is per project, with a person-level layer: HITLD-
 ## Affected by a decision (reconciliation, HITLD-578)
 
 The audit of 2026-11-19 found that an open design touches this item (HITLD-74): part of the ledger design: unique IDs, per-writer ledger files. The decisions since then are the ledger and no-run decisions (HITLD-484 to 490). The item stays `planned`; a builder reads those decisions first, and the item is reworded if they change what it builds.
+
+## Plan audit on 2026-11-20 (still valid as written)
+
+Checked against the ledger and no-run decisions (HITLD-484 to HITLD-490). This item already builds them: IDs unique by construction and one append-only file per writer (HITLD-489, which replaced HITLD-485), and the ledger kept per project in that project's own private store (HITLD-490). The trust-engine, pace, probe and answer-proof decisions do not change what it builds. No rewording.

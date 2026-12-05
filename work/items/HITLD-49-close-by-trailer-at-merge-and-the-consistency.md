@@ -2,9 +2,11 @@
 id: HITLD-49
 title: Close by trailer at merge, and the consistency check on main
 kind: work
-state: planned
+state: done
 created: 2026-11-14
 project: HITLD-15
+constraint_of: [HITLD-191 c2]
+claimed_by: D-48
 ---
 
 ## Why

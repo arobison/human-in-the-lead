@@ -28,6 +28,50 @@ export const envPrefix = (env) =>
     .map(([k, v]) => `${k}=${v}`)
     .join(' ');
 
+/**
+ * Whether an executor reports by sending a message rather than through its harness's own channel
+ * (HITLD-147). A subagent's last message is its completion notice and a headless run writes its
+ * result file, both on the orchestrator's machine; an interactive session, which may run outside
+ * it, ends a turn without anything reaching the orchestrator unless it sends a message.
+ * @param {{ tier: number, mode?: string | null }} d
+ */
+export const reportsByMessage = (d) => d.tier >= 3 && d.mode === 'interactive';
+
+/** The opening words of the communication block; `hasReportBlock` looks for them. */
+const REPORT_TO = 'Report up the chain: the orchestrator is session ';
+
+/**
+ * The communication block (HITLD-147, as the owner decided it in HITLD-161): it names the
+ * orchestrator's own session, so no one pastes it by hand.
+ * @param {string} session the orchestrator's session ID
+ */
+export const reportBlock = (session) =>
+  `${REPORT_TO}${session}. Your last act of every turn is to send it your report in the fixed shape, or your exact blocker, with the harness's message tool (on the web, send_message to session ${session}), even when nothing changed. The last words of a turn reach no one: a turn that ends without that message has not reported.`;
+
+/**
+ * Whether a brief carries the communication block naming `session`.
+ * @param {string} brief @param {string} session
+ */
+export const hasReportBlock = (brief, session) =>
+  brief.split('\n').some((l) => l.startsWith(`${REPORT_TO}${session}. `));
+
+/**
+ * The test cadence (HITLD-1086): what an executor runs while it works and how often it runs the
+ * full check. The executor contract (rule 8), the execute skill and CONTRIBUTING.md carry these
+ * words exactly: CI and the merge run the full check again, so an executor that runs it after
+ * each change pays for it several times. Item writers never name the full check in a Done when;
+ * one that does is met by the one run at the end (the owner's decisions in the HITLD-1086 review).
+ */
+export const TEST_CADENCE =
+  'While you work, run the fast checks and the tests your diff touches. Run the full check at ' +
+  "most once per dispatch round, after your last code change, and only when the fast check's " +
+  'selection says all or unknown or a Done-when line names the full check; CI and the merge ' +
+  'run it again. A passing fast check whose selection is all already ran every test: with the ' +
+  'whole format check, it is that one full run, and you do not run the full check on top. ' +
+  'Item writers never name the full check in a Done when; a Done-when line that names it is ' +
+  'met by your one full run at the end, and it is not a reason to run it more often. Under ' +
+  'evidence, give each check you ran and its wall clock.';
+
 /** At most this many paths per line of the overlap lines; the rest are counted. */
 const PATHS_SHOWN = 6;
 
@@ -40,11 +84,13 @@ const pathList = (paths) =>
 /**
  * `touches`: what the overlap rule used (touches.mjs), when the caller derived them; `overlaps`:
  * the dispatches in flight whose touches overlap; `merged`: the merges since the item was planned
- * that changed the same paths.
+ * that changed the same paths; `reportTo`: the orchestrator's session, for an executor that reports
+ * by message (`reportsByMessage`), which writes the communication block.
  * @param {{ item: Item, sizing: Sizing, dispatch: string, branch: string, policy: Record<string, any>,
  *   isolation: 'worktree' | 'none', worktree?: string | null,
  *   touches?: import('./touches.mjs').Touches,
- *   overlaps?: import('./touches.mjs').Overlap[], merged?: import('./touches.mjs').Merge[] }} r
+ *   overlaps?: import('./touches.mjs').Overlap[], merged?: import('./touches.mjs').Merge[],
+ *   reportTo?: string | null }} r
  * @returns {string}
  */
 export function renderBrief({
@@ -58,6 +104,7 @@ export function renderBrief({
   touches: used,
   overlaps = [],
   merged = [],
+  reportTo = null,
 }) {
   const prefix = envPrefix(executorEnv(dispatch, String(policy.project?.id ?? '')));
   const id = String(item.id);
@@ -109,6 +156,22 @@ export function renderBrief({
     '',
     'Follow the executor contract in AGENTS.md and the execute skill: claim first, close in the same',
     'change, measure through the benchmark tool, report in the fixed shape.',
+    `Test cadence. ${TEST_CADENCE}`,
+    // The cap rides in the claim commit, so the budget hook enforces it with no store (HITLD-841).
+    // An item with no estimate has no cap: the claim refuses a cap of 0.
+    `Claim with ${prefix} hitld work claim ${id} --dispatch ${dispatch} --branch ${branch}${reportAt > 0 ? ` --budget-tokens ${reportAt}` : ''}.`,
+    `Close last with ${prefix} hitld work close ${id} --report-file <file holding your report>: the`,
+    'closing commit is your report, and it is what is recorded; any message you send is only a wake.',
+    // HITLD-1001: the dco check refuses an agent commit with neither trailer.
+    'Every commit you make carries the Work-Item, Dispatch and Agent-Role trailers, or the dco check refuses the pull request, and a pushed commit cannot be fixed by a later one; the Agent-Model and Agent-Effort trailers hold the values you are given even where your own rules bar model names in commits (a model trailer is not a model name in prose).',
+    'Pass a question to hitld rights who and hitld precedent match as a JSON file with --file <path>,',
+    'never as inline JSON: the guard reads words in inline JSON as commands.',
+    'The commit line is exactly `commit: <full sha> (branch <name>)`, with nothing after the closing',
+    'bracket; a note about the branch goes under `deviations`. Each list item is its own line under',
+    'its heading, indented two spaces and starting with "- "; a line without the dash is refused:',
+    'calls:',
+    '  - <call> (reversible)',
     '',
+    ...(reportTo ? [reportBlock(reportTo), ''] : []),
   ].join('\n');
 }

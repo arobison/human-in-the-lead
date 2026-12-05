@@ -3,7 +3,8 @@
 //
 // The rule, in order:
 //   1. tier_override on the item wins (the owner's override).
-//   2. Base tier: 0 when every touches glob is an inline path (a tracker edit); 3 when the item has
+//   2. Base tier: 0 when every touches glob is an inline path (dispatch.inline_globs, or the
+//      tracker's own folder, tracker.json work_dir: a tracker edit); 3 when the item has
 //      no plan at all; 1 when "Done when" is executable, the plan is specific to files, and the
 //      touches are few; otherwise 2.
 //   3. Up one for blast radius: more than one area, or a sensitive path. At most 3.
@@ -16,6 +17,7 @@
 import {
   allWithin,
   areasTouched,
+  inlineGlobs,
   doneWhenExecutable,
   globsOverlap,
   planRef,
@@ -39,6 +41,9 @@ export { ESTIMATE_SETTINGS, estimateSettings };
  * @property {boolean | null} firstPass whether its first verification passed; false for a
  *   dispatch the watchdog found stalled, which was not a clean first pass whatever followed
  * @property {boolean} [stalled] the watchdog found it stalled (not cut off by a usage limit)
+ * @property {number | null} [durationMs] wall time from its `dispatched` event to its `reported`
+ *   one, by their `at` (HITLD-1045); null for a dispatch the watchdog ended, or when a timestamp
+ *   does not parse or the report is older than the dispatch
  *
  * @typedef {object} Sizing
  * @property {string} item
@@ -73,9 +78,11 @@ const median = (xs) => {
  * @param {Item} item
  * @param {Record<string, any>} policy the effective policy
  * @param {HistoryEntry[]} [history]
+ * @param {{ workDir?: string }} [o] workDir: the tracker's folder (its layout's workDir), always
+ *   an inline path; the tracker's default folder when absent
  * @returns {Sizing}
  */
-export function sizeItem(item, policy, history = []) {
+export function sizeItem(item, policy, history = [], o = {}) {
   const d = policy.dispatch ?? {};
   const touches = /** @type {string[]} */ (item.touches ?? []);
   const areas = areasTouched(item, policy);
@@ -89,7 +96,7 @@ export function sizeItem(item, policy, history = []) {
     reasons.push(`tier_override ${tier} on the item (the owner's override)`);
   } else {
     const plan = planRef(item);
-    if (allWithin(touches, d.inline_globs ?? [])) {
+    if (allWithin(touches, inlineGlobs(policy, o.workDir))) {
       tier = 0;
       reasons.push('every touches glob is an inline path: the orchestrator does it itself');
     } else if (plan.kind === 'none') {
@@ -279,14 +286,38 @@ export function measuredFirst(entries, min) {
 }
 
 /**
+ * Each dispatch's wall time: from its first `dispatched` event to its first `reported` one, each
+ * the original, not a correction (the estimate and token corrections are events whose `at` is
+ * when the correction was made, not when the dispatch ran). A dispatch missing either is absent.
+ * @param {Record<string, any>[]} ledger @returns {Map<string, number>}
+ */
+function spansOf(ledger) {
+  /** @type {Map<string, number>} */
+  const sent = new Map();
+  /** @type {Map<string, number>} */
+  const spans = new Map();
+  for (const x of ledger) {
+    if (x.corrects !== undefined || typeof x.dispatch !== 'string') continue;
+    const at = Date.parse(String(x.at));
+    if (x.event === 'dispatched' && !sent.has(x.dispatch)) sent.set(x.dispatch, at);
+    if (x.event === 'reported' && !spans.has(x.dispatch) && sent.has(x.dispatch))
+      spans.set(x.dispatch, at - /** @type {number} */ (sent.get(x.dispatch)));
+  }
+  return spans;
+}
+
+/**
  * History for sizing, from ledger events and the items they were about. Events are read as they
- * stand after corrections, so a corrected completion counts with its corrected token figure.
+ * stand after corrections, so a corrected completion counts with its corrected token figure. A
+ * reported dispatch carries its wall time, the span from its `dispatched` event to its `reported`
+ * one, which the queue's wall-time path reads per tier (walltime.mjs).
  * @param {Record<string, any>[]} ledger the ledger
  * @param {(id: string) => Item | undefined} itemOf
  * @returns {HistoryEntry[]}
  */
 export function historyFromLedger(ledger, itemOf) {
   const events = effectiveEvents(ledger);
+  const spans = spansOf(ledger);
   /** @type {Map<string, Record<string, any>>} */
   const dispatched = new Map();
   /** @type {Map<string, boolean>} first verification per item */
@@ -314,6 +345,7 @@ export function historyFromLedger(ledger, itemOf) {
     seen.add(e.dispatch);
     const item = itemOf(e.item);
     const stall = stalled.has(e.dispatch);
+    const span = e.event === 'reported' ? (spans.get(e.dispatch) ?? NaN) : NaN;
     out.push({
       area: item?.area ?? null,
       kind: item?.kind ?? null,
@@ -329,6 +361,7 @@ export function historyFromLedger(ledger, itemOf) {
           ? /** @type {boolean} */ (firstVerdict.get(e.item))
           : null,
       ...(stall ? { stalled: true } : {}),
+      durationMs: Number.isFinite(span) && span >= 0 ? span : null,
     });
   }
   return out;

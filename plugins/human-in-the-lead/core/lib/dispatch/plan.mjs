@@ -47,6 +47,9 @@ import { CONTRACT_COMMANDS, PERMISSIONS_REASON } from './permissions.mjs';
 
 const LEVELS = ['public', 'internal', 'confidential', 'secret'];
 
+/** The reason a start the merge backlog holds carries (dispatch/backlog.mjs). */
+export const BACKLOG_REASON = 'merge-backlog';
+
 /**
  * `queue` holds the ready items in priority order; `cap` is the run's concurrency cap;
  * `heldElsewhere` names the holder of a machine lock another holder has, or null.
@@ -61,10 +64,14 @@ const LEVELS = ['public', 'internal', 'confidential', 'secret'];
  *   machine?: { has: (name: string) => boolean, why: (name: string) => string },
  *   overlapSerialize?: number,
  *   critical?: Set<string>,
- *   setup?: { done: boolean, reason?: string | null, byHand?: string },
+ *   setup?: { done: boolean, reason?: string | null, byHand?: string, conservative?: string | null },
  *   disk?: { state: string, reason: string },
  *   touches?: (item: Item) => import('./touches.mjs').Touches,
  *   executorModes?: (item: Item) => ModeAbility,
+ *   mergeFix?: boolean,
+ *   decisions?: (item: Item) => import('./queue.mjs').DecisionOverlap[],
+ *   decisionFallback?: boolean,
+ *   backlog?: { hold: boolean, why: string },
  * }} r
  *   setup: until the first-run setup is done (design part 13.4), every item waits (reason
  *   `setup`) and the cap is one, except `byHand`, the one item the person started by hand
@@ -74,6 +81,20 @@ const LEVELS = ['public', 'internal', 'confidential', 'secret'];
  *   (permissions.mjs). A tier-3 item whose headless runs cannot runs interactive, and the other
  *   way round; when neither can, or a subagent cannot below tier 3, it is held (reason
  *   executor-permissions) and nothing is launched
+ *   mergeFix: the queue is one item whose work unsticks a merge the queue cannot make (HITLD-978).
+ *   With every slot taken it may take one past the cap, so a run the cap holds to one slot (the
+ *   quota gate's economize mode, a setup not done) cannot deadlock behind branches waiting to
+ *   merge. One past only: a second fix waits for a slot as any item does. A harness that runs one
+ *   executor at a time gives no slot past it
+ *   decisions: the open decisions in the item's tier whose touches overlap its own
+ *   (queue.mjs decisionOverlaps). Such an item is held for a later plan (reason `decision`),
+ *   softly: when the plan would offer nothing else, it is offered with a note, so a run never
+ *   stalls behind an open decision (HITLD-1047). A merge fix (mergeFix) is never held
+ *   decisionFallback: whether that soft offer may be made; false when the caller plans one item
+ *   alone and other ready work is free of every open decision. Default true
+ *   backlog: the merge backlog's hold (backlog.mjs): with one full batch of finished branches
+ *   waiting on the merge queue, every dispatched start is held (reason merge-backlog), except the
+ *   one item that fixes a stuck merge; tier-0 work, done inline, is not a start and goes on
  */
 export function planDispatch(r) {
   const caps = r.capabilities;
@@ -87,9 +108,16 @@ export function planDispatch(r) {
   const setupWait = r.setup && !r.setup.done ? r.setup : null;
   // Below the machine's disk floor nothing new starts, inline work included (machine/disk.mjs).
   const diskFull = r.disk?.state === 'below' ? r.disk : null;
+  const backlogHold = r.backlog?.hold && !r.mergeFix ? r.backlog : null;
+  if (backlogHold) notes.push(`starts hold for the merge backlog: ${backlogHold.why}`);
   if (setupWait) {
     cap = Math.min(cap, 1);
     notes.push('setup not done: conservative defaults apply (one executor, the default reserve)');
+  } else if (r.setup?.conservative) {
+    // The person settings were expected from the store and could not be read (HITLD-148): the
+    // run goes on, at one executor, and says why.
+    cap = Math.min(cap, 1);
+    notes.push(r.setup.conservative);
   }
   /** @type {Planned[]} */
   const start = [];
@@ -97,6 +125,10 @@ export function planDispatch(r) {
   const inline = [];
   /** @type {Held[]} */
   const held = [];
+  /** @type {{ item: string, with: string[], why: string }[]} proposals that overlap one before them */
+  const notTogether = [];
+  /** @type {{ planned: Planned, overlaps: import('./queue.mjs').DecisionOverlap[] }[]} */
+  const deferred = [];
   // What running dispatches hold: an item they block is held. What the start list proposes holds
   // nothing: an item that would clash with a proposal waits behind it, and may start instead.
   const busy = new Set(r.running.flatMap((d) => d.serial_resources));
@@ -142,6 +174,10 @@ export function planDispatch(r) {
         touches: touchesOf(item),
         notes: ['the orchestrator does it inline, through the merge queue as a tier-0 branch'],
       });
+      continue;
+    }
+    if (backlogHold) {
+      held.push({ item: id, reason: BACKLOG_REASON, why: backlogHold.why });
       continue;
     }
     const level = LEVELS.indexOf(String(item.classification ?? 'internal'));
@@ -242,17 +278,37 @@ export function planDispatch(r) {
       });
       continue;
     }
+    const past = r.mergeFix && caps.parallel_subagents ? 1 : 0;
     if (
-      r.running.length + start.length >= cap ||
-      serial.some((s) => proposedSerial.has(s)) ||
-      (proposedTouches.length &&
-        overlapShare(touches.touches, proposedTouches) >= (r.overlapSerialize ?? 0.5))
+      r.running.length + start.length >= cap + past ||
+      serial.some((s) => proposedSerial.has(s))
     ) {
+      waiting++;
+      continue;
+    }
+    // Two proposals whose touches overlap are not offered together (HITLD-995): the one the queue
+    // puts later waits, and the plan says why. A proposal holds nothing (HITLD-153), so it waits
+    // rather than being held: started alone, it may start.
+    const proposedShare = overlapShare(touches.touches, proposedTouches);
+    if (proposedTouches.length && proposedShare >= (r.overlapSerialize ?? 0.5)) {
+      const others = start
+        .filter((p) => overlapShare(touches.touches, p.touches.touches) > 0)
+        .map((p) => p.item);
+      notTogether.push({
+        item: id,
+        with: others,
+        why: `${Math.round(proposedShare * 100)}% of its touches overlap ${others.join(', ')}, proposed in this plan (dispatch.serialize_overlap_share ${r.overlapSerialize ?? 0.5}): it waits for a later plan`,
+      });
       waiting++;
       continue;
     }
     /** @type {string[]} */
     const itemNotes = sizing.estimate_note ? [sizing.estimate_note] : [];
+    if (r.running.length + start.length >= cap) {
+      itemNotes.push(
+        `it fixes a stuck merge: it takes a slot past the cap of ${cap}, which frees when it reports or is abandoned`,
+      );
+    }
     let tier = sizing.tier;
     if (tier === 3 && !caps.persistent_sessions) {
       tier = 2;
@@ -269,9 +325,48 @@ export function planDispatch(r) {
       if (mode) planned.mode = mode;
       if (modeNote) itemNotes.push(modeNote);
     }
+    // An open decision in the same tier names the same files (HITLD-1047): the item waits for a
+    // later plan unless the plan offers nothing else (below). A merge fix is never held by one:
+    // holding it would bring back the stall behind a stuck merge (HITLD-978).
+    const overlaps = r.mergeFix ? [] : (r.decisions?.(item) ?? []);
+    if (overlaps.length) {
+      deferred.push({ planned, overlaps });
+      continue;
+    }
     start.push(planned);
     for (const s of serial) proposedSerial.add(s);
     proposedTouches.push(...touches.touches);
+  }
+
+  // The hold is soft: with nothing else to offer, the held items are offered in queue order, each
+  // with a note, so a run never stalls behind an open decision.
+  const offerHeld = r.decisionFallback !== false && !start.length && !inline.length;
+  const pastCap = r.mergeFix && caps.parallel_subagents ? 1 : 0;
+  for (const { planned, overlaps } of deferred) {
+    const named = overlaps.map((o) => `${o.decision} (${o.paths.join(', ')})`).join('; ');
+    if (!offerHeld) {
+      held.push({
+        item: planned.item,
+        reason: 'decision',
+        why: `its touches overlap an open decision in its tier, ${named}: it waits for a later plan, as work started before the decision is settled often changes with the answer`,
+      });
+      continue;
+    }
+    if (
+      r.running.length + start.length >= cap + pastCap ||
+      planned.serial.some((s) => proposedSerial.has(s)) ||
+      (proposedTouches.length &&
+        overlapShare(planned.touches.touches, proposedTouches) >= (r.overlapSerialize ?? 0.5))
+    ) {
+      waiting++;
+      continue;
+    }
+    planned.notes.push(
+      `nothing else is ready, so it is offered though its touches overlap an open decision in its tier, ${named}: read the decision before starting, and expect to revisit the work once it is answered`,
+    );
+    start.push(planned);
+    for (const s of planned.serial) proposedSerial.add(s);
+    proposedTouches.push(...planned.touches.touches);
   }
 
   return {
@@ -291,6 +386,7 @@ export function planDispatch(r) {
     inline,
     held,
     waiting,
+    not_together: notTogether,
     notes,
   };
 }
@@ -332,10 +428,35 @@ export function slotsText(cap, running) {
  * @returns {AwaitingMerge[]}
  */
 export function awaitingMerge(events) {
+  return foldAwaiting(events, true);
+}
+
+/**
+ * The branches still queued to merge whatever became of the dispatches on their items: as
+ * awaitingMerge, but an `abandoned` or `unclaimed` event ends no wait. Abandoning a dispatch frees
+ * its slot, not its branch: a branch that closed its item and was queued stays queued until it
+ * merges, is reverted or its pass is corrected, so planning the item again would do the work twice
+ * (HITLD-978). The caller keeps only those whose branch still carries the item's close.
+ * @param {import('../ledger/ledger.mjs').LedgerEntry[]} events
+ * @returns {AwaitingMerge[]}
+ */
+export function queuedBranches(events) {
+  return foldAwaiting(events, false);
+}
+
+/**
+ * @param {import('../ledger/ledger.mjs').LedgerEntry[]} events
+ * @param {boolean} abandonEnds whether `abandoned` and `unclaimed` end a wait
+ * @returns {AwaitingMerge[]}
+ */
+function foldAwaiting(events, abandonEnds) {
   /** @type {Map<string, AwaitingMerge>} */
   const waiting = new Map();
   /** @type {Map<string, string>} the dispatch that last reported on each item */
   const reported = new Map();
+  const ends = abandonEnds
+    ? ['merged', 'reverted', 'abandoned', 'unclaimed']
+    : ['merged', 'reverted'];
   for (const e of effectiveEvents(events)) {
     const item = e.item;
     if (typeof item !== 'string') continue;
@@ -354,7 +475,7 @@ export function awaitingMerge(events) {
     } else if (e.event === 'verified' && e.result === 'fail') {
       const w = waiting.get(item);
       if (w) w.sent_back = true;
-    } else if (['merged', 'reverted', 'abandoned', 'unclaimed'].includes(e.event)) {
+    } else if (ends.includes(e.event)) {
       waiting.delete(item);
     }
   }

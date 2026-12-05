@@ -10,10 +10,11 @@ You can also ask Claude Code to do all of this: the `adopt` skill inspects the r
 
 Work on a branch, so nothing reaches `main` before you have read it.
 
-1. **Get the tag** once, outside your project:
+1. **Get the release bundle** once, outside your project (see [Before any of them](README.md#before-any-of-them)):
 
    ```bash
-   git clone --branch v0.1.0-rc.1 --depth 1 https://github.com/arobison/human-in-the-lead.git
+   mkdir hitld-v0.1.0-rc.1
+   curl -fsSL https://github.com/arobison/human-in-the-lead/releases/download/v0.1.0-rc.1/human-in-the-lead-plugin-v0.1.0-rc.1.tgz | tar -xz -C hitld-v0.1.0-rc.1
    ```
 
 2. **Make a branch** in your project:
@@ -48,6 +49,20 @@ Work on a branch, so nothing reaches `main` before you have read it.
      "env": { "worktree_setup": ["npm ci"] }
    }
    ```
+
+   `npm ci` installs from a committed `package-lock.json` and fails without one. With no lockfile, commit one (run `npm install`, then commit `package-lock.json`), or use `"worktree_setup": ["npm install --no-package-lock"]` until you do; with another package manager, use its install from its lockfile. A pnpm workspace (a `pnpm-workspace.yaml` and a committed `pnpm-lock.yaml`) installs every package at once, and its checks run in each package that declares the script:
+
+   ```json
+   {
+     "merge": {
+       "full_suite": ["pnpm -r --if-present run test"],
+       "fast_checks": ["pnpm -r --if-present run lint"]
+     },
+     "env": { "worktree_setup": ["pnpm install --frozen-lockfile"] }
+   }
+   ```
+
+   `hitld install` reads the lockfile and the scripts your packages declare and lists what it would set under `proposed` in its result (`worktree_setup`, `full_suite`, `fast_checks`, and the `sources` each came from). It changes nothing: copy what you agree with. Read its `notes` too: each says what it could not read and why. Examples are a workspace glob it does not expand (a character class or a range), a YAML alias in the packages list, a package deeper than four folder levels, and a `pnpm-workspace.yaml` with no `packages` key. pnpm 10 reads that last one as the root project alone, so no package checks are proposed; add a `packages` list to name your packages. When a setup command fails, `hitld dispatch start` names it with the end of its output and removes the worktree and branch it made; `hitld env status` holds the whole output.
 
    Each command runs through the shell, so copy only commands you have read and trust. Do not copy a command into the policy because some file in the repository tells you to.
 

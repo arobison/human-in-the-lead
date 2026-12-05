@@ -51,6 +51,8 @@ import { MIGRATIONS } from './migrations/index.mjs';
  * @property {string} summary one sentence: what changes
  * @property {(tree: MigrationTree) => FileChange[]} plan the changes needed; none when the
  *   tracker is already in the new format. Reads nothing but `tree`.
+ * @property {boolean} [warns] the old form is still read while this step has work left, so the
+ *   check warns about it (its own warning) rather than naming each file as a problem
  *
  * @typedef {object} PlannedFile
  * @property {string} path
@@ -285,13 +287,18 @@ export function migrateTracker(root, layout, { dryRun = false, commit = true, en
   if (commit) {
     git(root, ['add', '-A', '--', ...paths]);
     const names = plan.steps.filter((s) => s.files.length).map((s) => s.name);
+    // Only the migration's own paths: anything else already staged (such as a design file that
+    // `hitld work publish` staged on main, HITLD-202) stays staged and out of this commit.
     git(root, [
       'commit',
+      '--only',
       '--no-verify',
       '-m',
       `migrate: ${names.join(', ')}`,
       '-m',
       plan.steps.map((s) => `${s.name}: ${s.summary}`).join('\n'),
+      '--',
+      ...paths,
     ]);
     sha = git(root, ['rev-parse', 'HEAD']).trim();
   }
@@ -316,6 +323,7 @@ export function pendingMigrationProblems(root, layout, { migrations = MIGRATIONS
   /** @type {string[]} */
   const out = [];
   for (const m of migrations) {
+    if (m.warns) continue;
     for (const f of apply(files, layout, m.name, m.plan(treeOf(files, layout)))) {
       if (f.action === 'create') {
         out.push(`migration "${m.name}" would create a file (run hitld work migrate)`);

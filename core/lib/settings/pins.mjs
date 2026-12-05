@@ -10,12 +10,13 @@
 // Reads only. Nothing here is trusted beyond being shown in a warning.
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { findRepoRoot } from '../policy/policy.mjs';
 import { TAG } from '../release/semver.mjs';
-import { LEDGER_KEY } from '../ledger/ledger.mjs';
+import { ledgerKeys } from '../ledger/writer.mjs';
+import { openStore } from '../store/store.mjs';
 import { MARKETPLACE } from '../install/install.mjs';
-import { machineDir } from './files.mjs';
+import { dataDirs, isMoveLeftover } from '../store/data-home.mjs';
 
 /** @typedef {import('./versions.mjs').Pin} Pin */
 
@@ -79,24 +80,33 @@ export function declaredPin(root, project) {
  * @param {string} storeDir @returns {string | null}
  */
 function lastRunVersion(storeDir) {
-  let text;
-  try {
-    text = readFileSync(join(storeDir, LEDGER_KEY), 'utf8');
-  } catch {
-    return null;
-  }
+  const store = openStore(storeDir);
   /** @type {string | null} */
   let version = null;
-  for (const line of text.split('\n')) {
-    if (!line.includes('"run-started"') && !line.includes('"lease-taken"')) continue;
+  let latest = '';
+  for (const key of ledgerKeys(store)) {
+    let text;
     try {
-      const e = JSON.parse(line);
-      const v = e?.skill_versions?.hitld_version ?? e?.skill_versions?.plugin;
-      if ((e?.event === 'run-started' || e?.event === 'lease-taken') && typeof v === 'string') {
-        version = v;
-      }
+      text = store.read(key) ?? '';
     } catch {
-      // a damaged line says nothing
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.includes('"run-started"') && !line.includes('"lease-taken"')) continue;
+      try {
+        const e = JSON.parse(line);
+        const v = e?.skill_versions?.hitld_version ?? e?.skill_versions?.plugin;
+        const at = typeof e?.at === 'string' ? e.at : '';
+        if (
+          (e?.event === 'run-started' || e?.event === 'lease-taken') &&
+          typeof v === 'string' &&
+          at >= latest
+        ) {
+          [version, latest] = [v, at];
+        }
+      } catch {
+        // a damaged line says nothing
+      }
     }
   }
   return version;
@@ -104,8 +114,9 @@ function lastRunVersion(storeDir) {
 
 /**
  * The projects pinned on this machine.
- * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, home?: string, project?: string | null }} [options]
- *   project: the current project's ID, so its own store is not read as another project
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform,
+ *   project?: string | null }} [options] project: the current project's ID, so its own store is not
+ *   read as another project; platform is for tests
  * @returns {Pin[]}
  */
 export function pinnedProjects(options = {}) {
@@ -117,19 +128,24 @@ export function pinnedProjects(options = {}) {
     const pin = declaredPin(root, own);
     if (pin) pins.push(pin);
   }
-  const stores = dirname(machineDir({ env: options.env, home: options.home }));
-  /** @type {import('node:fs').Dirent[]} */
-  let entries = [];
-  try {
-    entries = readdirSync(stores, { withFileTypes: true });
-  } catch {
-    entries = [];
-  }
-  for (const d of entries) {
-    if (!d.isDirectory() || d.name.startsWith('_') || d.name === own) continue;
-    const version = lastRunVersion(join(stores, d.name));
-    if (version !== null) {
-      pins.push({ project: d.name, version, where: 'its last run' });
+  // On Windows, while the move from the old place is under way, stores may be at both.
+  const seen = new Set();
+  for (const stores of dataDirs(options)) {
+    /** @type {import('node:fs').Dirent[]} */
+    let entries = [];
+    try {
+      entries = readdirSync(stores, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const d of entries) {
+      if (!d.isDirectory() || d.name.startsWith('_') || isMoveLeftover(d.name)) continue;
+      if (d.name === own || seen.has(d.name)) continue;
+      seen.add(d.name);
+      const version = lastRunVersion(join(stores, d.name));
+      if (version !== null) {
+        pins.push({ project: d.name, version, where: 'its last run' });
+      }
     }
   }
   return pins;

@@ -11,13 +11,30 @@ import { openStore, privateStorePath } from '../../store/store.mjs';
 import { POLICY_PATH, findRepoRoot, loadPolicy } from '../../policy/policy.mjs';
 import { loadEffectivePolicy } from '../../settings/layers.mjs';
 import { readPrimaryCheckout } from '../../env/primary.mjs';
-import { openEnv } from '../../env/manager.mjs';
+import { machineRootFor, openEnv } from '../../env/manager.mjs';
+import { outdatedCopies } from '../../env/locks.mjs';
+import { quietTestStatus } from '../../machine/noise.mjs';
+import { machineDir } from '../../settings/files.mjs';
+import {
+  credentialLine,
+  setupSteps,
+  signInEnds,
+  signInState,
+  unattendedCredential,
+} from '../../../harness/claude-code/credential.mjs';
 import { splitCommand } from '../../env/secrets.mjs';
+import {
+  INCLUDE_FILE,
+  checkTemplates,
+  missingIncluded,
+  templateValues,
+} from '../../env/include.mjs';
 
 /**
  * Open the manager for the project at the working directory.
  * @param {import('../table.mjs').CommandContext} ctx
- * @returns {{ env: ReturnType<typeof openEnv>, cwd: string } | { error: import('../table.mjs').CommandResult }}
+ * @returns {{ env: ReturnType<typeof openEnv>, cwd: string, storeRoot: string,
+ *   machine: Record<string, any> | null } | { error: import('../table.mjs').CommandResult }}
  */
 function open(ctx) {
   // Policy, tasks and scripts come from the primary checkout, which the owner controls, never from
@@ -48,7 +65,18 @@ function open(ctx) {
     };
   }
   const store = openStore(privateStorePath(loaded.policy.project.id, { env: ctx.env, repoRoot }));
-  return { env: openEnv({ repoRoot, store, policy: loaded.policy, env: ctx.env }), cwd: repoRoot };
+  return {
+    env: openEnv({
+      repoRoot,
+      store,
+      policy: loaded.policy,
+      env: ctx.env,
+      capacity: loaded.layers?.machine?.capacity,
+    }),
+    cwd: repoRoot,
+    storeRoot: store.root,
+    machine: loaded.layers?.machine ?? null,
+  };
 }
 
 /**
@@ -152,7 +180,15 @@ function openForExec(ctx) {
       `a settings file is invalid: ${layered.errors.map((e) => `${e.path} ${e.message}`).join('; ')}`,
     );
   }
-  return { env: openEnv({ repoRoot: root, store, policy: layered.policy, env: ctx.env }) };
+  return {
+    env: openEnv({
+      repoRoot: root,
+      store,
+      policy: layered.policy,
+      env: ctx.env,
+      capacity: layered.layers?.machine?.capacity,
+    }),
+  };
 }
 
 /**
@@ -165,6 +201,64 @@ const withEnv = (body) => (input, ctx) => {
   if ('error' in opened) return opened.error;
   return body(input, opened.env, ctx, opened.cwd);
 };
+
+/**
+ * What `env status` says about the locks: each resource's holders and waiters (identity, age,
+ * last renewal, wait), and, when any record or ticket was written by an older copy (no format
+ * marker), a warning naming the copies on PATH that write that format: they keep its failures
+ * (a live holder taken over at its expiry), so every copy should be upgraded (HITLD-1052).
+ * @param {ReturnType<ReturnType<typeof openEnv>['lockStatus']>} locks @param {NodeJS.ProcessEnv} env
+ */
+function lockReport(locks, env) {
+  const legacy = locks.filter((l) => l.legacy);
+  if (!legacy.length) return { locks };
+  const copies = outdatedCopies(env.PATH ?? '');
+  const where = legacy.map((l) => l.resource).join(', ');
+  return {
+    locks,
+    outdated_copies: copies,
+    warnings: [
+      copies.length
+        ? `${where}: records or tickets written by an older copy; upgrade ${copies.map((c) => `${c.path}${c.version ? ` (${c.version})` : ''}`).join(', ')}`
+        : `${where}: records or tickets written by an older copy, not on this PATH; upgrade every copy that shares this machine`,
+    ],
+  };
+}
+
+/**
+ * What `env status` says about the credential detached executors run on (HITLD-880): which one,
+ * by kind, source and length, never its value; for the interactive sign-in, the dates Claude Code
+ * gave for its end, where that stands now (ended, any day now, or days left), and a warning.
+ * @param {string} storeRoot @param {NodeJS.ProcessEnv} env @param {number} now
+ */
+function credentialStatus(storeRoot, env, now) {
+  const machineDir = machineRootFor(storeRoot);
+  const c = unattendedCredential({ env, machineDir });
+  const ends = c.long_lived ? null : signInEnds(join(storeRoot, 'dispatch', 'results'));
+  const line = credentialLine(c, ends, now);
+  const { looked_in: lookedIn, ...shown } = c;
+  return {
+    credential: {
+      ...shown,
+      ...(c.long_lived
+        ? {}
+        : {
+            looked_in: lookedIn,
+            sign_in_ends: ends ? { ...ends, ...signInState(ends, now) } : null,
+          }),
+      summary: line,
+    },
+    ...(c.long_lived && !c.problems.length
+      ? {}
+      : {
+          warnings: [
+            ...(c.long_lived ? [] : [line]),
+            ...c.problems,
+            ...(c.long_lived ? [] : setupSteps(process.platform, machineDir)),
+          ],
+        }),
+  };
+}
 
 /** @param {unknown} value @returns {string[]} */
 const nameList = (value) =>
@@ -247,6 +341,84 @@ export const commands = [
         existing: made.existing,
         adopted: lease.adopted,
         setup,
+      };
+    }),
+  },
+  {
+    name: 'env check',
+    summary:
+      'Check a worktree has what it needs: each git-ignored file .worktreeinclude lists, and each template it marks rendered with the leased port, named by path (contents are never read out)',
+    built_by: 'c',
+    args: [
+      {
+        name: 'dispatch',
+        type: 'string',
+        description: "The dispatch whose worktree to check; default the current directory's",
+      },
+    ],
+    run: withEnv(async (input, env, ctx, repoRoot) => {
+      const registry = env.registry();
+      let worktree;
+      if (input.dispatch) {
+        const lease = registry.worktrees[String(input.dispatch)];
+        if (!lease) {
+          return {
+            ok: false,
+            error: 'no-worktree',
+            message: `${input.dispatch} holds no worktree`,
+          };
+        }
+        worktree = lease.path;
+      } else {
+        worktree = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+          cwd: ctx.cwd,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      }
+      const include = await missingIncluded({ primary: repoRoot, worktree });
+      // A template renders with the leased port of the holder whose worktree this is.
+      const here = realPath(worktree);
+      const holder = Object.values(registry.worktrees).find((l) => {
+        try {
+          return realPath(l.path) === here;
+        } catch {
+          return false;
+        }
+      })?.holder;
+      const port =
+        holder === undefined
+          ? undefined
+          : Object.values(registry.ports).find((p) => p.holder === holder)?.port;
+      const templates = await checkTemplates({
+        primary: repoRoot,
+        worktree,
+        values: templateValues(port),
+      });
+      const missing = [...include.missing, ...templates.missing];
+      const ok = missing.length === 0 && templates.failed.length === 0;
+      return {
+        ok,
+        ...(ok
+          ? {}
+          : {
+              // One code for both: either way the worktree lacks a file the list provides
+              // (design part 16.2 lists the codes; a template's reason is in templates.failed).
+              error: 'include-missing',
+              message: [
+                missing.length
+                  ? `the worktree lacks ${missing.length} file(s) ${INCLUDE_FILE} lists: ${missing.join(', ')}; hitld env setup copies or renders them`
+                  : '',
+                templates.failed.length
+                  ? `${templates.failed.length} template(s) ${INCLUDE_FILE} marks do not render: ${templates.failed.map((f) => `${f.template} (${f.reason}: ${f.detail})`).join('; ')}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('; '),
+            }),
+        worktree: here,
+        include,
+        templates: { ...templates, ...(port === undefined ? {} : { port }) },
       };
     }),
   },
@@ -346,6 +518,12 @@ export const commands = [
       },
       { name: 'dispatch', type: 'string', required: true, description: 'The dispatch ID' },
       {
+        name: 'weight',
+        type: 'integer',
+        description:
+          "Units of the resource's capacity to take (machine profile capacity; default 1). A resource with no capacity entry takes 1",
+      },
+      {
         name: 'wait',
         type: 'boolean',
         description: 'Queue behind earlier arrivals until the lock is free',
@@ -359,19 +537,20 @@ export const commands = [
         name: 'ttl-seconds',
         type: 'integer',
         description:
-          'Expiry if not renewed; default env.lock_expiry_seconds. Asking again as the holder renews',
+          'The limit for a holder whose liveness cannot be checked (another host, or no start time); default env.lock_expiry_seconds. A holder whose process is alive and is the very one keeps the lock past it. Asking again as the holder, with the same --pid while it holds, renews at once (renewed: true), even with others queued; another process under the same dispatch is refused',
       },
       {
         name: 'pid',
         type: 'integer',
         description:
-          "The process whose life the lock follows; default the caller's parent. The lock is stale once it is gone",
+          "The process whose life the lock follows; default the caller's parent. The lock is stale once it is gone (or its ID is reused, or the machine restarts). While waiting, an interrupt removes this caller's place in the line",
       },
     ],
     run: withEnv(async (input, env) => {
       const r = await env.acquireLock({
         resource: String(input.resource),
         holder: String(input.dispatch),
+        weight: typeof input.weight === 'number' ? input.weight : undefined,
         pid: typeof input.pid === 'number' ? input.pid : process.ppid,
         wait: input.wait === true,
         timeoutMs:
@@ -386,13 +565,19 @@ export const commands = [
             ok: true,
             resource: r.record.resource,
             holder: r.record.holder,
+            ...(r.record.weight === undefined ? {} : { weight: r.record.weight }),
             expires_at: r.record.expires_at,
+            renewed: r.renewed,
+            pid: r.record.pid,
             waited_ms: r.waited_ms,
           }
         : {
             ok: false,
             error: r.timed_out ? 'lock-timeout' : 'lock-held',
-            message: `${input.resource} is held by ${r.held_by?.holder ?? 'someone else'}`,
+            message:
+              r.held_by?.holder === String(input.dispatch)
+                ? `${input.resource} is held by ${r.held_by.holder} for another process (pid ${r.held_by.pid}); a holder name is one process's, and its lock follows the --pid it was taken with`
+                : `${input.resource} is held by ${r.held_by?.holder ?? 'someone else'}`,
             held_by: r.held_by?.holder ?? null,
             waited_ms: r.waited_ms,
           };
@@ -400,7 +585,8 @@ export const commands = [
   },
   {
     name: 'env unlock',
-    summary: 'Release a lock the holder has',
+    summary:
+      "Release a lock the holder has: the one taken for --pid (default the caller's parent, as env lock takes it), or, with --force, whoever's it is (logged)",
     built_by: 'c',
     args: [
       { name: 'resource', type: 'string', required: true, description: 'The resource' },
@@ -410,30 +596,83 @@ export const commands = [
         required: true,
         description: 'The dispatch ID that holds it',
       },
+      {
+        name: 'pid',
+        type: 'integer',
+        description:
+          "The process the lock was taken for (env lock's --pid); default the caller's parent. A hold under the dispatch that another live process has is left alone without --force. Not with --force",
+      },
+      {
+        name: 'force',
+        type: 'boolean',
+        description:
+          "Remove the dispatch's hold whatever process has it, even a live one that hangs. Logged as lock_forced, with the holder's identity",
+      },
     ],
     run: withEnv((input, env) => {
+      const resource = String(input.resource);
+      const holder = String(input.dispatch);
+      const pid = typeof input.pid === 'number' ? input.pid : null;
+      if (input.force === true && pid !== null) {
+        return {
+          ok: false,
+          error: 'usage',
+          message:
+            "--force takes no --pid: it removes the dispatch's hold whatever process has it (logged as lock_forced)",
+        };
+      }
+      const asked = pid ?? process.ppid;
       const r = env.releaseLock({
-        resource: String(input.resource),
-        holder: String(input.dispatch),
+        resource,
+        holder,
+        ...(input.force === true ? { force: true } : { pid: asked }),
       });
-      return { ok: r.released, ...r };
+      // Nothing under the name is held: releasing again, or for nothing, is not a failure.
+      if (r.released || r.pid === undefined) return { ok: true, ...r };
+      // Never suggest the pid the caller already asked for, or this command's own: the hold
+      // names that pid but was not matched to it here (another identity, host or boot), so
+      // --pid cannot release it.
+      const message =
+        r.pid === asked || r.pid === process.pid
+          ? `${resource} is held by ${holder} under pid ${r.pid}, but that hold is not matched to the process with that pid here, so --pid cannot release it; it goes once stale, or end it now with --force (logged)`
+          : `${resource} is held by ${holder} for another live process (pid ${r.pid}); if that process is yours, pass --pid ${r.pid}; to end someone else's hold use --force (logged)`;
+      return { ok: false, ...r, error: 'lock-held-elsewhere', message };
     }),
   },
   {
     name: 'env status',
     summary:
-      'Show the worktrees, ports and locks the manager holds, and the time spent waiting for locks',
+      'Show the worktrees, ports and locks the manager holds, the time spent waiting for locks, and the credential detached executors run on (never its value): a long-lived one, or the interactive sign-in and when it can end',
     built_by: 'c',
-    run: withEnv((_input, env) => {
+    run: (_input, ctx) => {
+      const opened = open(ctx);
+      if ('error' in opened) return opened.error;
+      const { env } = opened;
       const registry = env.registry();
+      const locks = lockReport(env.lockStatus(), ctx.env);
+      const credential = credentialStatus(
+        opened.storeRoot,
+        ctx.env,
+        (ctx.now ?? (() => new Date()))().getTime(),
+      );
+      const quiet = quietTestStatus(opened.machine, machineDir({ env: ctx.env }));
+      const warnings = [
+        ...(credential.warnings ?? []),
+        ...(locks.warnings ?? []),
+        ...quiet.warnings,
+      ];
       return {
         ok: true,
         worktrees: Object.values(registry.worktrees),
         ports: Object.values(registry.ports),
-        locks: env.lockStatus(),
+        locks: locks.locks,
+        ...(locks.outdated_copies ? { outdated_copies: locks.outdated_copies } : {}),
         lock_waits: env.lockWaits(),
+        quiet_test: quiet.quiet_test,
+        ...credential,
+        ...(warnings.length ? { warnings } : {}),
       };
-    }),
+    },
   },
   {
     name: 'env exec',

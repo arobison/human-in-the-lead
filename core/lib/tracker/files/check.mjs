@@ -27,13 +27,17 @@ import {
   listKeys,
   toEntity,
 } from './format.mjs';
-import { ITEM_KINDS, buildGraph, findCycles } from './graph.mjs';
+import { optionalKeyNames } from './config.mjs';
+import { ITEM_KINDS, buildGraph, findCycles, holdsLinks, list } from './graph.mjs';
 import { LEGACY_KINDS, LEGACY_KIND_NOTES, LEGACY_STATES, renamesFor } from './legacy.mjs';
 import {
   AUTHOR_ROLE,
   MILESTONE_KINDS,
+  UNLINKED,
+  isBad,
   isLearning,
   numberedName,
+  parseConstraintLink,
   passingCheck,
   readMilestone,
 } from './milestones.mjs';
@@ -41,6 +45,11 @@ import { readProject } from './projects.mjs';
 import { insidePath } from './safe.mjs';
 import { idNumber, patterns } from './tree.mjs';
 import { SEMVER } from '../../release/semver.mjs';
+import { releaseChain } from '../../dispatch/queue.mjs';
+import { pathWeight } from './views.mjs';
+
+/** Where a project turns keys on, as the check names it. */
+const TRACKER_CONFIG_FILE = '.human-in-the-lead/tracker.json';
 
 /**
  * @typedef {import('./config.mjs').Layout} Layout
@@ -85,6 +94,116 @@ export function unplacedWork(items) {
     .map(
       (it) =>
         `${it.path}: ${it.data.id} is open and under no milestone; make it a constraint of the milestone clause it serves`,
+    );
+}
+
+/**
+ * Warnings, not problems: the open items whose release tier an unnumbered constraint link decides,
+ * `constraint_of: [<milestone ID> c?]` (HITLD-995). The ready queue gives each ready item the
+ * tier of the nearest open release whose closure holds it, through item `needs`, release `needs`
+ * and a milestone's constraints, and a link still to be numbered counts there. So an item whose
+ * only way into a release is such a link, or whose tier would move to another release without its
+ * unnumbered links (a mislink: `[M1 c?, M2 c3]` with M1 under a nearer release than M2), is ranked
+ * by a link nobody has confirmed. Only an item that holds an unnumbered link itself is named: an
+ * item that reaches a release only through one held by an item that needs it moves with that item.
+ * One line per milestone, in the milestone's file, each kind with its count and the items:
+ * "<path>: <ID>: <n> items reach a release only through <ID> c?: <IDs>; ...".
+ * @param {Entry[]} items
+ * @param {(it: import('./graph.mjs').Node) => number} [weight] each item's weight on a path, as the
+ *   queue weighs it (views.mjs `sizingWeight`); its own `estimate_tokens` or 1 without one
+ * @returns {string[]}
+ */
+export function unnumberedReleaseLinks(items, weight = pathWeight) {
+  const g = buildGraph(items);
+  /** Whether a milestone's link to `id` is unnumbered. @param {import('./graph.mjs').Node} m @param {string} id */
+  const unnumbered = (m, id) => g.constraintsOf(m).some((c) => c.id === id && c.clause === null);
+  /**
+   * The graph as the queue reads it, without the unnumbered links into items when `numberedOnly`
+   * (a milestone under a milestone by c? is the shaping's, and stays).
+   * @param {boolean} numberedOnly
+   */
+  const asItems = (numberedOnly) =>
+    g.all.map((it) => {
+      const d = it.data;
+      const base = { id: String(d.id), kind: String(d.kind), state: String(d.state) };
+      const extra = d.release === undefined ? {} : { release: String(d.release) };
+      if (!g.isMilestone(it)) return { ...base, ...extra, needs: g.needs(it) };
+      const constraints = g.constraintsOf(it).filter((c) => {
+        const target = g.get(c.id);
+        return !(numberedOnly && c.clause === null && target && g.isItem(target));
+      });
+      return { ...base, constraints };
+    });
+  const weightOf = (/** @type {string} */ id) => {
+    const it = g.get(id);
+    return it ? weight(it) : 0;
+  };
+  /** Each item's tier release. @param {boolean} numberedOnly @returns {Map<string, string>} */
+  const tiers = (numberedOnly) => {
+    /** @type {Map<string, string>} */
+    const out = new Map();
+    for (const r of releaseChain(/** @type {any[]} */ (asItems(numberedOnly)), weightOf)) {
+      for (const id of r.closure) if (!out.has(id)) out.set(id, r.id);
+    }
+    return out;
+  };
+  const all = tiers(false);
+  const numbered = tiers(true);
+  const versionOf = (/** @type {string} */ id) => String(g.get(id)?.data.release ?? id);
+
+  /** @type {Map<string, { only: string[], moved: string[] }>} by milestone ID */
+  const byMilestone = new Map();
+  for (const it of g.items) {
+    if (!g.isOpen(it)) continue;
+    const id = String(it.data.id);
+    const full = all.get(id);
+    if (full === undefined || numbered.get(id) === full) continue;
+    const via = g.constraintOf(id).filter((m) => g.isOpen(m) && unnumbered(m, id));
+    if (!via.length) continue;
+    const without = numbered.get(id);
+    for (const m of via) {
+      const entry = byMilestone.get(String(m.data.id)) ?? { only: [], moved: [] };
+      if (without === undefined) entry.only.push(id);
+      else entry.moved.push(`${id} (${versionOf(full)}, else ${versionOf(without)})`);
+      byMilestone.set(String(m.data.id), entry);
+    }
+  }
+  /** @type {string[]} */
+  const out = [];
+  for (const m of g.milestones) {
+    const mid = String(m.data.id);
+    const entry = byMilestone.get(mid);
+    if (!entry) continue;
+    const link = `${mid} ${UNLINKED}`;
+    /** @param {number} n */
+    const items_ = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
+    if (entry.only.length) {
+      out.push(
+        `${m.path}: ${mid}: ${items_(entry.only.length)} ${entry.only.length === 1 ? 'reaches' : 'reach'} a release only through ${link}: ${entry.only.join(', ')}; name the clause each serves, so the queue ranks it by the release it is meant for`,
+      );
+    }
+    if (entry.moved.length) {
+      out.push(
+        `${m.path}: ${mid}: ${items_(entry.moved.length)} ${entry.moved.length === 1 ? 'takes' : 'take'} another release's tier through ${link} than the numbered links give: ${entry.moved.join(', ')}; number the link or drop it, so the queue ranks each by the release it is meant for`,
+      );
+    }
+  }
+  return out;
+}
+
+/**
+ * Warnings, not problems: each milestone that still holds a `constraints` line (HITLD-767). The
+ * link lives on the item as `constraint_of`; the line is read until rc.3, the item side winning,
+ * and `hitld work migrate constraints-on-items` moves it. One line each.
+ * @param {Entry[]} items @returns {string[]}
+ */
+export function retiredConstraintLines(items) {
+  return items
+    .filter((it) => it.data && MILESTONE_KINDS.includes(String(it.data.kind)))
+    .filter((it) => it.data && Object.hasOwn(it.data, 'constraints'))
+    .map(
+      (it) =>
+        `${it.path}: its constraints line is retired (HITLD-767): each item names the clause it serves as constraint_of; run hitld work migrate constraints-on-items (the line is read until rc.3, and an item's own constraint_of wins)`,
     );
 }
 
@@ -136,6 +255,7 @@ export function checkItems(items, layout, { root, onMain = false, authorRoles } 
       return;
     }
     const allowed = allowedKeys(kind, layout);
+    const optionalNames = optionalKeyNames();
     const renamed = renamesFor(kind);
     for (const key of Object.keys(d)) {
       if (Object.hasOwn(RETIRED_KEYS, key) && !allowed.includes(key)) {
@@ -144,8 +264,19 @@ export function checkItems(items, layout, { root, onMain = false, authorRoles } 
       } else if (Object.hasOwn(renamed, key) && !allowed.includes(key)) {
         say(it, `"${key}" is now "${renamed[key]}"; run hitld work migrate`);
         continue;
-      } else if (!allowed.includes(key) && !CODE_KEYS.includes(key)) {
-        say(it, `"${key}" isn't an allowed key for a ${kind}`);
+      } else if (CODE_KEYS.includes(key)) {
+        continue;
+      } else if (!allowed.includes(key)) {
+        // Named once: whether it should be a list depends on a setting that is not on (HITLD-286).
+        say(
+          it,
+          `"${key}" isn't an allowed key for a ${kind}; ${
+            optionalNames.includes(key)
+              ? `turn it on in ${TRACKER_CONFIG_FILE} optional_keys`
+              : `a key of the project's own is declared in ${TRACKER_CONFIG_FILE} fields`
+          }`,
+        );
+        continue;
       }
       if (Array.isArray(d[key]) !== lists.has(key)) {
         say(it, `"${key}" must be ${lists.has(key) ? 'a list' : 'a single value'}`);
@@ -222,9 +353,25 @@ export function checkItems(items, layout, { root, onMain = false, authorRoles } 
   }
 
   const g = buildGraph(items);
-  // A release item carries the version it makes; one release item per version.
+  // A release item carries the version it makes and names its package (HITLD-760); one release
+  // item per package and version. A milestone may name its package too. Every package named must
+  // be declared in policy.json release.packages.
+  const packages = layout.packages ?? [];
+  const declared = new Set(packages.map((p) => p.name));
   /** @type {Map<string, string[]>} */
   const releaseItems = new Map();
+  for (const it of [...g.items, ...g.milestones]) {
+    const pkg = it.data.package;
+    if (pkg === undefined || Array.isArray(pkg)) continue;
+    if (!declared.has(String(pkg))) {
+      say(
+        it,
+        `package ${pkg} is not declared in policy.json release.packages${declared.size ? ` (declared: ${[...declared].join(', ')})` : ''}`,
+      );
+    } else if (it.data.kind === 'work' && it.data.release === undefined) {
+      say(it, 'package is set on a work item with no release; only release items name a package');
+    }
+  }
   for (const it of g.items) {
     const v = it.data.release;
     if (v === undefined || Array.isArray(v)) continue;
@@ -232,12 +379,20 @@ export function checkItems(items, layout, { root, onMain = false, authorRoles } 
       say(it, `release "${v}" isn't a version (such as 0.1.0 or 0.1.0-rc.1)`);
       continue;
     }
-    releaseItems.set(String(v), [...(releaseItems.get(String(v)) ?? []), String(it.data.id)]);
+    if (packages.length > 1 && it.data.package === undefined) {
+      say(
+        it,
+        `release ${v} names no package; ${packages.length} release packages are declared (${[...declared].join(', ')}), so a release item names its package`,
+      );
+    }
+    const pkg = String(it.data.package ?? (packages.length === 1 ? packages[0].name : ''));
+    const key = pkg ? `${pkg}@${v}` : String(v);
+    releaseItems.set(key, [...(releaseItems.get(key) ?? []), String(it.data.id)]);
   }
   for (const [version, ids] of releaseItems) {
     if (ids.length > 1) {
       problems.push(
-        `release ${version}: set on ${ids.join(' and ')}; one release item per version`,
+        `release ${version}: set on ${ids.join(' and ')}; one release item per package and version`,
       );
     }
   }
@@ -266,6 +421,39 @@ export function checkItems(items, layout, { root, onMain = false, authorRoles } 
           say(it, `needs ${n}, which was dropped; it can never be ${milestone ? 'met' : 'ready'}`);
         }
         if (n === d.id) say(it, 'needs itself');
+      }
+    }
+    // The link lives on the item (HITLD-767): each entry names a milestone and a clause it has.
+    if (holdsLinks(it)) {
+      const seen = new Set();
+      for (const s of list(d.constraint_of)) {
+        const l = parseConstraintLink(String(s));
+        if (isBad(l)) {
+          say(it, `constraint_of: ${l.error}`);
+          continue;
+        }
+        const key = `${l.milestone} ${l.clause ?? UNLINKED}`;
+        if (seen.has(key)) say(it, `constraint_of ${key} appears twice`);
+        seen.add(key);
+        const target = g.get(l.milestone);
+        if (!target) {
+          say(it, `constraint_of ${key}: ${l.milestone} doesn't exist`);
+          continue;
+        }
+        if (!g.isMilestone(target)) {
+          say(it, `constraint_of ${key}: ${l.milestone} is a ${target.data.kind}, not a milestone`);
+          continue;
+        }
+        const t = readMilestone(target.data);
+        if (l.clause !== null && !t.clauses.some((c) => c.id === l.clause)) {
+          say(it, `constraint_of ${key}: ${l.milestone} has no clause ${l.clause} in done_when`);
+        }
+        if (t.contributions.some((c) => c.id === d.id)) {
+          say(
+            it,
+            `constraint_of ${l.milestone}, which also lists it as a contribution; it is one or the other`,
+          );
+        }
       }
     }
     if (milestone) {

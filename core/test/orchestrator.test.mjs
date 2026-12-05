@@ -3,18 +3,22 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { sizeItem } from '../lib/dispatch/sizing.mjs';
-import { awaitingMerge, planDispatch, slotsText } from '../lib/dispatch/plan.mjs';
+import { awaitingMerge, planDispatch, queuedBranches, slotsText } from '../lib/dispatch/plan.mjs';
 import { renderBrief } from '../lib/dispatch/brief.mjs';
 import { runDispatchLoop } from '../lib/dispatch/loop.mjs';
 import { startRun } from '../lib/run/run.mjs';
-import { readLedger } from '../lib/ledger/ledger.mjs';
+import { appendEvent, readLedger } from '../lib/ledger/ledger.mjs';
+import { catchUp } from '../lib/run/pulled.mjs';
+import { openStore } from '../lib/store/store.mjs';
 import { createFakeAdapter, FAKE_PROFILES } from '../harness/fake/fake.mjs';
 import { checkHarnessAdapter } from '../harness/interface.mjs';
 import { ContractCall, createClaudeCodeAdapter } from '../harness/claude-code/adapter.mjs';
 import { instructionFor } from '../harness/claude-code/instructions.mjs';
+import { LAUNCHER } from '../harness/claude-code/launch.mjs';
 import { headlessCompletion, subagentCompletion } from '../harness/claude-code/completion.mjs';
 import { recordStatusLine } from '../harness/claude-code/statusline.mjs';
 import { staleFiles } from '../lib/packaging/build.mjs';
@@ -74,6 +78,12 @@ test('sizing: an owner-review area asks for a review pack and does not force tie
     isolation: 'worktree',
   });
   assert.match(brief, /Owner review: the owner reviews ui in person\. Prepare a review pack/);
+  // HITLD-764: inline question JSON holds words the executor guard reads as commands.
+  assert.match(
+    brief,
+    /hitld rights who and hitld precedent match as a JSON file with --file <path>/,
+  );
+  assert.match(brief, /never as inline JSON/);
   const other = sizeItem(
     { ...base, area: 'api', id: 'W-2', touches: ['src/a.js'], body: BODY1 },
     p,
@@ -217,6 +227,15 @@ test('plan: proposals hold nothing; a running dispatch holds its serial resource
   );
   assert.deepEqual(idle.held, []);
   assert.equal(idle.waiting, 2);
+  // Two proposals whose touches overlap are not offered together, and the plan says why
+  // (HITLD-995); W-3 shares only the serial resource, which waits as before.
+  assert.deepEqual(idle.not_together, [
+    {
+      item: 'W-2',
+      with: ['W-1'],
+      why: '100% of its touches overlap W-1, proposed in this plan (dispatch.serialize_overlap_share 0.5): it waits for a later plan',
+    },
+  ]);
   assert.equal(idle.free, 2);
   assert.equal(idle.slots, 'cap 2, 0 running, 2 free');
   // Planned alone, as dispatch start plans it, W-2 starts although W-1 ranks first.
@@ -293,6 +312,88 @@ test('awaiting merge: a verified branch waits until it merges, is reverted or ab
     ]),
     [],
   );
+});
+
+test('queued branches: abandoning a dispatch frees its slot, not its queued branch (HITLD-978)', () => {
+  const events = [
+    { id: 'reported-D-1', event: 'reported', dispatch: 'D-1', item: 'W-1', result: 'done' },
+    { id: 'verified-D-1', event: 'verified', item: 'W-1', result: 'pass', branch: 'hitld/W-1-x' },
+  ];
+  // The watchdog's pair: the ledger's wait ends, the queued branch does not.
+  const abandoned = [
+    ...events,
+    { id: 'a', event: 'abandoned', dispatch: 'D-2', item: 'W-1' },
+    { id: 'u', event: 'unclaimed', item: 'W-1' },
+  ];
+  assert.deepEqual(awaitingMerge(abandoned), []);
+  assert.deepEqual(
+    queuedBranches(abandoned).map((a) => [a.item, a.dispatch, a.branch, a.verified]),
+    [['W-1', 'D-1', 'hitld/W-1-x', 'verified-D-1']],
+  );
+  // Sent back, then its follow-up abandoned: still queued, marked sent back.
+  const sentBack = [
+    ...events,
+    { id: 'v-f', event: 'verified', item: 'W-1', result: 'fail' },
+    { id: 'a', event: 'abandoned', dispatch: 'D-2', item: 'W-1' },
+  ];
+  assert.equal(queuedBranches(sentBack)[0].sent_back, true);
+  // Merged, reverted, or the pass corrected (the owner dropped the branch): no longer queued.
+  for (const end of [
+    { id: 'm', event: 'merged', item: 'W-1' },
+    { id: 'r', event: 'reverted', item: 'W-1' },
+    { id: 'c', event: 'verified', item: 'W-1', result: 'fail', corrects: 'verified-D-1' },
+  ]) {
+    assert.deepEqual(queuedBranches([...abandoned, end]), [], end.event);
+  }
+});
+
+test('a fix for a stuck merge takes one slot past the economize cap; a plain item does not (HITLD-978)', () => {
+  const p = policy();
+  const items = [ready('W-1'), ready('W-2')];
+  const sizes = new Map(items.map((i) => [i.id, sizeItem(i, p)]));
+  const economize = () => ({
+    mode: 'economize',
+    allow: true,
+    reason: 'economize: low headroom',
+    economize: { reduce_concurrency: true },
+  });
+  // A cap of 2, economized to 1, and the one slot taken by work that is not the fix.
+  const running = [
+    { dispatch: 'D-1', item: 'W-9', serial_resources: [], touches: ['src/nine.js'] },
+  ];
+  const at = (/** @type {Record<string, unknown>} */ o) =>
+    planDispatch({
+      queue: [items[0]],
+      sizes,
+      running,
+      cap: 2,
+      capabilities: FAKE_PROFILES.full,
+      gate: economize,
+      ...o,
+    });
+  const plain = at({});
+  assert.equal(plain.cap, 1);
+  assert.deepEqual(plain.start, []);
+  assert.equal(plain.waiting, 1);
+  const fix = at({ mergeFix: true });
+  assert.equal(fix.cap, 1);
+  assert.deepEqual(
+    fix.start.map((s) => s.item),
+    ['W-1'],
+  );
+  assert.match(
+    fix.start[0].notes.join('; '),
+    /fixes a stuck merge: it takes a slot past the cap of 1/,
+  );
+  // One past only: with a fix already past the cap, a second waits.
+  const second = at({
+    mergeFix: true,
+    running: [...running, { dispatch: 'D-2', item: 'W-2', serial_resources: [], touches: [] }],
+  });
+  assert.deepEqual(second.start, []);
+  // A harness that runs one executor at a time has no slot past the cap.
+  const single = at({ mergeFix: true, capabilities: FAKE_PROFILES.minimal });
+  assert.deepEqual(single.start, []);
 });
 
 test('the brief points rather than restates', () => {
@@ -395,14 +496,17 @@ test('the Claude Code adapter: a valid adapter whose calls are instructions for 
       worktree: '/w/D 3',
       briefPath: '/s/b.md',
       resultPath: '/s/r.json',
+      pidPath: '/s/r.pid',
       env: { HITLD_PROJECT_ID: 'p', HITLD_ROLE: 'executor' },
     },
   );
   assert.equal(headless.tool, 'Bash');
-  assert.match(
+  // A durable process (HITLD-746): the launcher starts it in its own process group.
+  assert.equal(
     String(headless.input.command),
-    /^cd '\/w\/D 3' && HITLD_DISPATCH=D-3 HITLD_PROJECT_ID=p HITLD_ROLE=executor claude -p --output-format json --model opus --effort high --permission-mode acceptEdits < \/s\/b.md > \/s\/r.json$/,
+    `cd '/w/D 3' && HITLD_DISPATCH=D-3 HITLD_PROJECT_ID=p HITLD_ROLE=executor node ${LAUNCHER} --credential claude-code --pid /s/r.pid --in /s/b.md --out /s/r.json --err /s/r.stderr -- claude -p --output-format stream-json --verbose --model opus --effort high --permission-mode acceptEdits`,
   );
+  assert.equal(headless.input.run_in_background, false);
 
   /** @type {string[]} */
   const said = [];
@@ -463,6 +567,8 @@ const hook = (script, input, env = {}) =>
   spawnSync(process.execPath, [join(HOOKS, script)], {
     input: JSON.stringify(input),
     encoding: 'utf8',
+    // Outside any checkout: the guard also reads the checkout for a claim (HITLD-781).
+    cwd: tmpdir(),
     env: { PATH: process.env.PATH, ...env },
   });
 
@@ -492,6 +598,19 @@ test('hooks: the report check blocks an executor without a report, once; the gua
     { HITLD_DISPATCH: 'D-4' },
   );
   assert.equal(JSON.parse(headless.stdout).decision, 'block');
+  // The same for a dispatch ID unique by construction (HITLD-74): still an executor.
+  const unique = { HITLD_DISPATCH: 'D-01KAH2Q7RS4XV9TB' };
+  assert.equal(
+    JSON.parse(hook('report-check.mjs', { last_assistant_message: 'hello' }, unique).stdout)
+      .decision,
+    'block',
+  );
+  const uniquePush = hook(
+    'guard.mjs',
+    { tool_name: 'Bash', tool_input: { command: 'git push origin HEAD' } },
+    unique,
+  );
+  assert.equal(JSON.parse(uniquePush.stdout).hookSpecificOutput.permissionDecision, 'deny');
 
   const push = hook('guard.mjs', {
     agent_type: 'human-in-the-lead:executor-tier1',
@@ -571,6 +690,49 @@ test('hooks: the report check blocks an executor without a report, once; the gua
   assert.equal(ownerPush.stdout, '');
 });
 
+test('the guard lets an executor run rights who and precedent match, and no other rights or precedent subcommand (HITLD-740)', () => {
+  /** @param {string} command */
+  const asExecutor = (command) =>
+    hook('guard.mjs', { tool_name: 'Bash', tool_input: { command } }, { HITLD_DISPATCH: 'D-1' })
+      .stdout;
+  const question = `'{"title":"Which port","triggers":[],"reversibility":"reversible"}'`;
+  for (const allowed of [
+    `hitld rights who --question ${question}`,
+    'HITLD_ROLE=executor hitld rights who --file q.json',
+    `node core/bin/hitld.mjs precedent match --question ${question}`,
+    'hitld precedent match --file q.json',
+    'hitld rights who --file q.json && hitld precedent match --file q.json',
+    // Naming items by title and link only reads the tracker (HITLD-807).
+    'hitld work ref W-1,W-2',
+  ]) {
+    assert.equal(asExecutor(allowed), '', allowed);
+  }
+  for (const denied of [
+    // Neighbors of rights who: the commands that ask, show, record or answer.
+    'hitld rights ask --file q.json',
+    'hitld rights record --file q.json --answer A',
+    'hitld rights pending',
+    'hitld rights digest',
+    'hitld rights',
+    'hitld rights whoami',
+    // Neighbors of precedent match: anything that would list, add or change a precedent.
+    'hitld precedent add --file p.json',
+    'hitld precedent list',
+    'hitld precedent',
+    'hitld precedent matches',
+    // An allowed call does not carry a refused one past the guard.
+    'hitld rights who --file q.json && hitld rights ask --file q.json',
+    'hitld precedent match --file q.json; hitld precedent add --file p.json',
+  ]) {
+    assert.match(asExecutor(denied), /"deny"/, denied);
+  }
+  // The owner's session is not an executor's: the guard says nothing there.
+  assert.equal(
+    hook('guard.mjs', { tool_name: 'Bash', tool_input: { command: 'hitld rights ask' } }).stdout,
+    '',
+  );
+});
+
 // --- End to end through the command line ---------------------------------------------------
 
 test('install leaves the status line off by default and accepts --no-statusline', async () => {
@@ -599,6 +761,11 @@ test('install --statusline sets up a consumer: policy, contract, settings, statu
   });
   assert.equal(r.exit, 0, JSON.stringify(r.result));
   assert.equal(r.result.done.policy, 'created');
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(fresh, '.human-in-the-lead/policy.json'), 'utf8')).release,
+    { packages: [{ name: 'fresh', paths: ['**'] }] },
+    'setup declares the first release package (HITLD-783)',
+  );
   assert.equal(r.result.done.claude_md, 'import added');
   const settings = JSON.parse(readFileSync(join(fresh, '.claude/settings.json'), 'utf8'));
   assert.deepEqual(settings.extraKnownMarketplaces['human-in-the-lead'].source, {
@@ -635,11 +802,12 @@ test('a run end to end: plan, dispatch, complete, merge, refill, follow-up', asy
 
   const start = await c.hitld(['dispatch', 'start', 'W-1']);
   assert.equal(start.exit, 0, JSON.stringify(start.result));
-  assert.equal(start.result.dispatch, 'D-1');
+  const d = start.result.dispatch;
+  assert.match(d, /^D-[0-9A-HJKMNP-TV-Z]{16}$/);
   assert.equal(start.result.instruction.tool, 'Agent');
-  assert.equal(start.result.instruction.input.name, 'D-1');
+  assert.equal(start.result.instruction.input.name, d);
   assert.equal(
-    (await c.hitld(['dispatch', 'handle', '--dispatch', 'D-1', '--harness-ref', 'agent-1'])).exit,
+    (await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', 'agent-1'])).exit,
     0,
   );
 
@@ -665,7 +833,7 @@ test('a run end to end: plan, dispatch, complete, merge, refill, follow-up', asy
     'dispatch',
     'complete',
     '--dispatch',
-    'D-1',
+    d,
     '--report-file',
     note,
     '--tokens',
@@ -688,25 +856,150 @@ test('a run end to end: plan, dispatch, complete, merge, refill, follow-up', asy
     'dispatch',
     'follow-up',
     '--dispatch',
-    'D-1',
+    d,
     '--message',
     'Also add mul.',
   ]);
   assert.equal(follow.exit, 0, JSON.stringify(follow.result));
   assert.equal(follow.result.instruction.tool, 'SendMessage');
   assert.equal(follow.result.instruction.input.to, 'agent-1');
-  const events = readLedger(
-    /** @type {any} */ ({
-      read: (/** @type {string} */ k) =>
-        k === 'ledger.jsonl'
-          ? readFileSync(join(c.data, 'human-in-the-lead/orch-fixture/ledger.jsonl'), 'utf8')
-          : null,
-    }),
-  ).events;
+  const events = readLedger(openStore(join(c.data, 'human-in-the-lead/orch-fixture'))).events;
   const kinds = events.map((e) => e.event);
   for (const k of ['dispatched', 'started', 'reported', 'verified', 'merged'])
     assert.ok(kinds.includes(k), k);
   assert.equal(events.find((e) => e.event === 'reported')?.tokens, 5000);
+});
+
+test('dispatch complete asks again for a report whose branch is not a branch name or not in the repository, and accepts the corrected one (HITLD-280, HITLD-935)', async () => {
+  const c = makeConsumer();
+  recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+  assert.equal((await c.hitld(['run', 'start'])).exit, 0);
+  const sha = git(c.root, 'rev-parse', 'HEAD');
+  // A note written inside the parenthetical, as in the issue, is a parse error: refused before
+  // anything is recorded (HITLD-748), naming the same fix.
+  const start = await c.hitld(['dispatch', 'start', 'W-1']);
+  const d1 = start.result.dispatch;
+  await c.hitld(['dispatch', 'handle', '--dispatch', d1, '--harness-ref', 'agent-W-1']);
+  const note1 = join(c.base, 'W-1.txt');
+  writeFileSync(
+    note1,
+    report({ item: 'W-1', sha, branch: start.result.branch }).replace(
+      `(branch ${start.result.branch})`,
+      `(branch worktree-agent-a1; NOT renamed to ${start.result.branch}, because the hook refused it.)`,
+    ),
+  );
+  const refused = await c.hitld(['dispatch', 'complete', '--dispatch', d1, '--report-file', note1]);
+  assert.equal(refused.result.error, 'report-shape', JSON.stringify(refused.result));
+  assert.ok(
+    refused.result.report_errors.some((/** @type {string} */ e) =>
+      /not a valid branch name.*deviations/.test(e),
+    ),
+    JSON.stringify(refused.result),
+  );
+  // A well-formed name that no branch in the repository has: the merge would reject it as
+  // missing and tell no one. Refused before anything is recorded (HITLD-935), so the dispatch is
+  // still in flight and the corrected report is accepted, not answered `already`.
+  const ledger = () => readLedger(openStore(join(c.data, 'human-in-the-lead/orch-fixture'))).events;
+  const start2 = await c.hitld(['dispatch', 'start', 'W-2']);
+  assert.equal(start2.exit, 0, JSON.stringify(start2.result));
+  const d2 = start2.result.dispatch;
+  const branch2 = start2.result.branch;
+  await c.hitld(['dispatch', 'handle', '--dispatch', d2, '--harness-ref', 'agent-W-2']);
+  const note2 = join(c.base, 'W-2.txt');
+  const complete2 = (/** @type {string} */ text) => {
+    writeFileSync(note2, text);
+    return c.hitld(['dispatch', 'complete', '--dispatch', d2, '--report-file', note2]);
+  };
+  const missing = await complete2(report({ item: 'W-2', sha, branch: 'hitld/W-2-no-such-branch' }));
+  assert.equal(missing.exit, 1, JSON.stringify(missing.result));
+  assert.equal(missing.result.error, 'report-errors', JSON.stringify(missing.result));
+  assert.ok(
+    missing.result.report_errors.some((/** @type {string} */ e) =>
+      /hitld\/W-2-no-such-branch in its commit line, which is not a branch in the repository/.test(
+        e,
+      ),
+    ),
+    JSON.stringify(missing.result),
+  );
+  assert.match(missing.result.next, new RegExp(`hitld dispatch complete --dispatch ${d2} again`));
+  // A report about another item is refused the same way.
+  const other = await complete2(report({ item: 'W-1', sha, branch: branch2 }));
+  assert.equal(other.result.error, 'report-errors', JSON.stringify(other.result));
+  assert.match(other.result.report_errors[0], /is about W-1, not W-2/);
+  assert.ok(
+    !ledger().some((e) => e.dispatch === d2 && e.event === 'reported'),
+    'nothing is recorded for a report with errors',
+  );
+  // The corrected report: accepted (the dispatch is still in flight), recorded once, and its
+  // branch queued to merge.
+  git(c.root, 'branch', branch2, sha);
+  const corrected = await complete2(report({ item: 'W-2', sha, branch: branch2 }));
+  assert.equal(corrected.exit, 0, JSON.stringify(corrected.result));
+  assert.equal(corrected.result.already, undefined, 'not answered already');
+  assert.equal(corrected.result.result, 'done');
+  assert.equal(corrected.result.queued_to_merge, branch2);
+  assert.equal(corrected.result.report_errors, undefined);
+  assert.deepEqual(
+    ledger()
+      .filter((e) => [`reported-${d2}`, `verified-${d2}`].includes(String(e.id)))
+      .map((e) => e.event),
+    ['reported', 'verified'],
+  );
+});
+
+test('dispatch complete refuses a report with parse errors and records nothing, then records the corrected one once (HITLD-748)', async () => {
+  const c = makeConsumer();
+  recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+  assert.equal((await c.hitld(['run', 'start'])).exit, 0);
+  const sha = git(c.root, 'rev-parse', 'HEAD');
+  const s = await c.hitld(['dispatch', 'start', 'W-1']);
+  assert.equal(s.exit, 0, JSON.stringify(s.result));
+  const d = s.result.dispatch;
+  const branch = s.result.branch;
+  git(c.root, 'branch', branch, sha);
+  await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', 'agent-1']);
+  const ledger = () =>
+    readLedger(openStore(join(c.data, 'human-in-the-lead/orch-fixture'))).events.filter(
+      (e) => e.dispatch === d,
+    );
+  const note = join(c.base, 'note-748.txt');
+  const complete = (/** @type {string} */ text) => {
+    writeFileSync(note, text);
+    return c.hitld(['dispatch', 'complete', '--dispatch', d, '--report-file', note]);
+  };
+  const good = report({ item: 'W-1', sha, branch });
+
+  // The three shapes seen in the first self-hosting run: each refused, naming the line to fix,
+  // with nothing recorded, so the dispatch stays in flight and can still be completed.
+  for (const [bad, re] of /** @type {[string, RegExp][]} */ ([
+    [good.replace(`(branch ${branch})`, `(branch ${branch}) after close`), /commit must be/],
+    [good.replace('  - node --test', '- node --test'), /unexpected line: - node --test/],
+    [`## Report\n\n${good}`, /unexpected line: ## Report/],
+  ])) {
+    const refused = await complete(bad);
+    assert.notEqual(refused.exit, 0, JSON.stringify(refused.result));
+    assert.equal(refused.result.error, 'report-shape', JSON.stringify(refused.result));
+    assert.ok(
+      refused.result.report_errors.some((/** @type {string} */ e) => re.test(e)),
+      JSON.stringify(refused.result),
+    );
+    assert.match(refused.result.message, re);
+    assert.match(refused.result.next, new RegExp(`dispatch complete --dispatch ${d} again`));
+    assert.deepEqual(
+      ledger().map((e) => e.event),
+      ['dispatched', 'started'],
+      'nothing recorded',
+    );
+  }
+
+  // The executor resends: recorded once, as today, and queued.
+  const done = await complete(good);
+  assert.equal(done.exit, 0, JSON.stringify(done.result));
+  assert.equal(done.result.queued_to_merge, branch, JSON.stringify(done.result));
+  assert.equal(ledger().filter((e) => e.event === 'reported').length, 1);
+  const again = await complete(good);
+  assert.equal(again.result.already, true, JSON.stringify(again.result));
+  assert.equal(ledger().filter((e) => e.event === 'reported').length, 1);
 });
 
 test('dispatch start takes any ready item a free slot allows; finished work awaits merge (HITLD-153)', async () => {
@@ -738,26 +1031,28 @@ test('dispatch start takes any ready item a free slot allows; finished work awai
   assert.ok(!proposed.includes('W-4') && !proposed.includes('W-5'));
 
   // Two items the plan did not propose start past the ones it ranks higher.
-  for (const [id, d] of [
-    ['W-4', 'D-1'],
-    ['W-5', 'D-2'],
-  ]) {
+  const ids = [];
+  for (const id of ['W-4', 'W-5']) {
     const s = await c.hitld(['dispatch', 'start', id]);
     assert.equal(s.exit, 0, JSON.stringify(s.result));
-    assert.equal(s.result.dispatch, d);
+    const d = s.result.dispatch;
+    assert.match(d, /^D-[0-9A-HJKMNP-TV-Z]{16}$/);
+    ids.push(d);
     await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', `agent-${d}`]);
   }
+  const [d1, d2] = ids;
   // No slot is free: the refusal names the slots, their holders and what frees one, as the plan does.
   const full = await c.hitld(['dispatch', 'start', 'W-1']);
   assert.equal(full.result.error, 'not-planned');
   const words =
-    'cap 2, 2 running (D-1 on W-4, D-2 on W-5), 0 free: a slot frees when one of them reports or is abandoned';
+    `cap 2, 2 running (${d1} on W-4, ${d2} on W-5), 0 free: ` +
+    'a slot frees when one of them reports or is abandoned';
   assert.equal(full.result.message, `W-1 is ready but no slot is free: ${words}`);
   assert.equal((await c.hitld(['dispatch', 'plan'])).result.slots, words);
   const hand = await c.hitld(['dispatch', 'start', 'W-1', '--by-hand']);
   assert.equal(hand.result.message, `W-1 is ready but no slot is free: ${words}`);
 
-  // D-1 finishes W-4 on its branch: the work awaits merge, takes no slot and is not planned again.
+  // The first dispatch finishes W-4 on its branch: the work awaits merge, takes no slot and is not planned again.
   const branch = 'hitld/W-4-four';
   git(c.root, 'switch', '-q', '-c', branch);
   put(c.root, {
@@ -776,20 +1071,36 @@ test('dispatch start takes any ready item a free slot allows; finished work awai
   git(c.root, 'switch', '-q', 'main');
   const note = join(c.base, 'note-4.txt');
   writeFileSync(note, report({ item: 'W-4', sha, branch }));
-  const done = await c.hitld(['dispatch', 'complete', '--dispatch', 'D-1', '--report-file', note]);
+  const done = await c.hitld(['dispatch', 'complete', '--dispatch', d1, '--report-file', note]);
   assert.equal(done.exit, 0, JSON.stringify(done.result));
   const refill = done.result.refill;
   assert.equal(refill.free, 1);
   assert.ok(!refill.start.some((/** @type {any} */ s) => s.item === 'W-4'));
   assert.deepEqual(
     refill.awaiting_merge.map((/** @type {any} */ a) => [a.item, a.dispatch, a.branch]),
-    [['W-4', 'D-1', branch]],
+    [['W-4', d1, branch]],
   );
+  // The plan and the run's status show the merge backlog, split by what each branch waits on
+  // (HITLD-1046): one below a batch holds nothing.
+  const backlog = refill.merge_backlog;
+  assert.equal(backlog.total, 1);
+  assert.deepEqual(backlog.merge_queue.items, ['W-4']);
+  assert.equal(backlog.merge_queue.oldest, 'W-4');
+  assert.equal(typeof backlog.merge_queue.oldest_waited, 'string');
+  assert.deepEqual([backlog.owner.count, backlog.checks.count], [0, 0]);
+  assert.deepEqual([backlog.batch_max, backlog.hold], [4, false]);
+  assert.deepEqual(refill.owner_queue, { waiting: 0, max: 4, full: false, deferred: [] });
+  const status = (await c.hitld(['run', 'status'])).result.merge_backlog;
+  assert.deepEqual(status.merge_queue.items, ['W-4']);
+  assert.equal(status.merge_queue.oldest_since, backlog.merge_queue.oldest_since);
   const ready = await c.hitld(['ready']);
   assert.ok(!ready.result.queue.some((/** @type {any} */ q) => q.id === 'W-4'));
   const again = await c.hitld(['dispatch', 'start', 'W-4']);
   assert.equal(again.result.error, 'not-planned');
-  assert.match(again.result.message, /^W-4 awaits merge: D-1 reported it done on hitld\/W-4-four/);
+  assert.match(
+    again.result.message,
+    new RegExp(`^W-4 awaits merge: ${d1} reported it done on hitld/W-4-four`),
+  );
 
   // The branch merges: W-4 no longer awaits, and the tracker on main says it is done.
   const merged = await c.hitld(['merge']);
@@ -805,7 +1116,8 @@ test('an item awaiting merge is planned again once its pass is corrected away (H
   assert.equal((await c.hitld(['run', 'start'])).exit, 0);
   const s = await c.hitld(['dispatch', 'start', 'W-2']);
   assert.equal(s.exit, 0, JSON.stringify(s.result));
-  await c.hitld(['dispatch', 'handle', '--dispatch', 'D-1', '--harness-ref', 'agent-1']);
+  const d = s.result.dispatch;
+  await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', 'agent-1']);
   const branch = s.result.branch;
   git(c.root, 'switch', '-q', '-c', branch);
   put(c.root, { 'src/other.js': 'export const one = 1;\nexport const two = 2;\n' });
@@ -814,7 +1126,7 @@ test('an item awaiting merge is planned again once its pass is corrected away (H
   git(c.root, 'switch', '-q', 'main');
   const note = join(c.base, 'note-2.txt');
   writeFileSync(note, report({ item: 'W-2', sha, branch }));
-  const done = await c.hitld(['dispatch', 'complete', '--dispatch', 'D-1', '--report-file', note]);
+  const done = await c.hitld(['dispatch', 'complete', '--dispatch', d, '--report-file', note]);
   assert.deepEqual(
     done.result.refill.awaiting_merge.map((/** @type {any} */ a) => a.item),
     ['W-2'],
@@ -828,7 +1140,7 @@ test('an item awaiting merge is planned again once its pass is corrected away (H
       event: 'verified',
       item: 'W-2',
       result: 'fail',
-      corrects: 'verified-D-1',
+      corrects: `verified-${d}`,
       notes: 'the owner dropped the branch',
     }),
   ]);
@@ -838,17 +1150,164 @@ test('an item awaiting merge is planned again once its pass is corrected away (H
   assert.ok(plan.result.start.some((/** @type {any} */ x) => x.item === 'W-2'));
 });
 
+test('an item closed on its queued branch stays out of the plan and the ready count once its dispatch is abandoned; a fix for its stuck merge starts at the economize cap (HITLD-978)', async () => {
+  const extra = (
+    /** @type {string} */ id,
+    /** @type {string} */ title,
+    /** @type {string} */ file,
+  ) => ({
+    [`work/items/${id}-${title.toLowerCase()}.md`]: item({
+      id,
+      title,
+      kind: 'work',
+      state: 'planned',
+      touches: [file],
+    }),
+  });
+  const c = makeConsumer({
+    policy: { execution: { max_executors: { value: 2 } } },
+    files: { ...extra('W-4', 'Four', 'src/four.js'), ...extra('W-5', 'Five', 'src/five.js') },
+  });
+  recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+  assert.equal((await c.hitld(['run', 'start'])).exit, 0);
+  const s = await c.hitld(['dispatch', 'start', 'W-4']);
+  assert.equal(s.exit, 0, JSON.stringify(s.result));
+  const d1 = s.result.dispatch;
+  await c.hitld(['dispatch', 'handle', '--dispatch', d1, '--harness-ref', 'agent-1']);
+
+  // W-4 is closed on its branch, which is queued to merge.
+  const branch = 'hitld/W-4-four';
+  git(c.root, 'switch', '-q', '-c', branch);
+  put(c.root, {
+    'src/four.js': 'export const four = 4;\n',
+    'work/items/W-4-four.md': item({
+      id: 'W-4',
+      title: 'Four',
+      kind: 'work',
+      state: 'done',
+      touches: ['src/four.js'],
+    }),
+  });
+  git(c.root, 'add', '-A');
+  git(c.root, 'commit', '-q', '-m', 'W-4');
+  const sha = git(c.root, 'rev-parse', 'HEAD');
+  git(c.root, 'switch', '-q', 'main');
+  const note = join(c.base, 'note-4.txt');
+  writeFileSync(note, report({ item: 'W-4', sha, branch }));
+  const done = await c.hitld(['dispatch', 'complete', '--dispatch', d1, '--report-file', note]);
+  assert.equal(done.exit, 0, JSON.stringify(done.result));
+  assert.equal(done.result.queued_to_merge, branch);
+
+  // The merge queue sends the branch back, its follow-up is dispatched, and the session dies: the
+  // next one abandons the follow-up and unclaims W-4. The branch still closes W-4 and still waits
+  // to merge, so W-4 is not ready work.
+  const back = await c.hitld([
+    'ledger',
+    'append',
+    JSON.stringify({ event: 'verified', item: 'W-4', result: 'fail', branch, notes: 'checks' }),
+  ]);
+  assert.equal(back.exit, 0, JSON.stringify(back.result));
+  const follow = await c.hitld(['dispatch', 'follow-up', '--dispatch', d1, '--message', 'fix it']);
+  assert.equal(follow.exit, 0, JSON.stringify(follow.result));
+  // The watchdog abandons the follow-up and unclaims W-4, with the events it writes.
+  const store = openStore(join(c.data, 'human-in-the-lead/orch-fixture'));
+  const fd = follow.result.dispatch;
+  appendEvent(store, { event: 'abandoned', dispatch: fd, item: 'W-4', notes: 'the watchdog' });
+  appendEvent(store, { event: 'unclaimed', item: 'W-4', notes: `after abandoning ${fd}` });
+  assert.equal(catchUp(store, undefined), true);
+  const as = {};
+  const plan = await c.hitld(['dispatch', 'plan'], as);
+  assert.ok(!plan.result.start.some((/** @type {any} */ x) => x.item === 'W-4'));
+  assert.deepEqual(
+    plan.result.awaiting_merge.map((/** @type {any} */ a) => [
+      a.item,
+      a.dispatch,
+      a.branch,
+      a.sent_back,
+    ]),
+    [['W-4', d1, branch, true]],
+  );
+  assert.equal(plan.result.running, 0);
+  const ready = await c.hitld(['ready'], as);
+  assert.ok(ready.result.queue.length > 0);
+  assert.ok(!ready.result.queue.some((/** @type {any} */ q) => q.id === 'W-4'));
+  const again = await c.hitld(['dispatch', 'start', 'W-4'], as);
+  assert.equal(again.result.error, 'not-planned');
+  assert.match(again.result.message, /^W-4 awaits merge: .* on hitld\/W-4-four/);
+
+  // Headroom falls into economize: the cap of 2 becomes 1, and W-5 takes that slot.
+  recordStatusLine(
+    JSON.stringify({
+      session_id: 's-1',
+      workspace: { project_dir: c.root },
+      rate_limits: {
+        five_hour: { used_percentage: 10, resets_at: Math.floor(Date.now() / 1000) + 3600 },
+        seven_day: { used_percentage: 65, resets_at: Math.floor(Date.now() / 1000) + 86400 },
+      },
+    }),
+    { cwd: c.root, env: c.env },
+  );
+  const economized = await c.hitld(['dispatch', 'plan'], as);
+  assert.equal(economized.result.gate.mode, 'economize', JSON.stringify(economized.result.gate));
+  assert.equal(economized.result.cap, 1);
+  const five = await c.hitld(['dispatch', 'start', 'W-5'], as);
+  assert.equal(five.exit, 0, JSON.stringify(five.result));
+  const handle = (/** @type {string} */ d, /** @type {string} */ ref) =>
+    c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', ref], as);
+  await handle(five.result.dispatch, 'agent-5');
+
+  // At the cap, a plain item is refused; the fix for W-4's stuck merge starts past it.
+  const plain = await c.hitld(['dispatch', 'start', 'W-1'], as);
+  assert.equal(plain.result.error, 'not-planned');
+  assert.match(plain.result.message, /^W-1 is ready but no slot is free: cap 1, 1 running/);
+  const fix = await c.hitld(['dispatch', 'start', 'W-1', '--fixes-merge', 'W-4'], as);
+  assert.equal(fix.exit, 0, JSON.stringify(fix.result));
+  assert.deepEqual(fix.result.fixes_merge, { item: 'W-4', branch });
+  assert.equal(fix.result.past_cap, true);
+  const dispatched = readLedger(
+    openStore(join(c.data, 'human-in-the-lead/orch-fixture')),
+  ).events.find((e) => e.event === 'dispatched' && e.dispatch === fix.result.dispatch);
+  assert.equal(dispatched?.notes, `fixes the stuck merge of W-4 on ${branch}`);
+  await handle(fix.result.dispatch, 'agent-1b');
+  // One past the cap only; and only for a merge that is awaited.
+  const second = await c.hitld(['dispatch', 'start', 'W-2', '--fixes-merge', branch], as);
+  assert.equal(second.result.error, 'not-planned');
+  const notStuck = await c.hitld(['dispatch', 'start', 'W-2', '--fixes-merge', 'W-5'], as);
+  assert.equal(notStuck.result.error, 'not-awaiting');
+
+  // The owner drops the branch: the pass is corrected, and W-4 is ready work again.
+  const dropped = await c.hitld(
+    [
+      'ledger',
+      'append',
+      JSON.stringify({
+        event: 'verified',
+        item: 'W-4',
+        result: 'fail',
+        corrects: `verified-${d1}`,
+        notes: 'the owner dropped the branch',
+      }),
+    ],
+    as,
+  );
+  assert.equal(dropped.exit, 0, JSON.stringify(dropped.result));
+  const released = await c.hitld(['ready'], as);
+  assert.deepEqual(released.result.awaiting_merge, []);
+  assert.ok(released.result.queue.some((/** @type {any} */ q) => q.id === 'W-4'));
+});
+
 test('kill and resume: a dispatch recorded but never started is abandoned; a live one is adopted', async () => {
   const c = makeConsumer();
   recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
   await c.hitld(['run', 'start']);
-  await c.hitld(['dispatch', 'start', 'W-1']); // killed before the Agent call
-  await c.hitld(['dispatch', 'start', 'W-2']); // killed after the call, before "started"
+  // The first is killed before the Agent call, the second after the call, before "started".
+  const d1 = (await c.hitld(['dispatch', 'start', 'W-1'])).result.dispatch;
+  const d2 = (await c.hitld(['dispatch', 'start', 'W-2'])).result.dispatch;
   const fresh = { env: { HITLD_SESSION: 'second-session' } };
-  const resumed = await c.hitld(['run', 'resume', '--live', 'D-2', '--force'], fresh);
+  const resumed = await c.hitld(['run', 'resume', '--live', d2, '--force'], fresh);
   assert.equal(resumed.exit, 0, JSON.stringify(resumed.result));
-  assert.deepEqual(resumed.result.abandoned, ['D-1']);
-  assert.deepEqual(resumed.result.adopted, ['D-2']);
+  assert.deepEqual(resumed.result.abandoned, [d1]);
+  assert.deepEqual(resumed.result.adopted, [d2]);
   const plan = await c.hitld(['dispatch', 'plan'], fresh);
   assert.ok(
     plan.result.start.some((/** @type {any} */ s) => s.item === 'W-1'),
@@ -924,11 +1383,14 @@ test('tier 3 runs headless in a worktree from hitld env; its JSON result complet
   assert.equal(start.result.instruction.tool, 'Bash');
   assert.ok(existsSync(start.result.worktree), 'the worktree exists');
   assert.equal(git(start.result.worktree, 'branch', '--show-current'), start.result.branch);
+  const d = start.result.dispatch;
   assert.match(
     start.result.instruction.input.command,
-    /HITLD_DISPATCH=D-1 HITLD_PROJECT_ID=orch-fixture HITLD_ROLE=executor claude -p/,
+    new RegExp(
+      `HITLD_DISPATCH=${d} HITLD_PROJECT_ID=orch-fixture HITLD_ROLE=executor node \\S+launch\\.mjs .* -- claude -p`,
+    ),
   );
-  await c.hitld(['dispatch', 'handle', '--dispatch', 'D-1', '--harness-ref', 'bash-7']);
+  await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', 'bash-7']);
   const resultFile = start.result.on_complete.split('--result-file ')[1];
   writeFileSync(
     resultFile,
@@ -950,7 +1412,7 @@ test('tier 3 runs headless in a worktree from hitld env; its JSON result complet
     'dispatch',
     'complete',
     '--dispatch',
-    'D-1',
+    d,
     '--result-file',
     resultFile,
   ]);
@@ -963,7 +1425,7 @@ test('tier 3 runs headless in a worktree from hitld env; its JSON result complet
     'dispatch',
     'follow-up',
     '--dispatch',
-    'D-1',
+    d,
     '--message',
     'Keep the name.',
   ]);
@@ -977,25 +1439,20 @@ test('a completion records its start estimate, refuses a figure far above it, an
   assert.equal((await c.hitld(['run', 'start'])).exit, 0);
   const s = await c.hitld(['dispatch', 'start', 'W-2']);
   assert.equal(s.exit, 0, JSON.stringify(s.result));
-  await c.hitld(['dispatch', 'handle', '--dispatch', 'D-1', '--harness-ref', 'agent-1']);
-  const ledger = () =>
-    readLedger(
-      /** @type {any} */ ({
-        read: (/** @type {string} */ k) =>
-          k === 'ledger.jsonl'
-            ? readFileSync(join(c.data, 'human-in-the-lead/orch-fixture/ledger.jsonl'), 'utf8')
-            : null,
-      }),
-    ).events;
+  const d = s.result.dispatch;
+  await c.hitld(['dispatch', 'handle', '--dispatch', d, '--harness-ref', 'agent-1']);
+  const ledger = () => readLedger(openStore(join(c.data, 'human-in-the-lead/orch-fixture'))).events;
   const estimate = ledger().find((e) => e.event === 'dispatched')?.estimate_tokens;
   assert.ok(typeof estimate === 'number' && estimate > 0, 'the dispatch started with an estimate');
+  // The branch is there, as an executor's would be: a report naming a missing one is refused.
+  git(c.root, 'branch', s.result.branch, git(c.root, 'rev-parse', 'HEAD'));
   const note = join(c.base, 'note-436.txt');
   writeFileSync(note, report({ item: 'W-2', sha: 'abc1234', branch: s.result.branch }));
 
   // A cache-read total, many times the estimate: refused, and nothing is recorded or released.
   const huge = estimate * 5;
   const complete = (/** @type {string[]} */ more) =>
-    c.hitld(['dispatch', 'complete', '--dispatch', 'D-1', '--report-file', note, ...more]);
+    c.hitld(['dispatch', 'complete', '--dispatch', d, '--report-file', note, ...more]);
   const refused = await complete(['--tokens', String(huge)]);
   assert.equal(refused.result.error, 'tokens-over-estimate', JSON.stringify(refused.result));
   assert.match(refused.result.message, /never cache reads/);
@@ -1039,7 +1496,7 @@ test('a completion records its start estimate, refuses a figure far above it, an
   const sum = await c.hitld(['ledger', 'summary']);
   assert.deepEqual(sum.result.estimate_vs_actual.by_dispatch, [
     {
-      dispatch: 'D-1',
+      dispatch: d,
       item: 'W-2',
       estimate_tokens: estimate,
       estimate_source: 'default',
@@ -1051,4 +1508,114 @@ test('a completion records its start estimate, refuses a figure far above it, an
   ]);
   // The correction is not a second completion: the dispatch is still done once.
   assert.equal((await complete([])).result.already, true);
+});
+
+test('ready and the plan name the next release, give each item its tier and keys, and list work outside every release (HITLD-995)', async () => {
+  const c = makeConsumer({
+    files: {
+      // The release needs W-2 only: W-1 unblocks more, but W-2 serves the next release.
+      'work/items/W-9-release.md': item({
+        id: 'W-9',
+        title: 'Release 0.2.0',
+        kind: 'work',
+        state: 'planned',
+        release: '0.2.0',
+        needs: ['W-2'],
+        touches: ['CHANGELOG.md'],
+      }),
+    },
+  });
+  const ready = await c.hitld(['ready']);
+  assert.equal(ready.exit, 0, JSON.stringify(ready.result));
+  assert.deepEqual(
+    ready.result.queue.map((/** @type {any} */ q) => q.id),
+    ['W-2', 'W-1'],
+  );
+  assert.deepEqual(
+    [ready.result.next_release.id, ready.result.next_release.release],
+    ['W-9', '0.2.0'],
+  );
+  assert.deepEqual(
+    [
+      ready.result.next_release.ready,
+      ready.result.next_release.blocked,
+      ready.result.next_release.awaiting_merge,
+    ],
+    [1, 1, 0],
+    'W-2 is ready; the release item itself waits for it',
+  );
+  const w2 = ready.result.queue[0].rank;
+  assert.deepEqual(
+    [w2.release, w2.release_version, w2.release_tier, w2.releases_behind],
+    ['W-9', '0.2.0', 0, 1],
+  );
+  for (const k of ['feeds_decisions', 'longest_path_tokens', 'unblocks_in_tier', 'estimate_tokens'])
+    assert.equal(typeof w2[k], 'number', k);
+  assert.equal(ready.result.queue[1].rank.release, null);
+  assert.deepEqual(
+    ready.result.outside_releases.map((/** @type {any} */ o) => o.id),
+    ['W-1'],
+  );
+  assert.ok('waited_days' in ready.result.outside_releases[0]);
+
+  recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+  await c.hitld(['run', 'start']);
+  const plan = await c.hitld(['dispatch', 'plan']);
+  assert.equal(plan.exit, 0, JSON.stringify(plan.result));
+  assert.equal(plan.result.start[0].item, 'W-2');
+  assert.equal(plan.result.start[0].rank.release, 'W-9');
+  assert.equal(plan.result.next_release.id, 'W-9');
+  assert.deepEqual(
+    plan.result.outside_releases.map((/** @type {any} */ o) => o.id),
+    ['W-1'],
+  );
+});
+
+test('when the next release has nothing ready, the plan says so and offers the next tier (HITLD-995)', async () => {
+  const c = makeConsumer({
+    files: {
+      // W-10 waits on W-3, which waits on W-1 (still proposed); W-11 needs W-10 and W-2.
+      'work/items/W-1-add-numbers.md': item({
+        id: 'W-1',
+        title: 'Add numbers',
+        kind: 'work',
+        state: 'proposed',
+        touches: ['src/calc.js'],
+      }),
+      'work/items/W-10-release.md': item({
+        id: 'W-10',
+        title: 'Release 0.2.0',
+        kind: 'work',
+        state: 'planned',
+        release: '0.2.0',
+        needs: ['W-3'],
+      }),
+      'work/items/W-11-release.md': item({
+        id: 'W-11',
+        title: 'Release 0.3.0',
+        kind: 'work',
+        state: 'planned',
+        release: '0.3.0',
+        needs: ['W-10', 'W-2'],
+      }),
+    },
+  });
+  recordStatusLine(STATUS_INPUT(c.root), { cwd: c.root, env: c.env });
+  await c.hitld(['run', 'start']);
+  const plan = await c.hitld(['dispatch', 'plan']);
+  assert.equal(plan.exit, 0, JSON.stringify(plan.result));
+  assert.equal(plan.result.next_release.id, 'W-10');
+  assert.equal(plan.result.next_release.ready, 0);
+  assert.ok(
+    plan.result.notes.some((/** @type {string} */ n) =>
+      /^the next release W-10 \(0\.2\.0\) has nothing ready: .*the plan offers the next tier, W-11 \(0\.3\.0\)$/.test(
+        n,
+      ),
+    ),
+    JSON.stringify(plan.result.notes),
+  );
+  assert.deepEqual(
+    plan.result.start.map((/** @type {any} */ s) => [s.item, s.rank.release]),
+    [['W-2', 'W-11']],
+  );
 });

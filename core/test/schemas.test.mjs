@@ -7,6 +7,25 @@ const registry = schemas();
 /** A valid example of every stand-alone data file, from the design where it gives one. */
 const examples = {
   // Part 10.5: a recorded triage verdict, in the private store.
+  invariants: {
+    schema_version: 1,
+    area: 'cache',
+    tests_dir: 'test/adversary',
+    fix_parent: 'W-1',
+    invariants: [
+      {
+        id: 'key-round-trip',
+        statement: 'A cache key read back after writing is the same key.',
+        checked: '2026-11-20',
+        form: 'round-trip',
+        module: 'src/key.js',
+        target: 'writeKey',
+        inverse: 'readKey',
+        args: [{ type: 'string', chars: 'ab:/', max_length: 12 }],
+        runs: 500,
+      },
+    ],
+  },
   'security-records': {
     schema_version: 1,
     kind: 'verdicts',
@@ -67,6 +86,13 @@ const examples = {
     jobs: {
       digest: { at: '2026-11-14T12:00:00Z', through: 'E-41', trust_through: 7 },
       'review:owner': { at: '2026-11-14T12:00:00Z', trust_through: 9 },
+      // HITLD-74: how many events of each ledger file the job had read.
+      report: {
+        at: '2026-11-14T12:00:00Z',
+        through: 'E-01KAH2Q7RS4XV9TB',
+        trust_through: 9,
+        files: { 'ledger.jsonl': 41, 'ledger/w-0123456789abcdef.jsonl': 3 },
+      },
     },
   },
   // Part 13.4: the person file, with a declared limit and a share between projects.
@@ -174,6 +200,18 @@ const examples = {
     estimate_tokens: 180000,
     classification: 'public',
     opened_from: ['SIG-88'],
+  },
+  // Design part 2.2, step 3: a checked reproduction, as kept with its test (HITLD-30).
+  reproduction: {
+    schema_version: 1,
+    signal: 'SIG-7',
+    verdict: 'reproduced',
+    base: '0123456789abcdef0123456789abcdef01234567',
+    test: 'test/mean.test.js',
+    failing: ['mean of two numbers'],
+    expected_failure: 'mean([2, 4]) should be 3',
+    runs: 2,
+    checked_at: '2026-11-20T12:00:00.000Z',
   },
   // signals/SIG-1-definition-of-ready.md in this repository, as parsed front matter.
   signal: {
@@ -377,6 +415,20 @@ const examples = {
       wall_ms: 12,
       categories: { policy: { score: 1, scenarios: 1 } },
     },
+  },
+  views: {
+    schema_version: 1,
+    title: 'Team board',
+    panels: [
+      { id: 'by-team', title: 'Open work by team', type: 'bar', group_by: 'team' },
+      {
+        id: 'sized',
+        title: 'Sized work',
+        type: 'table',
+        columns: ['title', 'points'],
+        where: [{ field: 'state', in: ['planned', 'in-progress'] }],
+      },
+    ],
   },
 };
 
