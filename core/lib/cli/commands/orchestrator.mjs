@@ -152,6 +152,7 @@ import {
   approvalEvents,
   approvalSummary,
   approvePresented,
+  changedOnBranch,
   chooseNamed,
   dependencyFileNames,
   presentToOwner,
@@ -159,9 +160,9 @@ import {
   queueProposals,
   readPresentation,
   recordedApproval,
-  routeToOwner,
   selectPresented,
   waitingForOwner,
+  waitsForOwner,
 } from '../../merge/owner.mjs';
 import { readTrustEvents, recordTrustEvent } from '../../rights/trust.mjs';
 import { executorSignal } from '../executor.mjs';
@@ -3546,30 +3547,22 @@ const table = [
           env: ctx.env,
           capacity: p.capacity,
         });
-        // What the rights flow recorded: in owner mode, a branch its paths let through merges
-        // without the owner only when its tracker changes hold against it (HITLD-1127).
-        /** @type {import('../../merge/owner.mjs').TrackerRecords} */
-        const records =
-          owner && !viaPR
-            ? {
-                answers: recordedAnswers(effectiveEvents(events), readTrustEvents(p.store)),
-                asked: askedOf(p),
-                layout,
-              }
-            : {};
+        // Each waiting branch's files, read once: the listing below and presentToOwner both route
+        // by them.
+        /** @type {Map<string, string[]>} */
+        const changed = new Map();
         // An owner-mode listing that changes nothing needs no lock: the stored presentation is
         // still what checking again would give.
         if (!approving && owner && !viaPR) {
           const entries = waiting.map(entryOf);
-          // Each branch's files are read as routeToOwner checks it, never from an earlier read.
-          const { toOwner } = routeToOwner({
-            repoRoot: p.repoRoot,
-            main,
-            entries,
-            policy: p.policy,
-            workDir: layout.workDir,
-            records,
-          });
+          for (const e of entries) {
+            if (!changed.has(e.branch)) {
+              changed.set(e.branch, changedOnBranch(p.repoRoot, main, e.branch));
+            }
+          }
+          const toOwner = entries.filter((e) =>
+            waitsForOwner(/** @type {string[]} */ (changed.get(e.branch)), p.policy),
+          );
           if (
             toOwner.length === entries.length &&
             presentationCurrent(presented, toOwner, p.repoRoot, main)
@@ -3766,16 +3759,15 @@ const table = [
               scanners: scanners.map((s) => s.name),
               regenerateViews,
               events,
-              records,
+              changed,
             });
-            if (shown.refused) await record(shown.refused);
             if (shown.queued) await record(shown.queued);
             if (shown.checked) await record(shown.checked);
             p.store.write(PRESENTED_KEY, JSON.stringify(shown.presentation));
             const left = /** @type {{ item: string, branch: string | null }[]} */ (
               run.state.merge_queue.waiting
             );
-            const o = outcome([shown.refused, shown.queued, shown.checked]);
+            const o = outcome([shown.queued, shown.checked]);
             return {
               ...o,
               ...ownerPresentation({

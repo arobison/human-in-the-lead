@@ -63,9 +63,6 @@ import {
  * @property {string[]} [needs] items it needs; ordered after those that are waiting too
  * @property {string[]} [touches]
  * @property {string} [dispatch]
- * @property {string} [commit] the branch tip a check before the queue read it at (owner.mjs
- *   routeToOwner): only that commit is merged, and a branch that moved since is sent back
- *   (reason moved) with nothing of it merged; the branch's tip when not given
  *
  * @typedef {object} Settings
  * @property {string} mainBranch
@@ -108,9 +105,17 @@ import {
  *
  * @typedef {(command: string, cwd: string, env: Record<string, string>) => { ok: boolean, output: string }} Exec
  *
- * @typedef {{ item: string, branch: string, reason: 'conflict' | 'closes' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine' | 'setup' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected' | 'owner_state' | 'moved',
+ * @typedef {{ item: string, branch: string, reason: 'conflict' | 'closes' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine' | 'setup' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected' | 'owner_state',
  *   files?: string[], conflict_class?: 'semantic', command?: string, output?: string, dispatch?: string,
  *   message?: string, findings?: import('./security.mjs').SentBack[] }} Rejected
+ * @typedef {{ item: string, branch: string, dispatch?: string, why: string[] }} Held a branch the
+ *   owner check held back for the owner (OwnerCheck): nothing of it merged in this run
+ * @typedef {(o: { dir: string, tip: string, head: string, entry: Entry, closed: string[] }) =>
+ *   { waits: string[], refused: string[] }} OwnerCheck in owner mode, on a run that merges without
+ *   the owner: what the branch, rebased onto the tip (`head`, the commit the queue would
+ *   fast-forward, with its trailer closes), changes that the owner must see (`waits`, and it is
+ *   held for them) or that no merge without the owner's decision may carry (`refused`, and it is
+ *   sent back with reason owner_state). `closed`: the items its Closes: trailers closed
  * @typedef {{ runs: number, failures: number }} SideRuns
  * @typedef {{ commit: string, command: string, output: string,
  *   outcome: 'preexisting' | 'introduced' | 'inconclusive' | 'real', items: string[],
@@ -280,7 +285,9 @@ export function advanceTo(r) {
  * is kept for the owner (`ready`), and the next batch is built on it.
  * @param {{ repoRoot: string, entries: Entry[], settings: Settings, exec?: Exec,
  *   regenerateViews?: (dir: string) => void, security?: import('./security.mjs').SecurityGate,
- *   hold?: boolean, now?: () => Date }} r
+ *   hold?: boolean, now?: () => Date, ownerCheck?: OwnerCheck }} r ownerCheck: run on each
+ *   branch as rebased, after the guard, duplicate-ID and knowledge-base checks; a branch it holds
+ *   is in `held` and merges nothing (owner mode, HITLD-1302)
  */
 export async function runMergeQueue(r) {
   const exec = r.exec ?? shellExec;
@@ -291,6 +298,9 @@ export async function runMergeQueue(r) {
     merged: [],
     /** @type {Rejected[]} */
     rejected: [],
+    /** The branches the owner check held back for the owner, unmerged.
+     * @type {Held[]} */
+    held: [],
     /** Failures whose rerun passed: flake candidates, each with what the comparison found.
      * @type {Flake[]} */
     flakes: [],
@@ -479,7 +489,7 @@ export async function runMergeQueue(r) {
      * @returns {{ ok: true, sha: string } | { ok: false, files: string[] }}
      */
     const rebase = (e, tip) => {
-      checkout(e.commit ?? gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]));
+      checkout(gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]));
       let step = git(dir, ['rebase', '--quiet', tip]);
       for (let guard = 0; !step.ok && guard < 200; guard++) {
         const files = git(dir, ['diff', '--name-only', '--diff-filter=U'])
@@ -531,26 +541,12 @@ export async function runMergeQueue(r) {
           rejectedNow.add(e.item);
           continue;
         }
-        const at = git(r.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${e.branch}`]);
-        if (!at.ok) {
+        if (!git(r.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${e.branch}`]).ok) {
           result.rejected.push({
             item: e.item,
             branch: e.branch,
             reason: 'missing',
             dispatch: e.dispatch,
-          });
-          rejectedNow.add(e.item);
-          continue;
-        }
-        // Checked before the queue at one tip and moved since: what it gained was not checked, so
-        // none of it merges, and the executor and the owner are told.
-        if (e.commit && at.out !== e.commit) {
-          result.rejected.push({
-            item: e.item,
-            branch: e.branch,
-            reason: 'moved',
-            dispatch: e.dispatch,
-            message: `Your branch moved after the merge queue checked it (checked ${e.commit.slice(0, 12)}, now ${at.out.slice(0, 12)}), so nothing of it was merged. Report again from the new tip; the queue checks it again then.`,
           });
           rejectedNow.add(e.item);
           continue;
@@ -630,6 +626,38 @@ export async function runMergeQueue(r) {
           });
           rejectedNow.add(e.item);
           continue;
+        }
+        // Owner mode, merging without the owner (HITLD-1302): judged on the commit the queue would
+        // fast-forward, against the tip it is rebased onto, and on nothing read before.
+        if (r.ownerCheck) {
+          const judged = r.ownerCheck({
+            dir,
+            tip,
+            head,
+            entry: e,
+            closed: closing.closed.map((c) => c.id),
+          });
+          if (judged.refused.length) {
+            result.rejected.push({
+              item: e.item,
+              branch: e.branch,
+              reason: 'owner_state',
+              output: judged.refused.join('\n'),
+              message: `Your branch makes a change in the tracker that only the owner's decision makes: ${judged.refused.join('; ')}. Take it out of the branch; if the item should be promoted, say so under questions.`,
+              dispatch: e.dispatch,
+            });
+            rejectedNow.add(e.item);
+            continue;
+          }
+          if (judged.waits.length) {
+            result.held.push({
+              item: e.item,
+              branch: e.branch,
+              ...(e.dispatch ? { dispatch: e.dispatch } : {}),
+              why: judged.waits,
+            });
+            continue;
+          }
         }
         // The files the branch changes, and which of them it adds, modifies or renames to (the
         // burn-in's), from one diff.

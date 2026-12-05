@@ -7,7 +7,7 @@ created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
 claimed_by: D-01M91N128W9EXHZG
-release_note: In owner merge mode without pull requests, a branch its paths let through waits for the owner when it answers or adds a decision otherwise than the rights flow recorded or changes the tracker beyond its own item, and one that promotes an item out of proposed is sent back.
+release_note: In owner merge mode without pull requests, the queue holds for the owner any branch whose rebased commit adds, changes or removes a decision, changes the tracker beyond its own item's claim and close, or changes a file under the owner's paths, and sends back one that promotes an item out of proposed.
 ---
 
 ## Done when
