@@ -2,7 +2,7 @@
 id: HITLD-1142
 title: A merge that lands on GitHub but cannot record its state file leaves the pull request marked unmerged until the next pass
 kind: work
-state: proposed
+state: planned
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
@@ -22,5 +22,7 @@ HITLD-1077 (PR 718) put every writer of the queue's state file behind one lock. 
 ## Notes
 
 Not blocking PR 718. Owner-held when it touches the merge path. Reported by the independent reviewer of PR 718 on 2026-11-29.
+
+Promoted to planned on the owner's own answer in the chief of staff session (decision HITLD-1312); placement stays rc.2 (HITLD-1292).
 
 Checked: searched work/items for updatePullState, merged but not recorded and pull-requests.json; only HITLD-1077 touches the state file's writers and says nothing about this case.
