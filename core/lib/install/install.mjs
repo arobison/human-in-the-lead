@@ -383,6 +383,19 @@ function describeSource(s) {
 }
 
 /**
+ * Whether a directory source's path is a marketplace checkout here. A relative path is read from
+ * the project's root.
+ * @param {string} root @param {unknown} path
+ */
+function isMarketplace(root, path) {
+  return (
+    typeof path === 'string' &&
+    path !== '' &&
+    existsSync(join(resolve(root, path), '.claude-plugin', 'marketplace.json'))
+  );
+}
+
+/**
  * @param {Record<string, unknown>} input
  * @param {{ cwd: string, env: NodeJS.ProcessEnv }} ctx
  * @returns {{ ok: boolean } & Record<string, unknown>}
@@ -502,13 +515,23 @@ export function install(input, ctx) {
   const settingsPath = join(root, '.claude', 'settings.json');
   const settings = readJson(settingsPath);
   const entry = settings.extraKnownMarketplaces?.[MARKETPLACE];
+  // A usable source is an object that names its kind. Anything else under the entry (a string, an
+  // array, {} or an object with no kind) is malformed: it is replaced, and a warning names it.
   const existing =
     entry &&
     typeof entry.source === 'object' &&
     entry.source !== null &&
-    !Array.isArray(entry.source)
+    !Array.isArray(entry.source) &&
+    typeof entry.source.source === 'string' &&
+    entry.source.source !== ''
       ? /** @type {Record<string, unknown>} */ (entry.source)
       : null;
+  if (entry !== undefined && !existing) {
+    const was = JSON.stringify(entry) ?? String(entry);
+    warnings.push(
+      `.claude/settings.json had a malformed ${MARKETPLACE} marketplace entry, ${was.length > 200 ? `${was.slice(0, 200)}...` : was}; it was replaced, and fields it held are gone`,
+    );
+  }
   /** @type {Record<string, unknown>} */
   let source;
   if (typeof input.ref === 'string') {
@@ -520,6 +543,11 @@ export function install(input, ctx) {
   } else if (existing && typeof input.marketplace !== 'string') {
     source = existing;
     done.marketplace = `kept (${describeSource(existing)}): an install without --ref or --marketplace does not change it`;
+    if (existing.source === 'directory' && !isMarketplace(root, existing.path)) {
+      warnings.push(
+        `the kept marketplace source names ${String(existing.path)}, which is not a marketplace checkout on this machine (it has no .claude-plugin/marketplace.json): give --ref <tag> --repo <owner/name>, or --marketplace <path>`,
+      );
+    }
   } else {
     const given = typeof input.marketplace === 'string' ? input.marketplace : ownCheckout();
     if (!given)
@@ -624,7 +652,7 @@ export function install(input, ctx) {
   if (credential?.warning) warnings.push(credential.warning);
 
   const add =
-    source.source === 'directory'
+    source.source === 'directory' && isMarketplace(root, source.path)
       ? `claude plugin marketplace add ${shq(String(source.path))}`
       : null;
   return {

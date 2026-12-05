@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MARKETPLACE, install } from '../lib/install/install.mjs';
@@ -85,4 +85,64 @@ test('--marketplace replaces an existing pin on purpose; --ref moves it', () => 
   assert.equal(moved.ok, true, JSON.stringify(moved));
   assert.deepEqual(source(root), { ...PINNED, ref: 'v0.1.0-rc.2' });
   assert.equal(settings(root).extraKnownMarketplaces[MARKETPLACE].autoUpdate, false);
+});
+
+/** @param {string} root @param {unknown} entry a marketplace entry written before install runs */
+function seed(root, entry) {
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  writeFileSync(
+    join(root, '.claude', 'settings.json'),
+    JSON.stringify({ extraKnownMarketplaces: { [MARKETPLACE]: entry } }, null, 2) + '\n',
+  );
+}
+
+test('a kept directory source that is not a marketplace checkout is kept with a warning and no add hint', () => {
+  const root = repo();
+  const stale = { source: 'directory', path: '/nonexistent/old-checkout' };
+  seed(root, { source: stale, autoUpdate: false });
+  const r = run(root, { key: 'W' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(source(root), stale, 'the source is kept');
+  assert.match(/** @type {Record<string, string>} */ (r.done).marketplace, /kept/);
+  const warnings = /** @type {string[]} */ (r.warnings);
+  assert.ok(
+    warnings.some((w) => w.includes('/nonexistent/old-checkout') && /not a marketplace/.test(w)),
+    JSON.stringify(warnings),
+  );
+  const next = /** @type {string[]} */ (r.next);
+  assert.ok(!next.some((n) => /marketplace add/.test(n)), 'no add hint for a path that is not one');
+
+  // A kept directory source that is a checkout gets the add hint and no such warning.
+  const good = repo();
+  seed(good, { source: { source: 'directory', path: resolve(CHECKOUT) }, autoUpdate: false });
+  const g = run(good, { key: 'W' });
+  assert.equal(g.ok, true, JSON.stringify(g));
+  assert.ok(!(/** @type {string[]} */ (g.warnings).some((w) => /not a marketplace/.test(w))));
+  assert.ok(/** @type {string[]} */ (g.next).some((n) => /marketplace add/.test(n)));
+});
+
+test('a malformed entry is replaced, and a warning names what it held', () => {
+  const cases = [
+    { name: 'a string source', entry: { source: 'not-an-object', extra: 'kept-by-hand' } },
+    { name: 'an array source', entry: { source: ['a', 'b'], extra: 'kept-by-hand' } },
+    { name: 'an empty source', entry: { source: {}, extra: 'kept-by-hand' } },
+    { name: 'a source with no kind', entry: { source: { repo: 'x/y' }, extra: 'kept-by-hand' } },
+  ];
+  for (const c of cases) {
+    const root = repo();
+    seed(root, c.entry);
+    const r = run(root, { key: 'W', marketplace: CHECKOUT });
+    assert.equal(r.ok, true, `${c.name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(source(root), { source: 'directory', path: resolve(CHECKOUT) }, c.name);
+    assert.equal(settings(root).extraKnownMarketplaces[MARKETPLACE].extra, undefined, c.name);
+    const warnings = /** @type {string[]} */ (r.warnings);
+    assert.ok(
+      warnings.some((w) => /malformed/.test(w) && w.includes(JSON.stringify(c.entry))),
+      `${c.name}: ${JSON.stringify(warnings)}`,
+    );
+  }
+  // A well-formed entry is not called malformed.
+  const root = repo();
+  const ok = run(root, { key: 'W', ref: PINNED.ref, repo: PINNED.repo });
+  assert.ok(!(/** @type {string[]} */ (ok.warnings).some((w) => /malformed/.test(w))));
 });
