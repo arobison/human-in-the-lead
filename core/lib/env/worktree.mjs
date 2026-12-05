@@ -3,7 +3,7 @@
 
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { CodedError } from '../cli/errors.mjs';
 import { checkHolder, worktreeRoot } from './config.mjs';
@@ -422,30 +422,114 @@ async function renderTemplates(ctx, holder, lease) {
 }
 
 /**
+ * The git operations that leave a worktree half done, by what each leaves in the worktree's own
+ * git directory. A save in the middle of one commits a tree no one meant: GitHub issue 827 saved a
+ * worktree halfway through a reset and committed the deletion of nearly every file.
+ */
+const IN_PROGRESS = Object.freeze([
+  [
+    'index.lock',
+    'index.lock is held (a reset, checkout or other git command is running or was cut off)',
+  ],
+  ['MERGE_HEAD', 'a merge is in progress'],
+  ['rebase-merge', 'a rebase is in progress'],
+  ['rebase-apply', 'a rebase or am is in progress'],
+  ['CHERRY_PICK_HEAD', 'a cherry-pick is in progress'],
+  ['REVERT_HEAD', 'a revert is in progress'],
+  ['sequencer', 'a cherry-pick or revert sequence is in progress'],
+  ['BISECT_LOG', 'a bisect is in progress'],
+]);
+
+/**
+ * The largest share of the files tracked at HEAD that a save may delete. A save that would delete
+ * more refuses: that is a tree emptied by a cut-off command, not work (HITLD-1325).
+ */
+export const SAVE_MAX_DELETED_SHARE = 0.5;
+
+/**
+ * The git operations in progress in a worktree, in words; empty when there is none.
+ * @param {string} path the worktree
+ */
+async function operationsInProgress(path) {
+  const names = IN_PROGRESS.map(([name]) => name);
+  const out = await git(['rev-parse', ...names.flatMap((name) => ['--git-path', name])], path);
+  const paths = out.split('\n').slice(0, names.length);
+  return IN_PROGRESS.filter((_, i) => paths[i] && existsSync(resolve(path, paths[i]))).map(
+    ([, what]) => what,
+  );
+}
+
+/** The number of names in git's NUL-separated (-z) output. @param {string} out */
+const countNames = (out) => out.split('\0').filter(Boolean).length;
+
+/**
  * Commit uncommitted changes to the worktree's branch so removing it loses nothing.
+ *
+ * It refuses, saving and removing nothing and saying why, when a git operation is in progress
+ * (merge, rebase, cherry-pick, revert, bisect, or a held index.lock, as a reset leaves) or when
+ * the save would delete more than SAVE_MAX_DELETED_SHARE of the tracked files (HITLD-1325). The
+ * changes are staged into a copy of the index, so a refusal leaves the worktree's index as it
+ * was, and the commit runs the project's commit hooks: a hook that refuses refuses the removal.
  * @param {WorktreeLease} lease
  * @returns {Promise<{ saved: boolean, branch: string }>}
  */
 async function saveUncommitted(lease) {
+  /** @param {string} why */
+  const refuse = (why) =>
+    new Error(`not removing ${lease.path}: ${why}; nothing was saved or removed`);
+  const busy = await operationsInProgress(lease.path);
+  if (busy.length) throw refuse(`${busy.join(', ')}; finish or abort it first`);
   const status = await git(['status', '--porcelain'], lease.path);
   if (!status.trim()) return { saved: false, branch: lease.branch };
+  const indexPath = (await git(['rev-parse', '--git-path', 'index'], lease.path)).trim();
+  const index = resolve(lease.path, indexPath);
+  const staging = `${index}.save`;
+  rmSync(staging, { force: true });
+  if (existsSync(index)) copyFileSync(index, staging);
+  const env = { GIT_INDEX_FILE: staging };
+  try {
+    await git(['add', '-A'], lease.path, env);
+    const tracked = countNames(
+      await git(['ls-tree', '-r', '-z', '--name-only', 'HEAD'], lease.path),
+    );
+    const deleted = countNames(
+      await git(
+        ['diff', '--cached', '-z', '--name-only', '--find-renames', '--diff-filter=D', 'HEAD'],
+        lease.path,
+        env,
+      ),
+    );
+    if (tracked > 0 && deleted / tracked > SAVE_MAX_DELETED_SHARE) {
+      throw refuse(
+        `saving it would delete ${deleted} of the ${tracked} tracked files, more than ${SAVE_MAX_DELETED_SHARE * 100}%, as a cut-off reset or checkout leaves; commit or restore them by hand`,
+      );
+    }
+    try {
+      await git(
+        [
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-q',
+          '-m',
+          `hitld: save uncommitted changes from ${lease.holder}'s worktree before removal`,
+        ],
+        lease.path,
+        env,
+      );
+    } catch (e) {
+      throw refuse(`the save commit failed: ${/** @type {Error} */ (e).message}`);
+    }
+    renameSync(staging, index);
+  } finally {
+    rmSync(staging, { force: true });
+  }
   let branch = lease.branch;
   if (branch === 'HEAD') {
+    // After the commit, so a refused save leaves no branch behind.
     branch = `hitld-saved/${lease.holder}`;
     await git(['switch', '-c', branch], lease.path);
   }
-  await git(['add', '-A'], lease.path);
-  await git(
-    [
-      '-c',
-      'commit.gpgsign=false',
-      'commit',
-      '--no-verify',
-      '-m',
-      `hitld: save uncommitted changes from ${lease.holder}'s worktree before removal`,
-    ],
-    lease.path,
-  );
   return { saved: true, branch };
 }
 
@@ -463,7 +547,8 @@ const realOr = (p) => {
  * @param {WorktreeLease} lease
  * @param {boolean} deleteIfMerged
  * A mount point at or under the worktree refuses the removal before anything is saved, so the
- * mounted files are never committed to the branch (HITLD-934).
+ * mounted files are never committed to the branch (HITLD-934). So does a git operation in
+ * progress in it, or a save that would delete most of its tracked files (HITLD-1325).
  * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string }} [seam]
  *   tests fake a mount point
  */
