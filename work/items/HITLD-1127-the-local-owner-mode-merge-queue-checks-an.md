@@ -22,4 +22,6 @@ HITLD-871 (PR 661) closes the answer check on the tracker-only path and the pull
 
 Owner-held: merge path. The owner chose on 2026-11-29 to file this before PR 661 merges. Also fold in the stale duplicate-id and conflict check for local branches if it shares the code.
 
+The owner decided in HITLD-1302 (after three review rounds of PR 799, each finding a new way past the check) that the local path takes the simpler rule: in owner mode, a branch that adds or changes any decision, or touches the tracker beyond its own item, always waits for the owner, judged on the rebased commit the queue will fast-forward; the answer check stays on the pull-request path and --tracker-only. This meets the "or refuses the branch" half of the first Done-when line. PR 799 is reworked to that rule, with its eight tests as the starting spec.
+
 Checked: searched work/items for owner-mode queue, answer check and tracker-only; HITLD-871 and HITLD-1077 do not cover the local owner-mode path.
