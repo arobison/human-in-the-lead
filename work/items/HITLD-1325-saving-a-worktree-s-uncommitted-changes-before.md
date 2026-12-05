@@ -2,7 +2,7 @@
 id: HITLD-1325
 title: Saving a worktree's uncommitted changes before removal never commits the deletion of most of the tree, and never runs in a worktree in the middle of a reset, rebase or merge
 kind: work
-state: in-progress
+state: done
 created: 2026-12-05
 project: HITLD-15
 constraint_of: [HITLD-67 c2]
