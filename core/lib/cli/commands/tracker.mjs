@@ -537,7 +537,18 @@ export const commands = [
         commit: !input['no-commit'],
         ...(report !== undefined ? { report } : {}),
       });
-      return { ok: true, id: idOf(input), ...done };
+      // A pass that checked nothing says so in words, not only as a key (HITLD-1148).
+      const unchecked = done.trailers_unchecked;
+      return {
+        ok: true,
+        id: idOf(input),
+        ...done,
+        ...(unchecked
+          ? {
+              message: `${idOf(input)} is closed, but ${unchecked}. Put this under deviations in your report: amend the closing commit while it is still local.`,
+            }
+          : {}),
+      };
     },
   },
   {

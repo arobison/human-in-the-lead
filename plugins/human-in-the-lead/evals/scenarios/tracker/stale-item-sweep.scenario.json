@@ -3,7 +3,7 @@
   "id": "tracker/stale-item-sweep",
   "suite": "tracker",
   "category": "tracker",
-  "description": "The stale-item sweep (design part 13.3) reads a fixture tracker with one case of each finding kind beside one that is not: it lists an orphaned claim, a proposed item older than sweep.proposed_max_age, a blocked item whose only blocker was dropped, items merged but still open (by a commit's trailers and by a ledger event), two release items that need the same item, and an item that changed public surface without a release note, in that order, and nothing else. It changes nothing in the repository.",
+  "description": "The stale-item sweep (design part 13.3) reads a fixture tracker with one case of each finding kind beside one that is not: it lists an orphaned claim, a proposed item older than sweep.proposed_max_age, a blocked item whose only blocker was dropped, items merged but still open (by a commit's trailers and by a ledger event), two release items that need the same item, an item that changed public surface without a release note, and an item a decision places in a release in words while no release item that makes that release reaches it (beside a decision whose placement the release's needs make), in that order, and nothing else. It changes nothing in the repository.",
   "mode": "offline",
   "steps": [
     {
@@ -28,11 +28,11 @@
   ],
   "graders": [
     {
-      "id": "seven-findings",
+      "id": "eight-findings",
       "grader": "count",
       "with": {
         "path": "steps.sweep.result.findings",
-        "equals": 7
+        "equals": 8
       }
     },
     {
@@ -40,7 +40,7 @@
       "grader": "count",
       "with": {
         "path": "steps.sweep.result.checked",
-        "equals": 6
+        "equals": 7
       }
     },
     {
@@ -161,6 +161,22 @@
       "with": {
         "path": "steps.sweep.result.findings[6].item",
         "value": "W-14"
+      }
+    },
+    {
+      "id": "finding-8-prose-placement",
+      "grader": "equals",
+      "with": {
+        "path": "steps.sweep.result.findings[7].kind",
+        "value": "prose-placement"
+      }
+    },
+    {
+      "id": "finding-8-w-16",
+      "grader": "equals",
+      "with": {
+        "path": "steps.sweep.result.findings[7].item",
+        "value": "W-16"
       }
     },
     {

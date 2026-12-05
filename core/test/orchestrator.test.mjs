@@ -1090,7 +1090,10 @@ test('dispatch start takes any ready item a free slot allows; finished work awai
   assert.deepEqual([backlog.owner.count, backlog.checks.count], [0, 0]);
   assert.deepEqual([backlog.batch_max, backlog.hold], [4, false]);
   assert.deepEqual(refill.owner_queue, { waiting: 0, max: 4, full: false, deferred: [] });
-  const status = (await c.hitld(['run', 'status'])).result.merge_backlog;
+  const runStatus = (await c.hitld(['run', 'status'])).result;
+  const status = runStatus.merge_backlog;
+  // Beside it, merge approvals counted apart: the owner's own and the delegated (HITLD-1113).
+  assert.deepEqual(runStatus.merge_approvals, { owner: 0, delegated: 0, reclassified: 0 });
   assert.deepEqual(status.merge_queue.items, ['W-4']);
   assert.equal(status.merge_queue.oldest_since, backlog.merge_queue.oldest_since);
   const ready = await c.hitld(['ready']);

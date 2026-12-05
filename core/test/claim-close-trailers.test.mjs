@@ -100,6 +100,10 @@ test('the brief says, in one line, that every commit carries the trailers and a 
   assert.match(line, /Work-Item, Dispatch and Agent-Role trailers/);
   assert.match(line, /a pushed commit cannot be fixed by a later one/);
   assert.match(line, /a model trailer is not a model name in prose/);
+  assert.ok(
+    brief.split('\n').some((l) => /trailers_unchecked.*under deviations/.test(l)),
+    brief,
+  );
 });
 
 test('work close refuses while a branch commit has no Dispatch or Agent-Role trailer, and names it (HITLD-1001)', async () => {
@@ -211,6 +215,9 @@ test('only a remote ref named exactly <remote>/main counts as main, not one like
   // nothing to read the branch against, and a ref that only ends in /main must not stand in for it.
   git(c.root, 'remote', 'add', 'origin', c.root);
   git(c.root, 'update-ref', 'refs/remotes/origin/x/main', 'HEAD~1');
+  // And one under a name that is no remote here: a glob such as refs/remotes/*/main matches it,
+  // and would refuse the untrailered commit above it (HITLD-1148).
+  git(c.root, 'update-ref', 'refs/remotes/stale/main', 'HEAD~1');
   git(c.root, 'branch', '-q', '-m', 'main', 'trunk');
   const close = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
   assert.equal(close.exit, 0, JSON.stringify(close.result));
@@ -250,4 +257,72 @@ test("a shallow clone whose fork point is not fetched: main's commits are not re
     String(/** @type {any} */ (close.result).trailers_unchecked),
     /not checked for the Dispatch and Agent-Role trailers/,
   );
+  assert.match(String(/** @type {any} */ (close.result).message), /under deviations/);
+});
+
+/**
+ * Commit one file on the branch checked out, with no trailers.
+ * @param {string} root @param {string} name
+ */
+function commitBare(root, name) {
+  writeFileSync(join(root, `${name}.txt`), `${name}\n`);
+  git(root, 'add', `${name}.txt`);
+  git(root, 'commit', '-q', '--no-verify', '-m', name);
+}
+
+test("a shallow clone of a branch that merged main from several commits back: the walk reaches the shallow boundary, so main's commits are not refused and the output says so (HITLD-1148)", async () => {
+  const c = setup();
+  assert.equal(
+    (await c.hitld(['work', 'claim', 'W-9', '--dispatch', DISPATCH], { env: EXECUTOR })).exit,
+    0,
+  );
+  // main takes four untrailered commits; the branch merges the fourth; main moves on by three.
+  git(c.root, 'checkout', '-q', 'main');
+  for (const n of [1, 2, 3, 4]) commitBare(c.root, `Main ${n}`);
+  git(c.root, 'checkout', '-q', 'hitld/W-9-change');
+  git(c.root, 'merge', '-q', '--no-ff', '--no-edit', 'main');
+  writeFileSync(join(c.root, 'one.txt'), 'one\n');
+  git(c.root, 'add', 'one.txt');
+  git(
+    c.root,
+    'commit',
+    '-q',
+    '--no-verify',
+    '-m',
+    'Change one',
+    '--trailer',
+    `Dispatch: ${DISPATCH}`,
+  );
+  git(c.root, 'checkout', '-q', 'main');
+  for (const n of [5, 6, 7]) commitBare(c.root, `Main ${n}`);
+  git(c.root, 'checkout', '-q', 'hitld/W-9-change');
+  const shallow = join(c.base, 'shallow');
+  git(
+    c.base,
+    'clone',
+    '-q',
+    '--depth',
+    '5',
+    '--no-single-branch',
+    '--branch',
+    'hitld/W-9-change',
+    `file://${c.root}`,
+    shallow,
+  );
+  assert.equal(git(shallow, 'rev-parse', '--is-shallow-repository'), 'true');
+  git(shallow, 'config', 'user.name', 'Fixture');
+  git(shallow, 'config', 'user.email', 'fixture@example.invalid');
+  // The branch still shares a commit with main, yet its walk lists main's own first commit.
+  assert.notEqual(git(shallow, 'merge-base', 'HEAD', 'origin/main'), '');
+  assert.match(git(shallow, 'log', '--format=%s', 'HEAD', '--not', 'origin/main'), /^fixture$/m);
+  const close = await c.hitld(['work', 'close', 'W-9'], { cwd: shallow, env: EXECUTOR });
+  assert.equal(close.exit, 0, JSON.stringify(close.result));
+  const result = /** @type {any} */ (close.result);
+  assert.match(String(result.trailers_unchecked), /has no parent in this shallow clone/);
+  assert.match(String(result.message), /W-9 is closed, but .* under deviations in your report/);
+  // The full history checks the same branch, and passes with nothing unchecked.
+  const full = await c.hitld(['work', 'close', 'W-9'], { env: EXECUTOR });
+  assert.equal(full.exit, 0, JSON.stringify(full.result));
+  assert.equal(/** @type {any} */ (full.result).trailers_unchecked, undefined);
+  assert.equal(/** @type {any} */ (full.result).message, undefined);
 });
