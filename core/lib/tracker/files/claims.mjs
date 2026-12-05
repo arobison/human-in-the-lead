@@ -335,15 +335,20 @@ export function claimItem(
   return { commit, branch: here };
 }
 
+const UNCHECKED = "the branch's commits were not checked for the Dispatch and Agent-Role trailers";
+
 /**
  * Refuse an executor's close while a commit of its branch would fail the dco check in pull-request
  * mode: an agent commit with no `Dispatch:` or `Agent-Role:` trailer, and no `Signed-off-by` from
  * its author either (HITLD-1001). The branch's commits are those on no main-branch ref: the local
  * one or a remote's, matched by exact name. With no such ref there is nothing to read them against,
- * and nothing is refused. When no main ref shares a commit with HEAD (a shallow clone whose fork
- * point is not fetched), the walk would list main's own commits, so nothing is refused and the
- * returned reason says the trailers were not checked. The executor finds an untrailered commit
- * here, before its report, rather than the merge queue after the push.
+ * and nothing is refused. In a shallow clone the walk can list main's own commits: when no main
+ * ref shares a commit with HEAD, or when the walk reaches a commit with no parent there, either
+ * one named in the shallow file or a first commit that main's cut history no longer reaches (a
+ * branch that merged main from further back than the main ref's fetched history, HITLD-1148).
+ * Then nothing is refused and the returned reason says the trailers were not checked. The
+ * executor finds an untrailered commit here, before its report, rather than the merge queue after
+ * the push.
  * @param {string} root @param {Layout} layout @param {string} id
  * @returns {string | null} why the trailers were not checked, or null when they were (or there is
  *   no main ref)
@@ -363,7 +368,18 @@ function refuseUntrailered(root, layout, id) {
     (r) => git(root, ['merge-base', 'HEAD', r], { allowFail: true }).trim() !== '',
   );
   if (!forked) {
-    return `the branch's commits were not checked for the Dispatch and Agent-Role trailers: no commit of HEAD is on ${refs.join(' or ')} here (a shallow clone?), so where the branch starts is not known`;
+    return `${UNCHECKED}: no commit of HEAD is on ${refs.join(' or ')} here (a shallow clone?), so where the branch starts is not known`;
+  }
+  // A shallow clone's cut commits have no parent there, as a first commit has none: a walk that
+  // reaches either went below where main's fetched history stops. In a full clone a first commit
+  // on the walk is history the branch brought in, and is checked.
+  if (git(root, ['rev-parse', '--is-shallow-repository']).trim() === 'true') {
+    const [edge] = git(root, ['rev-list', '--max-parents=0', 'HEAD', '--not', ...refs, '--'])
+      .split('\n')
+      .filter(Boolean);
+    if (edge) {
+      return `${UNCHECKED}: the walk from HEAD to ${refs.join(' or ')} reaches ${edge.slice(0, 12)}, which has no parent in this shallow clone, so it may list main's own commits as the branch's`;
+    }
   }
   const { findings } = checkCommits(readBranchCommits(root, 'HEAD', refs), 'pr');
   if (!findings.length) return null;

@@ -2,10 +2,11 @@
 id: HITLD-1148
 title: work close treats a shallow clone as unchecked wherever its walk reaches the shallow boundary, and the execute skill says to report trailers_unchecked
 kind: work
-state: planned
+state: done
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M91NQRD7YG53FG
 ---
 
 ## Done when
