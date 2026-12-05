@@ -16,6 +16,9 @@
 //   release-needs-overlap  two release items whose needs include the same item
 //   missing-release-note   an item whose commits since a package's last full release changed its
 //                          surface file, with no `release_note`
+//   prose-placement        an answered decision says an open item ships in a release (in rc or
+//                          version words), and the item reaches no release item that makes that
+//                          release: the placement was written but not made (placement.mjs)
 //
 // A kind that cannot be checked is listed under `skipped` with the reason, never reported clean.
 
@@ -26,6 +29,7 @@ import { isPrerelease } from '../../release/semver.mjs';
 import { findClaims, mainRef, unclaimedClaims } from './claims.mjs';
 import { allowedKeys } from './format.mjs';
 import { buildGraph } from './graph.mjs';
+import { unmadePlacements } from './placement.mjs';
 import { git, idNumber, loadWorkTree } from './tree.mjs';
 
 /**
@@ -45,6 +49,9 @@ import { git, idNumber, loadWorkTree } from './tree.mjs';
  * @property {string} [other] release-needs-overlap: the other release item
  * @property {string[]} [shared] release-needs-overlap: the needs both hold
  * @property {string[]} [files] missing-release-note: the surface files its commits changed
+ * @property {string} [decision] prose-placement: the decision that states the placement
+ * @property {string} [release] prose-placement: the release as the decision words it
+ * @property {string[]} [releases] prose-placement: the release items that make that release
  *
  * @typedef {object} Sweep
  * @property {Finding[]} findings
@@ -61,6 +68,7 @@ export const SWEEP_KINDS = Object.freeze([
   'merged-but-open',
   'release-needs-overlap',
   'missing-release-note',
+  'prose-placement',
 ]);
 
 const DAY = 86_400_000;
@@ -276,6 +284,24 @@ export function sweepTracker(t, { events, policy, now }) {
         });
       }
     }
+  }
+
+  // Placements a decision states in words that the graph does not make (HITLD-1264).
+  checked.push('prose-placement');
+  for (const p of unmadePlacements(g)) {
+    findings.push({
+      kind: 'prose-placement',
+      item: p.item,
+      title: titleOf(p.item),
+      why: `decision ${p.decision} places it in ${p.release} ("${p.clause}"), but ${
+        p.releases.length
+          ? `no release item that makes it (${p.releases.join(', ')}) reaches it`
+          : 'no release item makes that release'
+      }: edit the release item's needs or the item's constraint_of`,
+      decision: p.decision,
+      release: p.release,
+      releases: p.releases,
+    });
   }
 
   const rank = (/** @type {string} */ k) => SWEEP_KINDS.indexOf(k);

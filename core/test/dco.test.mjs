@@ -136,6 +136,17 @@ test('main: a squash commit with only an agent sign-off is refused', () => {
   assert.equal(run(root, base, 'main').findings[1].sha, unsigned);
 });
 
+test('main: the fix for a commit with no sign-off names the owner certifying origin, not approving', () => {
+  const { root, base } = withBase();
+  commit(root, 'HITLD-1: add thing (#4)\n\nAgent-Role: executor', AGENT);
+  const [f] = run(root, base, 'main').findings;
+  assert.equal(f.problem, 'no Signed-off-by line');
+  assert.match(f.fix, /owner's Signed-off-by to the squash commit message/);
+  assert.match(f.fix, /standing certification of origin \(decision HITLD-1095\)/);
+  assert.match(f.fix, /approval is recorded apart, in its own trailers/);
+  assert.doesNotMatch(f.fix, /approver/);
+});
+
 test('main: a merge commit is exempt', () => {
   const { root, base } = withBase();
   git(root, 'checkout', '-q', '-b', 'topic');
