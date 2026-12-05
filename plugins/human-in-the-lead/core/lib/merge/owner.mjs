@@ -145,21 +145,35 @@ export function branchTips(repoRoot) {
   return (branch) => (r.ok ? (tips.get(branch) ?? null) : branchTip(repoRoot, branch));
 }
 
+/** The most output a file listing may have: one larger fails, and a branch it lists waits. */
+const LISTING_MAX_BYTES = 256 * 1024 * 1024;
+
 /**
- * The files a branch changes since it left main (a three-dot diff): a rename or a copy as both of
- * its paths, as the pull-request queue reads them (changedFiles), so a file moved out of the
- * tracker or an owner path still counts where it came from; each name as git stores it, never
- * quoted. Empty when there is no merge base to diff from.
- * @param {string} repoRoot @param {string} main @param {string} branch @returns {string[]}
+ * The files `git diff` lists for these revisions: a rename or a copy as both of its paths, as the
+ * pull-request queue reads them (changedFiles), so a file moved out of the tracker or an owner path
+ * still counts where it came from; each name as git stores it, never quoted. Null when git fails,
+ * is stopped, or lists more than LISTING_MAX_BYTES: a list that may be short is never returned.
+ * @param {string} repoRoot @param {string[]} revs @returns {string[] | null}
+ */
+function diffPaths(repoRoot, revs) {
+  // Not through git(), which trims: a name may start with a space.
+  const r = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', ...revs], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: LISTING_MAX_BYTES,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (r.error || r.status !== 0 || r.signal) return null;
+  return (r.stdout ?? '').split('\0').filter(Boolean);
+}
+
+/**
+ * The files a branch changes since it left main (a three-dot diff), as diffPaths lists them; null
+ * when they cannot be read in full, or there is no merge base to diff from.
+ * @param {string} repoRoot @param {string} main @param {string} branch @returns {string[] | null}
  */
 export function changedOnBranch(repoRoot, main, branch) {
-  // Not through git(), which trims: a name may start with a space.
-  const r = spawnSync(
-    'git',
-    ['diff', '--name-only', '--no-renames', '-z', `refs/heads/${main}...refs/heads/${branch}`],
-    { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
-  );
-  return r.status === 0 ? (r.stdout ?? '').split('\0').filter(Boolean) : [];
+  return diffPaths(repoRoot, [`refs/heads/${main}...refs/heads/${branch}`]);
 }
 
 /**
@@ -295,15 +309,15 @@ export function waitsForOwner(files, policy) {
  * (delegatedTrackerScope). One that does not hold waits for the owner, with why; one that promotes
  * an item out of proposed is sent back, as the pull-request queue sends it back. One whose tip or
  * merge base cannot be read waits for the owner. One that holds goes to the queue pinned to the
- * tip that was checked (Entry commit).
+ * tip that was checked (Entry commit). Every file list is read here, from the merge base to that
+ * tip, never taken from a caller who read it earlier; one that cannot be read in full waits for the
+ * owner. Wherever the check cannot be completed, the branch waits for the owner, never the queue.
  * @param {{ repoRoot: string, main: string, entries: Entry[], policy: Policy, workDir?: string,
- *   records?: TrackerRecords, changed?: (branch: string) => string[] }} o changed: a branch's
- *   files as changedOnBranch gives them, when the caller has them already
+ *   records?: TrackerRecords }} o
  * @returns {{ toOwner: Entry[], toQueue: Entry[], refused: import('./queue.mjs').Rejected[],
  *   held: Map<string, TrackerHeld> }} held: by branch, why the tracker check holds it
  */
 export function routeToOwner(o) {
-  const files = o.changed ?? ((/** @type {string} */ b) => changedOnBranch(o.repoRoot, o.main, b));
   /** @type {Entry[]} */
   const toOwner = [];
   /** @type {Entry[]} */
@@ -313,30 +327,39 @@ export function routeToOwner(o) {
   /** @type {Map<string, TrackerHeld>} */
   const held = new Map();
   const events = o.records?.answers ?? [];
+  /** A branch the check cannot be completed on waits for the owner. @param {Entry} e @param {string} why */
+  const unchecked = (e, why) => {
+    held.set(e.branch, {
+      answer_unverified: [],
+      outside_claim: [{ path: '', item: null, why }],
+    });
+    toOwner.push(e);
+  };
   for (const e of o.entries) {
-    const changed = files(e.branch);
-    if (waitsForOwner(changed, o.policy)) {
-      toOwner.push(e);
-      continue;
-    }
     const head = branchTip(o.repoRoot, e.branch);
     const base = head ? git(o.repoRoot, ['merge-base', `refs/heads/${o.main}`, head]) : null;
-    // A branch whose tip or merge base cannot be read cannot be checked, and an empty file list
-    // says nothing then (a branch with no history in common with main has none): it waits for
-    // the owner, never the queue, whose rebase would replay it onto main.
+    // A branch whose tip or merge base cannot be read cannot be checked (a branch with no history
+    // in common with main has no merge base): it waits for the owner, never the queue, whose
+    // rebase would replay it onto main.
     if (!head || !base?.ok) {
-      held.set(e.branch, {
-        answer_unverified: [],
-        outside_claim: [
-          {
-            path: '',
-            item: null,
-            why: head
-              ? `${e.branch} shares no history with ${o.main}, so its tracker changes cannot be checked`
-              : `${e.branch} cannot be read, so its tracker changes cannot be checked`,
-          },
-        ],
-      });
+      unchecked(
+        e,
+        head
+          ? `${e.branch} shares no history with ${o.main}, so its changes cannot be checked`
+          : `${e.branch} cannot be read, so its changes cannot be checked`,
+      );
+      continue;
+    }
+    // The files of exactly the tip checked and pinned below, read now.
+    const changed = diffPaths(o.repoRoot, [base.out, head]);
+    if (changed === null) {
+      unchecked(
+        e,
+        `the files ${e.branch} changes cannot be read in full, so they cannot be checked`,
+      );
+      continue;
+    }
+    if (waitsForOwner(changed, o.policy)) {
       toOwner.push(e);
       continue;
     }
@@ -370,7 +393,7 @@ export function routeToOwner(o) {
       toOwner.push(e);
       continue;
     }
-    // The tip checked is the one the queue merges: a commit added after this check is not in it.
+    // The tip checked is the only one the queue merges: a branch that moved since is sent back.
     toQueue.push({ ...e, commit: head });
   }
   return { toOwner, toQueue, refused, held };
@@ -542,9 +565,7 @@ export const batchQuestion = (n) =>
  * @param {{ repoRoot: string, entries: Entry[], settings: Settings, policy: Policy,
  *   exec?: Exec, security?: SecurityGate, scanners?: string[],
  *   regenerateViews?: (dir: string) => void, events?: Record<string, any>[], now?: () => Date,
- *   changed?: Map<string, string[]>, records?: TrackerRecords }} o `changed`: each branch's files
- *   as changedOnBranch gives them, when the caller has them already; `records`: what the rights
- *   flow recorded, for the tracker check
+ *   records?: TrackerRecords }} o `records`: what the rights flow recorded, for the tracker check
  * @returns {Promise<{ refused: QueueResult | null, queued: QueueResult | null, checked: QueueResult | null, presentation: Presentation | null }>}
  */
 export async function presentToOwner(o) {
@@ -557,7 +578,6 @@ export async function presentToOwner(o) {
     policy: o.policy,
     ...(o.settings.workDir ? { workDir: o.settings.workDir } : {}),
     ...(o.records ? { records: o.records } : {}),
-    changed: (b) => o.changed?.get(b) ?? changedOnBranch(o.repoRoot, main, b),
   });
   const { toOwner, toQueue } = route;
   const refused = route.refused.length ? sentBackOnly(o.repoRoot, main, route.refused) : null;

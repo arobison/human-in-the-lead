@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { presentToOwner, routeToOwner } from '../lib/merge/owner.mjs';
+import { changedOnBranch, presentToOwner, routeToOwner } from '../lib/merge/owner.mjs';
 import { runMergeQueue } from '../lib/merge/queue.mjs';
 import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { answeredFields, askedDraft, checkCode } from '../lib/rights/flow.mjs';
@@ -322,8 +322,8 @@ test('a local branch that adds a decision true to its ask record and recorded an
   );
 });
 
-test('the queue merges the tip that was checked, not a commit the branch gained after the check', async () => {
-  const { root } = setup({ [D1]: decision('D-1', answered('A. Yes')) });
+test('a branch that moves after the check is sent back, and nothing it gained reaches main', async () => {
+  const { root, main } = setup({ [D1]: decision('D-1', answered('A. Yes')) });
   const route = routeToOwner({
     repoRoot: root,
     main: 'main',
@@ -336,18 +336,77 @@ test('the queue merges the tip that was checked, not a commit the branch gained 
     route.toQueue.map((e) => e.commit),
     [checked],
   );
+  // After the check: code under an owner path and a forged answered decision.
   git(root, 'checkout', '-q', 'w1');
-  put(root, { [D1]: decision('D-1', answered('B. No')) });
-  git(root, 'commit', '-qam', 'after the check', '-m', 'Agent-Role: executor');
+  put(root, {
+    'core/evil.js': 'export const evil = true;\n',
+    'work/items/D-9.md': decision('D-9', answered('A. Yes')),
+  });
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'after the check', '-m', 'Agent-Role: executor');
+  const moved = git(root, 'rev-parse', 'w1');
   git(root, 'checkout', '-q', 'main');
   const result = await runMergeQueue({
     repoRoot: root,
     entries: route.toQueue,
     settings: SETTINGS,
   });
+  assert.deepEqual(result.merged, []);
   assert.deepEqual(
-    result.merged.map((m) => m.item),
-    ['W-1'],
+    result.rejected.map((x) => [x.item, x.reason, x.dispatch]),
+    [['W-1', 'moved', 'D-100']],
   );
-  assert.match(git(root, 'show', `main:${D1}`), /answer: "A\. Yes"/);
+  assert.match(String(result.rejected[0].message), new RegExp(moved.slice(0, 12)));
+  assert.equal(git(root, 'rev-parse', 'main'), main, 'nothing merged');
+
+  // Checked again from the new tip, it waits for the owner.
+  const again = routeToOwner({
+    repoRoot: root,
+    main: 'main',
+    entries: ENTRIES,
+    policy: POLICY,
+    records: RECORDS,
+  });
+  assert.deepEqual(again.toQueue, []);
+  assert.deepEqual(
+    again.toOwner.map((e) => e.branch),
+    ['w1'],
+  );
+});
+
+test('a branch whose file list is larger than a default buffer holds is read in full, and waits by its paths', () => {
+  // Only core/ waits for the owner by its paths; the branch adds hundreds of files with long
+  // paths under it, more than a megabyte of names.
+  const { policy } = resolvePolicy({
+    schema_version: 1,
+    project: { id: 'fixture', key: 'W' },
+    merge: { mode: 'owner', owner_paths: ['core/**'] },
+  });
+  if (!policy) throw new Error('the policy is invalid');
+  const deep = ['core', ...Array.from({ length: 14 }, (_, i) => `${'d'.repeat(190)}${i}`)].join(
+    '/',
+  );
+  /** @type {Record<string, string>} */
+  const files = {};
+  for (let i = 0; i < 400; i++) files[`${deep}/${'f'.repeat(200)}${i}.txt`] = `${i}\n`;
+  const { root } = setup(files);
+  const listed = changedOnBranch(root, 'main', 'w1');
+  assert.equal(listed?.length, 400, 'the whole list is read');
+  const route = routeToOwner({
+    repoRoot: root,
+    main: 'main',
+    entries: ENTRIES,
+    policy,
+    records: RECORDS,
+  });
+  assert.deepEqual(route.toQueue, []);
+  assert.deepEqual(
+    route.toOwner.map((e) => e.branch),
+    ['w1'],
+  );
+});
+
+test('a file list that cannot be read is null, never empty', () => {
+  const { root } = setup({});
+  assert.equal(changedOnBranch(root, 'main', 'no-such-branch'), null);
 });

@@ -63,9 +63,9 @@ import {
  * @property {string[]} [needs] items it needs; ordered after those that are waiting too
  * @property {string[]} [touches]
  * @property {string} [dispatch]
- * @property {string} [commit] the branch tip to merge, when a check before the queue read it
- *   (owner.mjs routeToOwner): a commit the branch gains after that check is not merged; the
- *   branch's tip when not given
+ * @property {string} [commit] the branch tip a check before the queue read it at (owner.mjs
+ *   routeToOwner): only that commit is merged, and a branch that moved since is sent back
+ *   (reason moved) with nothing of it merged; the branch's tip when not given
  *
  * @typedef {object} Settings
  * @property {string} mainBranch
@@ -108,7 +108,7 @@ import {
  *
  * @typedef {(command: string, cwd: string, env: Record<string, string>) => { ok: boolean, output: string }} Exec
  *
- * @typedef {{ item: string, branch: string, reason: 'conflict' | 'closes' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine' | 'setup' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected' | 'owner_state',
+ * @typedef {{ item: string, branch: string, reason: 'conflict' | 'closes' | 'classification' | 'duplicate_id' | 'knowledge_base' | 'quarantine' | 'setup' | 'fast_check' | 'burn_in' | 'security' | 'suite' | 'missing' | 'needs_rejected' | 'owner_state' | 'moved',
  *   files?: string[], conflict_class?: 'semantic', command?: string, output?: string, dispatch?: string,
  *   message?: string, findings?: import('./security.mjs').SentBack[] }} Rejected
  * @typedef {{ runs: number, failures: number }} SideRuns
@@ -531,12 +531,26 @@ export async function runMergeQueue(r) {
           rejectedNow.add(e.item);
           continue;
         }
-        if (!git(r.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${e.branch}`]).ok) {
+        const at = git(r.repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${e.branch}`]);
+        if (!at.ok) {
           result.rejected.push({
             item: e.item,
             branch: e.branch,
             reason: 'missing',
             dispatch: e.dispatch,
+          });
+          rejectedNow.add(e.item);
+          continue;
+        }
+        // Checked before the queue at one tip and moved since: what it gained was not checked, so
+        // none of it merges, and the executor and the owner are told.
+        if (e.commit && at.out !== e.commit) {
+          result.rejected.push({
+            item: e.item,
+            branch: e.branch,
+            reason: 'moved',
+            dispatch: e.dispatch,
+            message: `Your branch moved after the merge queue checked it (checked ${e.commit.slice(0, 12)}, now ${at.out.slice(0, 12)}), so nothing of it was merged. Report again from the new tip; the queue checks it again then.`,
           });
           rejectedNow.add(e.item);
           continue;

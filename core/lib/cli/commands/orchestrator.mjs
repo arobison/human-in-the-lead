@@ -152,7 +152,6 @@ import {
   approvalEvents,
   approvalSummary,
   approvePresented,
-  changedOnBranch,
   chooseNamed,
   dependencyFileNames,
   presentToOwner,
@@ -3547,10 +3546,6 @@ const table = [
           env: ctx.env,
           capacity: p.capacity,
         });
-        // Each waiting branch's files, read once: the listing below and presentToOwner both route
-        // by them.
-        /** @type {Map<string, string[]>} */
-        const changed = new Map();
         // What the rights flow recorded: in owner mode, a branch its paths let through merges
         // without the owner only when its tracker changes hold against it (HITLD-1127).
         /** @type {import('../../merge/owner.mjs').TrackerRecords} */
@@ -3566,11 +3561,7 @@ const table = [
         // still what checking again would give.
         if (!approving && owner && !viaPR) {
           const entries = waiting.map(entryOf);
-          for (const e of entries) {
-            if (!changed.has(e.branch)) {
-              changed.set(e.branch, changedOnBranch(p.repoRoot, main, e.branch));
-            }
-          }
+          // Each branch's files are read as routeToOwner checks it, never from an earlier read.
           const { toOwner } = routeToOwner({
             repoRoot: p.repoRoot,
             main,
@@ -3578,7 +3569,6 @@ const table = [
             policy: p.policy,
             workDir: layout.workDir,
             records,
-            changed: (b) => /** @type {string[]} */ (changed.get(b)),
           });
           if (
             toOwner.length === entries.length &&
@@ -3776,7 +3766,6 @@ const table = [
               scanners: scanners.map((s) => s.name),
               regenerateViews,
               events,
-              changed,
               records,
             });
             if (shown.refused) await record(shown.refused);
