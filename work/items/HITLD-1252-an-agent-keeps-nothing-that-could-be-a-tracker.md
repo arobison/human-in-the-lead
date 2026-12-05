@@ -5,6 +5,7 @@ kind: work
 state: proposed
 created: 2026-12-04
 project: HITLD-15
+source_issue: 823
 ---
 
 ## Done when
@@ -23,3 +24,9 @@ The owner lost nothing yet, but this run has repeatedly kept follow-up lists, de
 The owner's rule of 2026-12-04, given in chat in the chief of staff's session: the chief of staff must not keep things in scratchpads or memory; anything that could be a tracker issue is filed on its own, proposals are fine; the rule applies across all HITLD instances, and the system and the projects that use it must enforce it. Related: HITLD-570 (the standing-rules record), HITLD-597 (state claims checked before they are made), HITLD-595 (friction signals). The rule text itself is owner-held (a rule change): the owner signs the wording. Next release by default (the rc.2 freeze, HITLD-874).
 
 Checked: scratchpad, squirrel, memory, compact and summary. Found HITLD-570 (a person-level record of the owner's rules, reloaded after compaction), HITLD-597 and HITLD-595; none states or enforces that work-item information is filed rather than kept in session files.. No duplicate.
+
+## Triage note, GitHub issue 823
+
+GitHub issue 823 adds: work items pointed to review notes that existed on only one machine, and became unreadable when those went. Add to the Done when: `hitld work check` warns about a repository path an item cites that does not exist, and the item guide says an item carries everything it needs.
+
+Checked: searched work/items for the issue's terms (chief-of-staff triage, 2026-12-05); this item is the closest and does not yet cover it.

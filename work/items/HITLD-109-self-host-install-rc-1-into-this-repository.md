@@ -31,3 +31,7 @@ The audit of 2026-11-19 found that an open design touches this item (333,470/492
 ## Reworded and put first on 2026-11-22
 
 The Fable plan review found the store bullet contradicted the built store design, so the item could not close; it is reworded to that design. On the owner's decision HITLD-875 it is the first thing in the order: without the install, 'Consumer live' (HITLD-67) is unproven and every merged guard or queue change alters the tools mid-run. The owner-side steps are HITLD-349.
+
+## Caution from the issue triage of 2026-12-05 (GitHub issue 787)
+
+rc.1's `hitld install` moves the pinned marketplace source to a machine path when it is re-run without `--ref` and `--repo`. Run the install once, with `--ref v0.1.0-rc.1 --repo <owner/name>` and `--statusline` (while the quota gate still needs it) in the same call, and do not re-run it without them until HITLD-263 (planned for rc.2) has shipped.

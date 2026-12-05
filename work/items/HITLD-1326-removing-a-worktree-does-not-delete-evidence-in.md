@@ -1,0 +1,35 @@
+---
+id: HITLD-1326
+title: Removing a worktree does not delete evidence in its ignored files that a merged report cites
+kind: work
+state: planned
+created: 2026-12-05
+project: HITLD-15
+constraint_of: [HITLD-67 c2]
+needs: [HITLD-827]
+source_issue: 826
+---
+
+## Done when
+
+- Policy can declare evidence paths (for example a measurement tool's results folder); removal copies them into the store, or refuses, before deleting the worktree.
+- Removal refuses when a merged report's cited run record exists only inside the worktree.
+- A test covers both.
+- `npm run check`, the offline eval gate and `hitld work check` pass.
+
+## Why
+
+GitHub issue 826: a measurement run saved its record in the worktree's gitignored results folder, the item's report cited it, and removing the worktree after the merge deleted it. On main `removeFromDisk` runs `git worktree remove --force`, whose own comment says it removes the ignored files, and the save step (`git add -A`) does not save ignored files. Planned for rc.2 on the owner's instruction, because worktree removal is part of Consumer live (HITLD-67 c2).
+
+## Notes
+
+Same function as HITLD-827, so it needs that item first. The report shape already has `bench_runs`; core stores no bench-run record yet, so the check by cited run may need the measurement tool's design (HITLD-609) for the run-ID half. If so the first line (declared evidence paths) lands alone and the second moves to its own item.
+
+Need:
+- Asked: bug: Removing a merged item's worktree deleted measurement evidence its report cited (GitHub issue 826)
+- Need: Evidence a report cites survives the removal of the worktree it was made in.
+- Who else: one data point; issue 825 is about the same records' integrity
+- Options: declared evidence paths copied out before removal, or refuse; do nothing and the owner copies by hand (the orchestrator's stopgap); check every cited run ID
+- Recommended: declared evidence paths copied or refused (the literal request) because it meets the need with the least that was asked
+
+Checked: ignored files, worktree removal, evidence path, cited run, run record, results folder, bench_runs; HITLD-609 designs the measurement tool but not removal.
