@@ -32,3 +32,7 @@ Recommended: Authorise one more round of up to 150,000 tokens. It is the only op
 ## Answer
 
 Recorded in the front matter once answered.
+
+## Correction
+
+The question put to the owner gave the executor's spend as 288,791 against the 250,000 claim. That figure was wrong (a faulty extraction by a subagent, passed on by the orchestrator and by the chief of staff without a second read). The true total before round 2 was 146,814 and 103,186 remained; round 2 used 61,834 and the item ended at 208,648. The raise was not needed. The owner's answer stands as recorded; no tokens beyond the claim were spent.
