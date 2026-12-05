@@ -138,6 +138,7 @@ import {
   runPullRequestQueue,
   updatePullState,
   updatePullStateAfterMerge,
+  unreadablePullRetries,
   validSignoff,
 } from '../../merge/pull-request.mjs';
 import { delegationRefusal, delegationUnusable } from '../../merge/delegation.mjs';
@@ -1966,14 +1967,19 @@ async function pullRequestMerge(o) {
   // A merged pull request is on GitHub whatever happens here: when the state's lock cannot be
   // taken, the merges go to the retry list and the next write of the state writes them, and the
   // merges are still recorded below (HITLD-1142).
-  const stateWrite = updatePullStateAfterMerge(p.store, result.merged, (now) => {
-    applyPassResult(now, prior, result.state, {
-      worked,
-      done,
-      owns: (branch) => queueBranch(events, branch) !== null,
-      only: o.only ?? null,
-    });
-  });
+  const stateWrite = updatePullStateAfterMerge(
+    p.store,
+    result.merged,
+    (now) => {
+      applyPassResult(now, prior, result.state, {
+        worked,
+        done,
+        owns: (branch) => queueBranch(events, branch) !== null,
+        only: o.only ?? null,
+      });
+    },
+    { presentedStale: true },
+  );
   // An approval given before the presentation (HITLD-821), applied now: one record of it, naming
   // this pass as the presentation it answers and the head it was applied to.
   for (const a of result.ahead.applied) {
@@ -2013,7 +2019,10 @@ async function pullRequestMerge(o) {
       notes: `merge queue (pull request): ${x.reason}${x.files?.length ? ` in ${x.files.slice(0, 5).join(', ')}` : ''}`,
     });
   }
-  const waiting = result.awaiting_owner;
+  // A pass whose state was not written presents nothing: the presentation an approval is checked
+  // against is not this pass's, so no question goes to the owner until a pass writes its own.
+  const waiting = stateWrite.deferred ? [] : result.awaiting_owner;
+  const unreadable = unreadablePullRetries(p.store);
   return {
     ok: result.incident === null,
     via: 'pull-request',
@@ -2060,9 +2069,17 @@ async function pullRequestMerge(o) {
     incident: result.incident,
     // The queue's state could not be written; the merges wait in its retry list (HITLD-1142).
     ...(stateWrite.deferred ? { state_deferred: stateWrite.message } : {}),
+    // Retry keys that do not read as a merge: never folded in or removed, so named here.
+    ...(unreadable.length ? { state_retry_unreadable: unreadable } : {}),
     next: result.incident
       ? 'an incident: tell the owner at once'
       : [
+          stateWrite.deferred
+            ? "the queue's state could not be written (state_deferred), so this pass presents nothing: run hitld merge again before putting any question to the owner"
+            : '',
+          unreadable.length
+            ? 'tell the owner the merge queue holds retry entries it cannot read (state_retry_unreadable)'
+            : '',
           result.rejected.some((x) => x.dispatch)
             ? 'send each rejected follow_up with hitld dispatch follow-up'
             : '',

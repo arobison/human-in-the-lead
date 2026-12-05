@@ -192,7 +192,7 @@ export function readPullState(store) {
  * The state file as written, with the merges still waiting in the retry list folded in, and the
  * retry keys it folded.
  * @param {import('../store/store.mjs').PrivateStore} store
- * @returns {{ state: PullQueueState, retried: string[] }}
+ * @returns {{ state: PullQueueState, retried: string[], unreadable: string[] }}
  */
 function readWithRetries(store) {
   /** @type {PullQueueState} */
@@ -208,18 +208,33 @@ function readWithRetries(store) {
   }
   /** @type {string[]} */
   const retried = [];
+  /** @type {string[]} */
+  const unreadable = [];
   for (const key of store.list(PULL_RETRY_PREFIX)) {
     let m;
     try {
       m = JSON.parse(store.read(key) ?? 'null');
     } catch {
+      m = null;
+    }
+    if (!m || typeof m.branch !== 'string' || !Number.isInteger(m.number)) {
+      unreadable.push(key);
       continue;
     }
-    if (!m || typeof m.branch !== 'string' || !Number.isInteger(m.number)) continue;
     foldMerged(state, m);
     retried.push(key);
   }
-  return { state, retried };
+  return { state, retried, unreadable };
+}
+
+/**
+ * The retry list's keys that do not read as a merge (HITLD-1142): never folded in nor removed, so
+ * the merge pass names them for someone to look at rather than leave them unseen.
+ * @param {import('../store/store.mjs').PrivateStore} store
+ * @returns {string[]}
+ */
+export function unreadablePullRetries(store) {
+  return readWithRetries(store).unreadable;
 }
 
 /**
@@ -231,7 +246,11 @@ function readWithRetries(store) {
  */
 export const PULL_RETRY_PREFIX = 'merge/pull-requests-retry/';
 
-/** @typedef {{ branch: string, number: number, commit?: string, at?: string }} MergedRetry */
+/**
+ * @typedef {{ branch: string, number: number, commit?: string | null, at?: string,
+ *   presented_stale?: boolean }} MergedRetry presented_stale: from a queue pass, whose own
+ *   presentation was not written, so the one in the state is not the owner's to answer
+ */
 
 /**
  * A merged pull request, applied to the state as the pass that merged it applies it: its branch
@@ -248,8 +267,13 @@ function foldMerged(state, m) {
     const { [m.branch]: _, ...rest } = state.approved_ahead;
     state.approved_ahead = rest;
   }
-  if (state.presented) {
-    const shown = state.presented.branches.filter(
+  if (m.presented_stale) {
+    // The pass that merged it worked out a presentation it could not write: the one in the state
+    // is older, and may hold a branch that pass sent back, so nothing is approvable until the
+    // next pass presents again.
+    state.presented = null;
+  } else if (state.presented) {
+    const shown = (Array.isArray(state.presented.branches) ? state.presented.branches : []).filter(
       (x) => !(x.branch === m.branch && x.number === m.number),
     );
     state.presented = shown.length ? { ...state.presented, branches: shown } : null;
@@ -296,15 +320,20 @@ export function updatePullState(store, change, options = {}) {
  * the short lock cannot be taken (another writer holds it past the timeout), the merges go into
  * the retry list instead of being lost: every read of the state folds them in at once, and the
  * next write writes them. The caller goes on to record the merges; the rest of its change waits
- * for the next pass, which works it out again. A failure after the lock was taken (the change
- * refused, or the write failed) throws as before.
+ * for the next pass, which works it out again; with `presentedStale` (a queue pass) the
+ * presentation in the state is cleared until then, since the pass's own was not written. A failure
+ * after the lock was taken (the change refused, or the write failed) throws as before. A retry
+ * key that cannot be written either does not throw, so the caller still records the merges: the
+ * message names those pull requests, and the next pass, which no longer finds them waiting,
+ * drops them from the state.
  * @param {import('../store/store.mjs').PrivateStore} store
  * @param {MergedRetry[]} merged the pull requests GitHub merged
  * @param {(state: PullQueueState) => unknown} change
- * @param {{ timeoutMs?: number }} [options]
+ * @param {{ timeoutMs?: number, presentedStale?: boolean }} [options]
  * @returns {{ deferred: false } | { deferred: true, message: string }}
  */
 export function updatePullStateAfterMerge(store, merged, change, options = {}) {
+  const { presentedStale = false, ...lock } = options;
   let entered = false;
   try {
     updatePullState(
@@ -313,17 +342,36 @@ export function updatePullStateAfterMerge(store, merged, change, options = {}) {
         entered = true;
         return change(s);
       },
-      options,
+      lock,
     );
     return { deferred: false };
   } catch (e) {
     if (entered || !merged.length) throw e;
     const at = new Date().toISOString();
+    /** @type {string[]} */
+    const lost = [];
     for (const m of merged) {
-      const retry = { branch: m.branch, number: m.number, commit: m.commit ?? null, at };
-      store.write(`${PULL_RETRY_PREFIX}${m.number}.json`, `${JSON.stringify(retry)}\n`);
+      /** @type {MergedRetry} */
+      const retry = {
+        branch: m.branch,
+        number: m.number,
+        commit: m.commit ?? null,
+        at,
+        ...(presentedStale ? { presented_stale: true } : {}),
+      };
+      try {
+        store.write(`${PULL_RETRY_PREFIX}${m.number}.json`, `${JSON.stringify(retry)}\n`);
+      } catch (w) {
+        lost.push(`#${m.number} (${/** @type {Error} */ (w).message})`);
+      }
     }
-    return { deferred: true, message: /** @type {Error} */ (e).message };
+    const why = /** @type {Error} */ (e).message;
+    return {
+      deferred: true,
+      message: lost.length
+        ? `${why}; the retry list could not be written either for ${lost.join(', ')}: the state lists them as waiting until a pass finds them merged`
+        : why,
+    };
   }
 }
 

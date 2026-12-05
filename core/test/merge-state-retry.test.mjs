@@ -15,6 +15,7 @@ import {
   applyPassResult,
   emptyPullState,
   readPullState,
+  unreadablePullRetries,
   updatePullState,
   updatePullStateAfterMerge,
 } from '../lib/merge/pull-request.mjs';
@@ -202,4 +203,115 @@ test('applyPassResult: equal entries in another key order are no change, and a t
   assert.equal(out.branches[BRANCH].approval, undefined);
   assert.equal(out.kept, 2);
   assert.equal(out.added, 'x');
+});
+
+/**
+ * A live process holding the state's short lock, as another writer would past the timeout.
+ * @param {import('../lib/store/store.mjs').PrivateStore} store
+ */
+const holdLock = (store) => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  const dir = join(store.root, PULL_STATE_LOCK);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), `${child.pid}\n`);
+  return child;
+};
+
+test('a deferred queue pass clears the presentation in the state: nothing is approvable until a pass presents again', () => {
+  const root = tempDir('pull-retry-');
+  const store = openStore(root);
+  /** @type {import('node:child_process').ChildProcess | null} */
+  let child = null;
+  try {
+    // #7 and another branch presented, written before the lock is held.
+    const { prior } = passMerged();
+    const shown = /** @type {any} */ (prior.presented).branches[0];
+    updatePullState(store, (s) => {
+      Object.assign(s, structuredClone(prior));
+      s.presented = {
+        at: AT,
+        branches: [shown, { ...shown, branch: 'hitld/W-9', number: 9, item: 'W-9' }],
+      };
+    });
+    child = holdLock(store);
+    const w = updatePullStateAfterMerge(
+      store,
+      [{ branch: BRANCH, number: 7, commit: SHA('c') }],
+      () => {},
+      { timeoutMs: 300, presentedStale: true },
+    );
+    assert.equal(w.deferred, true);
+    // The state file still presents W-9, but no read of the state does: that presentation is not
+    // the one the deferred pass worked out, and it may hold a branch the pass sent back.
+    assert.equal(JSON.parse(store.read(PULL_STATE_KEY) ?? 'null').presented.branches.length, 2);
+    assert.equal(readPullState(store).presented, null);
+    assert.equal(readPullState(store).branches[BRANCH], undefined);
+  } finally {
+    child?.kill('SIGKILL');
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a retry key that cannot be written does not throw: the caller still records the merge, and the message names it', () => {
+  const root = tempDir('pull-retry-');
+  const store = openStore(root);
+  const child = holdLock(store);
+  try {
+    /** @type {import('../lib/store/store.mjs').PrivateStore} */
+    const full = {
+      ...store,
+      write(key, text) {
+        if (key.startsWith(PULL_RETRY_PREFIX)) throw new Error('ENOSPC: no space left on device');
+        store.write(key, text);
+      },
+    };
+    const w = updatePullStateAfterMerge(full, [{ branch: BRANCH, number: 7 }], () => {}, {
+      timeoutMs: 300,
+    });
+    assert.equal(w.deferred, true);
+    const message = w.deferred ? w.message : '';
+    assert.match(message, /timed out waiting for the lock/);
+    assert.match(message, /retry list could not be written either for #7 \(ENOSPC/);
+    assert.deepEqual(store.list(PULL_RETRY_PREFIX), []);
+  } finally {
+    child.kill('SIGKILL');
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable retry key is named and kept, and a presentation without its list does not stop a fold', () => {
+  const root = tempDir('pull-retry-');
+  try {
+    const store = openStore(root);
+    updatePullState(store, (s) => {
+      s.branches = { [BRANCH]: branchState(7, SHA('a')) };
+      s.presented = /** @type {any} */ ({ at: AT });
+    });
+    store.write(`${PULL_RETRY_PREFIX}7.json`, JSON.stringify({ branch: BRANCH, number: 7 }));
+    store.write(`${PULL_RETRY_PREFIX}8.json`, '{"branch":');
+    store.write(`${PULL_RETRY_PREFIX}9.json`, JSON.stringify({ number: 9 }));
+    const read = readPullState(store);
+    assert.equal(read.branches[BRANCH], undefined);
+    assert.equal(read.presented, null);
+    const bad = [`${PULL_RETRY_PREFIX}8.json`, `${PULL_RETRY_PREFIX}9.json`];
+    assert.deepEqual(unreadablePullRetries(store), bad);
+    updatePullState(store, () => {});
+    assert.deepEqual(store.list(PULL_RETRY_PREFIX), bad);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('applyPassResult: an approval ahead equal in another key order is no change, so the pass drops it', () => {
+  const a = ahead(7);
+  const reordered = Object.fromEntries(Object.entries(a).reverse());
+  /** @type {any} */
+  const prior = { ...emptyPullState(), approved_ahead: { [BRANCH]: a } };
+  /** @type {any} */
+  const next = { ...emptyPullState(), approved_ahead: {} };
+  /** @type {any} */
+  const fresh = { ...emptyPullState(), approved_ahead: { [BRANCH]: reordered } };
+  const out = applyPassResult(fresh, prior, next, { worked: new Set([BRANCH]), done: new Set() });
+  // Not read as one recorded (or used) while the pass ran: the pass's drop of it applies.
+  assert.equal(out.approved_ahead?.[BRANCH], undefined);
 });
