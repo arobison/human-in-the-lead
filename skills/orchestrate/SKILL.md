@@ -41,6 +41,15 @@ Usually the chief of staff (the chief-of-staff skill) started this session, and 
 
 When no chief of staff runs (nothing can start sessions, or the owner prefers one session), this session is both: you talk to the owner yourself, and the rest of this skill applies as written.
 
+## Commands that run without a prompt
+
+The project's committed `.claude/settings.json` lets the pre-approved commands run without a permission prompt: its `permissions.allow`, rendered from policy `rights.preauthorized`, each command only while its owner decision holds (`hitld rights settings` checks it). They are `hitld merge`, `hitld store pull`, `hitld store push` and `hitld store status`.
+
+- Type them bare, exactly as listed: no `HITLD_*=` or other assignment before them, since an allow rule does not match past an assignment of a variable that is not known-safe, and no arguments, since each rule is the exact command (`hitld merge --all` or `--only` still prompts).
+- Never ask the owner to type `allow` for one of them.
+- When one is refused or prompts anyway, stop that step and report it: the command as typed and the refusal as given; with a chief of staff, in your message. Never work around it: no other spelling, no other tool, no merge or push by hand.
+- A bare `allow` from the owner with nothing pending grants nothing. It is not a standing grant, and no later command runs on it.
+
 ## 0. First run: set up the person and the machine
 
 If the project is not set up for HITLd (no `.human-in-the-lead/policy.json`, so `hitld` commands fail with `policy`), stop and use the `adopt` skill (`skills/adopt`) first.
@@ -100,7 +109,7 @@ If the owner says to skip setup for now, do not write anything. Work the owner s
 - `paused`: the pause is recorded, with `wake_at`, when the limit's window resets. Put `wake_at: <wake_at> quota reset` in your message, so the chief of staff wakes the run then (when you are both, schedule that wake yourself). Without `wake_at`, the check-in looks again.
 - `not_together`: proposals whose touches overlap one earlier in the start list at or above `dispatch.serialize_overlap_share`, each with the item it overlaps and why. They wait for a later plan; started alone, one may still start.
 - `next_release`: the release the queue serves first, with its `ready`, `blocked`, `awaiting_merge` and `in_flight` counts. The order is derived from the release chain (design part 2.4): each item's `rank` names its tier release and its sort keys. A note says when the next release has nothing ready and which tier the plan offers instead; `outside_releases` lists ready work no release needs, with `waited_days`. Tell the owner only when the next release has nothing ready, or when the next release or the work outside every release changed since your last message; not on every plan.
-- **The owner steers by the graph, never by a rank.** There is no priority to set. When the owner wants work sooner, it is a change to a release's `needs` or an item's `constraint_of`, which you record as a decision (`hitld rights record`) and then make; never a reorder by hand, a `priority` key or a list kept outside the tracker.
+- **The owner steers by the graph, never by a rank.** There is no priority to set. When the owner wants work sooner, it is a change to a release's `needs` or an item's `constraint_of`, which you record as a decision (`hitld rights record`) and then make; never a reorder by hand, a `priority` key or a list kept outside the tracker. The edit is the placement: make it in the same change that records the decision. A decision or note that says an item ships in a release, without that edit, places nothing, and the sweep lists it (`prose-placement`, HITLD-1264).
 - `hitld ready` shows the whole queue with each item's tier, estimate, release tier and sort keys, and the release chain, if you need to explain an ordering.
 
 ## 3. Dispatch, for each item in `start`

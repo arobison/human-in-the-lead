@@ -164,6 +164,8 @@ export function renderBrief({
     'closing commit is your report, and it is what is recorded; any message you send is only a wake.',
     // HITLD-1001: the dco check refuses an agent commit with neither trailer.
     'Every commit you make carries the Work-Item, Dispatch and Agent-Role trailers, or the dco check refuses the pull request, and a pushed commit cannot be fixed by a later one; the Agent-Model and Agent-Effort trailers hold the values you are given even where your own rules bar model names in commits (a model trailer is not a model name in prose).',
+    // HITLD-1148: in a shallow clone the close may pass without checking them.
+    'If the close passes with trailers_unchecked (a shallow clone), put that line under deviations in your report, amending the closing commit while it is still local.',
     'Pass a question to hitld rights who and hitld precedent match as a JSON file with --file <path>,',
     'never as inline JSON: the guard reads words in inline JSON as commands.',
     'The commit line is exactly `commit: <full sha> (branch <name>)`, with nothing after the closing',
