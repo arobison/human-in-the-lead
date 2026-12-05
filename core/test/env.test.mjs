@@ -803,6 +803,75 @@ test("the save before removal runs the project's commit hooks; one that refuses 
   assert.equal(git(['show', `${lease.branch}:staged.txt`], repoRoot), 'staged\n');
 });
 
+test("a detached worktree's save goes onto a fresh branch when its saved branch's name is taken, never a commit nothing names (HITLD-1325)", async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const created = await env.createWorktree({ holder: 'D-12', itemId: 'W-12' });
+  git(['switch', '-q', '--detach'], created.lease.path);
+  const lease = { ...created.lease, branch: 'HEAD' };
+  const taken = 'hitld-saved/D-12';
+  git(['branch', taken], repoRoot);
+  const takenTip = git(['rev-parse', taken], repoRoot).trim();
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  const r = await removeFromDisk(lease, false);
+  assert.equal(r.saved, true);
+  assert.equal(r.branch, `${taken}-2`);
+  assert.ok(!existsSync(lease.path));
+  assert.equal(git(['show', `${taken}-2:wip.txt`], repoRoot), 'unsaved\n');
+  assert.equal(
+    git(['rev-parse', taken], repoRoot).trim(),
+    takenTip,
+    'the taken branch is untouched',
+  );
+  await env.releaseHolder({ holder: 'D-12', result: 'abandoned' });
+});
+
+test('a worktree whose HEAD has no commit refuses its removal in the same words, not a raw git error (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-13', itemId: 'W-13' });
+  git(['switch', '-q', '--orphan', 'empty'], lease.path);
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  await assert.rejects(
+    removeFromDisk(lease, false),
+    /HEAD has no commit yet, so there is no branch tip to save onto; nothing was saved or removed/,
+  );
+  assert.ok(existsSync(join(lease.path, 'wip.txt')));
+  rmSync(join(lease.path, 'wip.txt'));
+  git(['switch', '-q', lease.branch], lease.path);
+  await env.releaseHolder({ holder: 'D-13', result: 'abandoned' });
+});
+
+test('a failed worktree that refuses its pruning keeps its lease and does not stop releasing another holder as failed (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, env: { failed_worktrees_kept: 1 } });
+  const old = await env.createWorktree({ holder: 'D-14', itemId: 'W-14' });
+  await env.releaseHolder({ holder: 'D-14', result: 'failed' });
+  const lock = join(git(['rev-parse', '--absolute-git-dir'], old.lease.path).trim(), 'index.lock');
+  writeFileSync(lock, '');
+  await sleep(5);
+  const next = await env.createWorktree({ holder: 'D-15', itemId: 'W-15' });
+  const r = await env.releaseHolder({ holder: 'D-15', result: 'failed' });
+  assert.equal(r.worktree.released, true);
+  assert.equal(r.worktree.kept, true);
+  assert.deepEqual(r.worktree.pruned, []);
+  assert.equal(r.worktree.prune_refused.length, 1);
+  assert.equal(r.worktree.prune_refused[0].holder, 'D-14');
+  assert.match(r.worktree.prune_refused[0].reason, /index\.lock is held/);
+  assert.ok(existsSync(old.lease.path), 'the refused worktree stays');
+  assert.ok(existsSync(next.lease.path));
+
+  // Both leases outlived the refusal, the second marked failed: once the lock is gone, the next
+  // failed release prunes them oldest first.
+  rmSync(lock);
+  await sleep(5);
+  await env.createWorktree({ holder: 'D-16', itemId: 'W-16' });
+  const later = await env.releaseHolder({ holder: 'D-16', result: 'failed' });
+  assert.deepEqual(later.worktree.pruned, ['D-14', 'D-15']);
+  assert.ok(!existsSync(old.lease.path));
+  await env.releaseHolder({ holder: 'D-16', result: 'abandoned' });
+});
+
 test("git's error for a branch that cannot be deleted is redacted before the lease, the event and the message carry it (HITLD-934)", async () => {
   const SECRET = 'S3CRETDIR934';
   const repoRoot = makeRepo();

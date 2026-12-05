@@ -481,6 +481,9 @@ async function saveUncommitted(lease) {
   if (busy.length) throw refuse(`${busy.join(', ')}; finish or abort it first`);
   const status = await git(['status', '--porcelain'], lease.path);
   if (!status.trim()) return { saved: false, branch: lease.branch };
+  if (!(await gitOk(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], lease.path))) {
+    throw refuse('HEAD has no commit yet, so there is no branch tip to save onto');
+  }
   const indexPath = (await git(['rev-parse', '--git-path', 'index'], lease.path)).trim();
   const index = resolve(lease.path, indexPath);
   const staging = `${index}.save`;
@@ -524,13 +527,35 @@ async function saveUncommitted(lease) {
   } finally {
     rmSync(staging, { force: true });
   }
-  let branch = lease.branch;
-  if (branch === 'HEAD') {
-    // After the commit, so a refused save leaves no branch behind.
-    branch = `hitld-saved/${lease.holder}`;
-    await git(['switch', '-c', branch], lease.path);
+  if (lease.branch !== 'HEAD') return { saved: true, branch: lease.branch };
+  // A detached worktree: a branch made after the commit, so a refused save leaves none behind,
+  // and made from the commit itself, so the commit is never left with nothing naming it.
+  const sha = (await git(['rev-parse', 'HEAD'], lease.path)).trim();
+  const branch = await saveBranch(lease, sha);
+  if (!branch) {
+    throw new Error(
+      `not removing ${lease.path}: its changes were saved as commit ${sha}, but no branch could be made for it; the worktree stays at that commit`,
+    );
   }
+  await git(['switch', '-q', branch], lease.path);
   return { saved: true, branch };
+}
+
+/**
+ * Point a new branch at a detached worktree's save commit: `hitld-saved/<holder>`, or the first
+ * free `-2` to `-9` after it when that is taken. Each name is created only if it does not exist
+ * (update-ref with an empty old value), so an existing branch is never moved.
+ * @param {WorktreeLease} lease @param {string} sha
+ * @returns {Promise<string | null>} the branch, or null when none could be made
+ */
+async function saveBranch(lease, sha) {
+  const name = `hitld-saved/${lease.holder}`;
+  for (const candidate of [name, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${name}-${n}`)]) {
+    if (await gitOk(['update-ref', `refs/heads/${candidate}`, sha, ''], lease.path)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 /** @param {string} p */
@@ -740,7 +765,8 @@ export async function discardFailedSetup(ctx, request, seam = {}) {
  * - merged: remove it and delete its branch (it is merged into the base).
  * - abandoned: remove it; the branch stays, since it holds unmerged work.
  * - failed: keep it for inspection, and remove the oldest failed ones beyond
- *   `failed_worktrees_kept`.
+ *   `failed_worktrees_kept`. One whose removal is refused keeps its lease and is listed under
+ *   `prune_refused` with the reason (empty when none was); the release goes on (HITLD-1325).
  * A worktree adopted from the harness is released but not removed, unless `removeAdopted` asks
  * for it once its branch has merged (teardown.mjs).
  * @param {WorktreeContext} ctx
@@ -754,9 +780,18 @@ export async function releaseWorktree(ctx, request) {
   return updateRegistry(ctx.store, async (registry) => {
     const lease = registry.worktrees[holder];
     if (!lease)
-      return { released: false, kept: false, removed: [], pruned: [], links_unlinked: [] };
+      return {
+        released: false,
+        kept: false,
+        removed: [],
+        pruned: [],
+        prune_refused: [],
+        links_unlinked: [],
+      };
     /** @type {string[]} */
     const pruned = [];
+    /** @type {{ holder: string, reason: string }[]} */
+    const pruneRefused = [];
     if (request.result === 'failed' && !lease.adopted) {
       lease.state = 'failed';
       lease.failed_at = new Date().toISOString();
@@ -767,14 +802,35 @@ export async function releaseWorktree(ctx, request) {
         0,
         Math.max(0, failed.length - ctx.settings.failedWorktreesKept),
       )) {
-        await removeFromDisk(old, false);
+        // One worktree that refuses its removal (a rebase in progress, a held index.lock, a
+        // mount point) keeps its lease and is reported; it does not stop this release.
+        try {
+          await removeFromDisk(old, false);
+        } catch (e) {
+          const reason = /** @type {Error} */ (e).message;
+          pruneRefused.push({ holder: old.holder, reason });
+          logEvent(ctx.store, 'worktree_prune_refused', {
+            holder: old.holder,
+            path: old.path,
+            reason,
+          });
+          continue;
+        }
         delete registry.worktrees[old.holder];
         pruned.push(old.holder);
         logEvent(ctx.store, 'worktree_pruned', { holder: old.holder, path: old.path });
       }
       const kept = !pruned.includes(holder);
       logEvent(ctx.store, 'worktree_released', { holder, result: 'failed', kept });
-      return { released: true, kept, path: lease.path, removed: [], pruned, links_unlinked: [] };
+      return {
+        released: true,
+        kept,
+        path: lease.path,
+        removed: [],
+        pruned,
+        prune_refused: pruneRefused,
+        links_unlinked: [],
+      };
     }
     /** @type {Awaited<ReturnType<typeof removeFromDisk>> | null} */
     let removed = null;
@@ -793,6 +849,7 @@ export async function releaseWorktree(ctx, request) {
       branch: removed?.branch ?? lease.branch,
       branch_deleted: removed?.branch_deleted ?? false,
       pruned,
+      prune_refused: pruneRefused,
     };
   });
 }
