@@ -2,10 +2,11 @@
 id: HITLD-1142
 title: A merge that lands on GitHub but cannot record its state file leaves the pull request marked unmerged until the next pass
 kind: work
-state: planned
+state: in-progress
 created: 2026-11-29
 project: HITLD-15
 constraint_of: [HITLD-67 c?]
+claimed_by: D-01M922ZBWBW8GG37
 ---
 
 ## Done when
