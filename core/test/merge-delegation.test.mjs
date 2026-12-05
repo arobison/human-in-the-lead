@@ -661,3 +661,57 @@ test('the chief of staff approves a presented pull request under the delegation;
     rmSync(c.base, { recursive: true, force: true });
   }
 });
+
+test("this project's delegation (HITLD-1141): an ordinary change under a named subarea holds through its last day; the merge path, a guard test, kb, digest and a mixed pull request wait for the owner", () => {
+  const raw = JSON.parse(
+    readFileSync(new URL('../../.human-in-the-lead/policy.json', import.meta.url), 'utf8'),
+  );
+  const { policy, errors } = resolvePolicy(raw);
+  assert.ok(policy, JSON.stringify(errors));
+  const entry = policy.merge.pull_request.delegated_approvals.find(
+    (/** @type {{ decision: string }} */ d) => d.decision === 'HITLD-1140',
+  );
+  assert.ok(entry, 'the entry the owner set under HITLD-1140 (scope) and HITLD-1293 (end date)');
+  // The day after its last day, in UTC: the end date is the owner's to move (HITLD-1293, HITLD-1294).
+  const after = new Date(Date.parse(`${entry.until}T00:00:00Z`) + 86_400_000).toISOString();
+  /** @param {string[]} changed @param {string} [now] */
+  const check = (changed, now = `${entry.until}T23:59:00Z`) =>
+    delegationRefusal({
+      policy,
+      decision: 'HITLD-1140',
+      changed,
+      builtBy: 'D-builder',
+      approvedBy: 'cos-session',
+      reviewedBy: 'reviewer-1',
+      verdict: 'approve',
+      now: new Date(now),
+    });
+  const ordinary = [
+    'core/lib/cadence/due.mjs',
+    'plugins/human-in-the-lead/core/lib/cadence/due.mjs',
+    'core/lib/sighting/record.mjs',
+    'work/items/W-1-a-cadence-fix.md',
+  ];
+  assert.equal(check(ordinary), null, 'accepted on its last day');
+  assert.equal(check(['evals/README.md', 'core/lib/friction/x.mjs']), null);
+  assert.equal(check(ordinary, after)?.code, 'delegation-expired', 'refused the day after');
+
+  for (const [why, changed] of /** @type {[string, string[]][]} */ ([
+    ['the merge path', ['core/lib/merge/queue.mjs']],
+    ['a guard test', ['core/test/guard.test.mjs']],
+    ['a delegation test', ['core/test/merge-delegation.test.mjs']],
+    ['kb, the merge queue check', ['core/lib/kb/index.mjs']],
+    ['the digest the owner reads', ['core/lib/digest/parts.mjs']],
+    ['a mixed pull request', [...ordinary, 'core/lib/merge/pull-request.mjs']],
+    ['a path that only ends in a named folder', ['evals/foo/core/lib/cadence/x.mjs']],
+    ['a core folder the entry does not name', ['core/lib/ledger/ledger.mjs']],
+    ['the policy file', ['.human-in-the-lead/policy.json']],
+  ])) {
+    const r = check(changed);
+    assert.equal(r?.code, 'waits-for-owner', why);
+    assert.ok(r?.files?.length, why);
+  }
+  assert.deepEqual(check([...ordinary, 'core/lib/merge/pull-request.mjs'])?.files, [
+    'core/lib/merge/pull-request.mjs',
+  ]);
+});

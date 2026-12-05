@@ -16,6 +16,7 @@ import {
 } from '../lib/digest/digest.mjs';
 import { DIGEST_BUDGET, clip, fitSection, layOut, wrap } from '../lib/digest/render.mjs';
 import { PARTS } from '../lib/digest/parts.mjs';
+import { delegationsPart } from '../lib/digest/delegations.mjs';
 import { flakesPart } from '../lib/digest/flakes.mjs';
 import { answerDecision, askQuestion, logCall } from '../lib/rights/flow.mjs';
 import { sweepDefaults } from '../lib/rights/pending.mjs';
@@ -510,6 +511,7 @@ test('the digest is assembled from named parts, and the flaky-test part has its 
       'waiting',
       'held',
       'merges',
+      'delegations',
       'merged',
       'approvals',
       'calls',
@@ -551,6 +553,60 @@ test('the digest is assembled from named parts, and the flaky-test part has its 
   assert.equal(d.news, true, 'a part with news makes a digest');
   assert.ok(lines(d).includes('Flaky tests (1)'));
   assert.deepEqual(d.flakes, [{ test: 'test/cache.test.mjs' }]);
+});
+
+// The delegations part
+
+test("a delegated approval's last week shows in the digest, so the owner can renew it or let it end (HITLD-1141)", () => {
+  const { deps } = setup();
+  const policy = {
+    ...deps.policy,
+    merge: {
+      ...deps.policy.merge,
+      pull_request: {
+        ...deps.policy.merge.pull_request,
+        delegated_approvals: [
+          { decision: 'HITLD-1140', areas: ['core', 'evals'], until: '2026-12-13' },
+          { decision: 'HITLD-9', areas: ['tracker'], until: '2027-01-31' },
+        ],
+      },
+    },
+  };
+  /** @param {string} now @param {string | null} [since] */
+  const at = (now, since = null) =>
+    delegationsPart.collect(/** @type {any} */ ({ deps: { ...deps, policy }, now, since }));
+
+  // Eight days before its last day: not yet; seven days before (the week before it lapses): shown.
+  assert.equal(at('2026-12-06T23:59:00Z').section, null);
+  assert.deepEqual(at('2026-12-06T23:59:00Z').json, { delegations_ending: [] });
+  const first = at('2026-12-07T09:00:00Z', '2026-12-06T20:00:00Z');
+  assert.deepEqual(first.json, {
+    delegations_ending: [
+      { decision: 'HITLD-1140', areas: ['core', 'evals'], until: '2026-12-13', days_left: 6 },
+    ],
+  });
+  assert.equal(first.section?.news, true, 'it came into its last week since the last digest');
+  assert.deepEqual(first.section?.entries, [
+    [
+      'HITLD-1140 (core, evals) holds through 2026-12-13, 6',
+      '  days left: renew it in',
+      '  merge.pull_request.delegated_approvals or let it end',
+    ],
+  ]);
+  // Shown again later in the week, as context only; its last day says so.
+  const later = at('2026-12-13T08:00:00Z', '2026-12-10T08:00:00Z');
+  assert.equal(later.section?.news, false);
+  assert.match(String(later.section?.entries[0].join(' ')), /2026-12-13, its\s+last day today/);
+  // From the day after, it has lapsed: the chief of staff asks the owner, and the digest is quiet.
+  assert.equal(at('2026-12-14T00:00:00Z').section, null);
+
+  // In the digest itself, under its own heading.
+  const d = buildDigest({ ...deps, policy }, { settings: settings(), now: '2026-12-12T12:00:00Z' });
+  assert.equal(d.news, true);
+  assert.ok(lines(d).includes('Delegations ending (1)'), d.text);
+  assert.deepEqual(d.delegations_ending, [
+    { decision: 'HITLD-1140', areas: ['core', 'evals'], until: '2026-12-13', days_left: 1 },
+  ]);
 });
 
 // The flaky-test part
