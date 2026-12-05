@@ -2,7 +2,8 @@
 // a short lock, reads the file again, applies only its own change and writes it back. The queue
 // pass applies its result per branch at write time, so an approval recorded while it ran is kept;
 // the lock is not the long-held merge-queue lock; and a pass never drops an approval for a branch
-// it does not own.
+// it does not own. HITLD-1142: a pass whose write times out after a merge records the merge and
+// presents nothing.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,6 +23,7 @@ import {
   readPullState,
   updatePullState,
 } from '../lib/merge/pull-request.mjs';
+import { readLedger } from '../lib/ledger/ledger.mjs';
 import { MACHINE_LOCAL } from '../lib/store/git.mjs';
 import { openStore, privateStorePath } from '../lib/store/store.mjs';
 import { main } from '../lib/cli/main.mjs';
@@ -456,6 +458,66 @@ test('the queue pass: an approval recorded while it runs survives it and merges 
     assert.equal(after.branches[q.branch], undefined);
     assert.ok(after.approved_ahead?.['tracker/notes']);
   } finally {
+    rmSync(q.c.base, { recursive: true, force: true });
+  }
+});
+
+test('HITLD-1142: a pass whose state write times out after a merge records the merge, presents nothing and leaves nothing approvable', async () => {
+  const q = await queued();
+  /** @type {import('node:child_process').ChildProcess | null} */
+  let child = null;
+  try {
+    assert.equal((await q.hitld(['merge'])).exit, 0);
+    const head = q.github.findPull(q.branch, 'main')?.head ?? '';
+    // The owner approves W-1; an older presentation also shows another branch.
+    updatePullState(q.store, (s) => {
+      const r = approvePulls({
+        state: s,
+        all: true,
+        signedOffBy: OWNER,
+        by: 'chief-of-staff',
+        at: AT,
+        heads: () => head,
+      });
+      assert.equal(r.refused, null);
+      const shown = /** @type {any} */ (s.presented).branches[0];
+      /** @type {any} */ (s.presented).branches.push({
+        ...shown,
+        item: 'W-9',
+        branch: 'hitld/W-9',
+        number: 99,
+      });
+    });
+    // While the pass runs, another live process takes the state's short lock and keeps it past
+    // the write's timeout.
+    q.during.checks = () => {
+      if (child) return;
+      child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+      const dir = join(q.store.root, PULL_STATE_LOCK);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'owner'), `${child.pid}\n`);
+    };
+    const pass = await q.hitld(['merge']);
+    assert.equal(pass.exit, 0, JSON.stringify(pass.result));
+    assert.deepEqual(pass.result.merged, ['W-1']);
+    assert.match(pass.result.state_deferred, /timed out waiting for the lock/);
+    // No question for the owner from a pass whose presentation was not written.
+    assert.deepEqual(pass.result.presented, []);
+    assert.equal(pass.result.question, null);
+    assert.match(pass.result.next, /run hitld merge again before putting any question/);
+    // The merge is recorded, and every read of the state has it merged and nothing presented.
+    const events = readLedger(q.store).events;
+    assert.ok(events.some((e) => e.event === 'merged' && e.item === 'W-1'));
+    const read = readPullState(q.store);
+    assert.equal(read.branches[q.branch], undefined);
+    assert.equal(read.presented, null);
+    /** @type {any} */ (child)?.kill('SIGKILL');
+    child = null;
+    // The older presentation is not approvable.
+    const stale = await q.hitld(['merge', 'approve', '--only', 'hitld/W-9', '--signoff', OWNER]);
+    assert.equal(stale.result.error, 'not-presented', JSON.stringify(stale.result));
+  } finally {
+    /** @type {any} */ (child)?.kill('SIGKILL');
     rmSync(q.c.base, { recursive: true, force: true });
   }
 });
