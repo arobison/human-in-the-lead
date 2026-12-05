@@ -38,3 +38,7 @@ GitHub issues 668 and 669 (feedback, 2026-11-25) ask for the same machine-wide q
 GitHub issue 677 (2026-11-25): the dispatcher's count should also follow the merge queue's backlog; that hold is HITLD-1046's (derived from `merge.batch_max`). The merge gate's priority for machine capacity belongs with this item and HITLD-1011.
 
 GitHub issue 734 (2026-11-29, closed as a duplicate of 669) adds: the quiet-machine hold also blocks low-priority merge work that only needs a share of the machine. A hold set by policy should say which work passes it (merge work that takes a share) and which waits for the quiet machine.
+
+## Triage note, GitHub issue 824 (a duplicate of #669)
+
+A hold on a measurement wait should say which resource is short and hold back only work that uses it; load from outside the project should count separately (here the GPU was busy from an operating-system screensaver and every CPU job was paused for hours).

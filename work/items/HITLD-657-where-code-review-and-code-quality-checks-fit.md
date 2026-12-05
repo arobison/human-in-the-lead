@@ -5,6 +5,7 @@ kind: work
 state: proposed
 created: 2026-11-20
 project: HITLD-15
+source_issue: 769
 ---
 
 ## Why
@@ -36,3 +37,9 @@ Questions to walk through with the owner (not asked yet; each becomes a decision
 7. Independence: a different model, no sight of the author's report, and a fixed brief and finding format.
 8. What the owner sees: findings and fixes, or the raw diff.
 9. How this joins the existing parts: the adversarial loop (6.3), the independent security review (6.2), the human-read triggers (6.6), HITLD-518's mechanical gate, and the review-allocation controller.
+
+## Triage note, GitHub issue 769
+
+GitHub issue 769 adds: the reviewer should fix small Important findings itself in its review pass rather than send them back to a new executor round (a reviewer fixing code bears on the reviewer's independence, HITLD-872, so it is the owner's design call); an item that would need a third fix round stops for a structural look (already HITLD-981).
+
+Checked: searched work/items for the issue's terms (chief-of-staff triage, 2026-12-05); this item is the closest and does not yet cover it.

@@ -25,3 +25,7 @@ A board built on `work claims` shows items as in progress that nobody is working
 GitHub issue 585. rc.3. A consumer's board listed four items in progress while two were worked, from helper and replay branches and one partial merge. Related: GitHub issue 342 (run status is slow with many worktrees).
 
 GitHub issue 737 (2026-11-29) adds evidence: replay and merge-check branches made by an orchestrator carry the item's claim commit, so `work claims` lists them as orphans, and `unclaim` commits only to main so it cannot release a claim that exists only on a branch. The replay-claim handling and the unclaim part are filed as HITLD-1161.
+
+## Triage note, GitHub issue 753 (a duplicate of #585)
+
+Merging a branch as partial carries its in-progress state and claim onto main, which main's work check refuses, and the board still counts the branch as waiting to merge. Merging as partial should leave the item planned on main, record which done-whens were met, and keep the claim on the branch.
