@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { main } from '../lib/cli/main.mjs';
 import { findCommand } from '../lib/cli/table.mjs';
@@ -54,13 +54,14 @@ test('the sweep lists each finding kind, in order, and nothing beside them', asy
       ['merged-but-open', 'W-10'],
       ['release-needs-overlap', 'W-11'],
       ['missing-release-note', 'W-14'],
+      ['prose-placement', 'W-16'],
     ],
   );
   assert.deepEqual(result.checked, [...SWEEP_KINDS]);
   assert.deepEqual(result.skipped, []);
   assert.deepEqual(Object.keys(result.counts), [...SWEEP_KINDS]);
   assert.equal(result.counts['merged-but-open'], 2);
-  assert.match(result.summary, /^7 finding\(s\): 1 orphaned-claim, /);
+  assert.match(result.summary, /^8 finding\(s\): 1 orphaned-claim, /);
 
   const by = (/** @type {string} */ id) =>
     result.findings.find((/** @type {any} */ x) => x.item === id);
@@ -73,6 +74,10 @@ test('the sweep lists each finding kind, in order, and nothing beside them', asy
   assert.equal(by('W-11').other, 'W-13');
   assert.deepEqual(by('W-11').shared, ['W-12']);
   assert.deepEqual(by('W-14').files, ['surface.txt']);
+  assert.equal(by('W-16').decision, 'W-17');
+  assert.equal(by('W-16').release, '0.1.0');
+  assert.deepEqual(by('W-16').releases, ['W-11']);
+  assert.match(by('W-16').why, /no release item that makes it \(W-11\) reaches it/);
 
   // It changes nothing, and asking twice gives the same answer.
   assert.equal(git(f.root, 'status', '--porcelain'), '');
@@ -109,6 +114,7 @@ test('a kind the sweep cannot check is skipped with the reason, never reported c
     'blockers-resolved',
     'merged-but-open',
     'release-needs-overlap',
+    'prose-placement',
   ]);
   assert.equal(result.counts['orphaned-claim'], 0);
 });
@@ -129,7 +135,7 @@ test('an executor may run the sweep: it only reads', async () => {
     HITLD_DISPATCH: 'D-9',
   });
   assert.equal(code, 0);
-  assert.equal(result.findings.length, 7);
+  assert.equal(result.findings.length, 8);
 });
 
 test('work sweep is in the command table, built, with its output declared', () => {
@@ -144,4 +150,58 @@ test('work sweep is in the command table, built, with its output declared', () =
     'skipped',
     'summary',
   ]);
+});
+
+test('a placement made in the graph clears the finding: the release needs the item, or a milestone it is a constraint of', async () => {
+  const f = fixture();
+  const w11 = join(f.root, 'work', 'items', 'W-11-release-0-1-0.md');
+  const text = readFileSync(w11, 'utf8');
+  writeFileSync(w11, text.replace('needs: [W-9, W-12]', 'needs: [W-9, W-12, W-16]'));
+  let { result } = await f.hitld(['work', 'sweep', '--now', f.now]);
+  assert.equal(result.counts['prose-placement'], 0);
+
+  // Through a milestone: W-16's constraint_of names W-20, which the release needs.
+  writeFileSync(w11, text.replace('needs: [W-9, W-12]', 'needs: [W-9, W-12, W-20]'));
+  mkdirSync(join(f.root, 'work', 'milestones'), { recursive: true });
+  writeFileSync(
+    join(f.root, 'work', 'milestones', 'W-20-search.md'),
+    '---\nid: W-20\ntitle: Search\nkind: milestone\nstate: planned\n---\n',
+  );
+  const w16 = join(f.root, 'work', 'items', 'W-16-a-search-page.md');
+  writeFileSync(
+    w16,
+    readFileSync(w16, 'utf8').replace('state: planned', 'state: planned\nconstraint_of: [W-20 c1]'),
+  );
+  ({ result } = await f.hitld(['work', 'sweep', '--now', f.now]));
+  assert.equal(result.counts['prose-placement'], 0);
+});
+
+test('a later decision that places the item again replaces the earlier one, and a release no item makes is named', async () => {
+  const f = fixture();
+  writeFileSync(
+    join(f.root, 'work', 'items', 'W-19-the-search-page-moves-to-v0-3-0.md'),
+    [
+      '---',
+      'id: W-19',
+      'title: The search page moves to v0.3.0',
+      'kind: decision',
+      'state: done',
+      'decider: owner',
+      'answer: "A. Later"',
+      '---',
+      '',
+      '## Question',
+      '',
+      'When does the search page (W-16) ship?',
+      '',
+    ].join('\n'),
+  );
+  const { result } = await f.hitld(['work', 'sweep', '--now', f.now]);
+  const found = result.findings.filter((/** @type {any} */ x) => x.kind === 'prose-placement');
+  assert.deepEqual(
+    found.map((/** @type {any} */ x) => [x.item, x.decision, x.release]),
+    [['W-16', 'W-19', 'v0.3.0']],
+  );
+  assert.deepEqual(found[0].releases, []);
+  assert.match(found[0].why, /no release item makes that release/);
 });

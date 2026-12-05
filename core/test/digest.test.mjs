@@ -513,6 +513,7 @@ test('the digest is assembled from named parts, and the flaky-test part has its 
       'merges',
       'delegations',
       'merged',
+      'approvals',
       'calls',
       'precedent',
       'review',

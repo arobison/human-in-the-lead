@@ -252,6 +252,9 @@ export const MERGE_SETTINGS = Object.freeze({
  *                          W-10 a ledger merged event, both still planned; W-9 likewise, but done
  *   release-needs-overlap  W-11 (0.1.0) and W-13 (0.2.0) both need W-12
  *   missing-release-note   W-14 changed the surface file with no release_note; W-15 did, with one
+ *   prose-placement        decision W-17 says W-16 ships in 0.1.0, which W-11 does not need;
+ *                          decision W-18 says W-12 lands in 0.1.0, which W-11 needs, and its
+ *                          options (never read) offer W-16 for 0.2.0
  * The ledger goes in the private store under dataHome (XDG_DATA_HOME). Judge it at 2026-11-16.
  * @param {string} root an absent or empty directory @param {string} dataHome
  * @returns {{ root: string, project: string, now: string }}
@@ -306,6 +309,29 @@ export function buildSweepConsumer(root, dataHome) {
       state: 'done',
       release_note: 'Adds a field to the thing schema',
     }),
+    ...item('W-16', 'A search page'),
+    'work/items/W-17-the-search-page-ships-in-0-1-0.md': itemFile(
+      {
+        id: 'W-17',
+        title: 'The search page ships in 0.1.0',
+        kind: 'decision',
+        state: 'done',
+        decider: 'owner',
+        answer: '"A. The first release"',
+      },
+      '\n## Question\n\nWhich release carries the search page (W-16)?\n\n## Options and recommendation\n\n- A. The first release\n- B. Later\n',
+    ),
+    'work/items/W-18-where-the-shared-item-goes.md': itemFile(
+      {
+        id: 'W-18',
+        title: 'Where the shared item goes',
+        kind: 'decision',
+        state: 'done',
+        decider: 'owner',
+        answer: '"A. W-12 lands in 0.1.0"',
+      },
+      '\n## Question\n\nWhich release carries W-12 and W-16?\n\n## Options and recommendation\n\n- A. W-12 lands in 0.1.0\n- B. W-16 ships in 0.2.0\n',
+    ),
   });
   commitAll(root, 'fixture');
   /** @param {string} subject @param {string} trailers @param {Record<string, string>} files */

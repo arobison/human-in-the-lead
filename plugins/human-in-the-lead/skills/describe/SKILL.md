@@ -33,6 +33,7 @@ Every description you write is read many times: by executors through their brief
 | **Done when** | The acceptance criterion; the executor stops when it holds, the reviewer checks it | One bullet per check a reader can run, see or count: a command and its result, a file, a state, a number, a refusal. Name the merge checks ("the merge checks pass") and the tests the change adds, not the full suite's command (`npm run check`): CI and the merge run it, and a Done-when that names it has the executor run it too. Rules: `missing-done-when`, `unobservable-done-when`, `full-check-done-when` (items created from 2026-11-30; older ones keep their wording) |
 | **Plan** | Where the approach is decided | A pointer to a design section, or the plan in a few bullets. Not a diary |
 | **Notes** | Anything else a reader needs | Constraints, related items by ID, known traps. Not the conversation that produced the item |
+| **Need** (in Notes) | For an item from a request outside the run (another project's chief of staff, a forge issue, a note the owner left for later): the need behind it, before any feature | A `Need:` block of five lines: `Asked`, `Need`, `Who else` (other cases by ID, or "one data point"), `Options` (the literal request, do nothing, the general form) and `Recommended` with why. The chief of staff skill's section "Reading an outside request for its need" has the rule and the format |
 
 Good:
 
