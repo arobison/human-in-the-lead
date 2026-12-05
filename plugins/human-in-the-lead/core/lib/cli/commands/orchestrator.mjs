@@ -8,7 +8,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { mergeErrors as kbMergeErrors } from '../../kb/kb.mjs';
 import { loadPolicy } from '../../policy/policy.mjs';
 import { loadEffectivePolicy, setupState } from '../../settings/layers.mjs';
@@ -3491,7 +3491,7 @@ const table = [
           fastChecks: p.policy.merge.fast_checks,
           fullSuite: p.policy.merge.full_suite,
           generated: [
-            { globs: [`${layout.workDir}/${layout.viewsDir}/**`] },
+            { globs: [posix.join(layout.workDir, layout.viewsDir, '**')] },
             ...p.policy.merge.generated,
           ],
           workDir: layout.workDir,

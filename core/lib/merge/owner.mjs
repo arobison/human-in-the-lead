@@ -7,6 +7,12 @@
 //                file matches deciding, and a glob that starts with "!" takes the files it
 //                matches back out: ["**", "!work/**"] holds everything but the tracker. An
 //                entry that names a folder ("core/" or "core") holds everything under it
+//                A branch its paths let through is judged again in the queue, on the commit
+//                it would fast-forward (ownerCheck, decision HITLD-1302): one that changes a
+//                file under the owner's paths, adds or changes any decision, or changes the
+//                tracker beyond its own item's claim and close waits for the owner after all,
+//                and one that promotes an item out of proposed is sent back. A judgment that
+//                cannot be completed holds the branch for the owner
 //   2. check     the queue rebases the owner's branches, runs the commit guard, the fast checks,
 //                the scanners and the full suite, and holds the tested commit (queue.mjs, hold);
 //                a branch that fails is sent back and never shown
@@ -24,12 +30,15 @@
 //                proposed there, and the owner decides
 
 import { spawnSync } from 'node:child_process';
+import { posix } from 'node:path';
 import { allWithin, globsOverlap, inlineGlobs, sample } from '../dispatch/item.mjs';
 import { builtinProfiles, resolveProfiles } from '../ecosystems/profiles.mjs';
 import { matchesAny } from '../precedent/glob.mjs';
 import { diffSurface, emptySurface } from '../release/delta.mjs';
 import { schemaFields } from '../release/surface.mjs';
 import { UNASSIGNED } from '../rights/trust.mjs';
+import { parseItem } from '../tracker/files/frontmatter.mjs';
+import { claimedBeyond } from './answers.mjs';
 import { advanceTo, runMergeQueue } from './queue.mjs';
 
 /**
@@ -65,6 +74,8 @@ import { advanceTo, runMergeQueue } from './queue.mjs';
  * @property {DirectedRead[]} reads
  * @property {string} [dispatch]
  * @property {string[]} [closed] the items the branch's `Closes:` trailers close in the same merge
+ * @property {string[]} [held] why the queue held it for the owner when its paths alone would not
+ *   have (ownerCheck)
  *
  * @typedef {object} Presentation the batch put to the owner, kept at PRESENTED_KEY
  * @property {1} schema_version
@@ -251,6 +262,139 @@ export function waitsForOwner(files, policy) {
   return areasOf(files, policy).some((a) => named.includes(a));
 }
 
+/** The most output the owner check's file listing may have; a larger one holds the branch. */
+const LISTING_MAX_BYTES = 256 * 1024 * 1024;
+
+/** The states an item reaches from `proposed` only by the owner's decision. */
+const PROMOTED = ['planned', 'in-progress', 'done'];
+
+/**
+ * The files `git diff` lists between two commits, a rename or a copy as both of its paths, each
+ * name as git stores it; null when git fails, is stopped, or lists more than LISTING_MAX_BYTES.
+ * @param {string} dir @param {string} from @param {string} to @returns {string[] | null}
+ */
+function listChanged(dir, from, to) {
+  const r = spawnSync('git', ['diff', '--name-only', '--no-renames', '-z', from, to], {
+    cwd: dir,
+    encoding: 'utf8',
+    maxBuffer: LISTING_MAX_BYTES,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (r.error || r.signal || r.status !== 0) return null;
+  return (r.stdout ?? '').split('\0').filter(Boolean);
+}
+
+/**
+ * A file at a commit as a tracker item: its front matter (null when it has none) and body; null
+ * when the file is not there. Throws when git fails otherwise.
+ * @param {string} dir @param {string} commit @param {string} path
+ * @returns {{ data: Record<string, any> | null, body: string } | null}
+ */
+function itemAt(dir, commit, path) {
+  const there = spawnSync('git', ['cat-file', '-e', `${commit}:${path}`], { cwd: dir });
+  if (there.status !== 0) return null;
+  const r = spawnSync('git', ['show', `${commit}:${path}`], {
+    cwd: dir,
+    encoding: 'utf8',
+    maxBuffer: LISTING_MAX_BYTES,
+  });
+  if (r.error || r.status !== 0) throw new Error(`git show ${commit}:${path} failed`);
+  return parseItem(r.stdout);
+}
+
+/**
+ * The queue's owner check in owner mode without pull requests (decision HITLD-1302), run on each
+ * branch its paths let through, as rebased: from the files the commit the queue would
+ * fast-forward changes against the tip it is rebased onto, read in full and a rename as both of
+ * its paths, the branch waits for the owner when it changes a file under merge.owner_paths or
+ * merge.owner_areas, adds, changes or removes any decision, or changes anything in the tracker
+ * beyond its own item's claim and close (and the close of an item its Closes: trailers name).
+ * Generated tracker files are left out: the queue writes them again. No answer is checked against
+ * a record on this path: a changed decision is the owner's to see. One that promotes an item out
+ * of proposed is refused. Anything that keeps the judgment from completing holds the branch.
+ * The tracker folder is matched as normalized ('./work' is 'work'; '.' puts every file in the
+ * tracker, so every file not an item waits) and without regard to case, so a branch cannot step
+ * around it by spelling it otherwise. The queue runs it again on the whole batch, from main to the
+ * commit main would move to (`entries`, each branch's own item counting as its own), and requires
+ * the files it judged (`judged`) to be the files that land (HITLD-1127).
+ * @param {{ policy: Policy, workDir?: string, generated?: string[] }} o generated: the globs of
+ *   files the queue regenerates
+ * @returns {import('./queue.mjs').OwnerCheck}
+ */
+export function ownerCheck(o) {
+  const folder = posix
+    .normalize(o.workDir ?? 'work')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const prefix = folder === '.' || folder === '' ? '' : `${folder}/`;
+  const generated = o.generated ?? [];
+  return ({ dir, tip, head, entry, closed, entries }) => {
+    /** @type {string[]} */
+    const waits = [];
+    /** @type {string[]} */
+    const refused = [];
+    /** @type {string[] | null} */
+    let judged = null;
+    const owners = entries ?? [entry];
+    try {
+      const paths = listChanged(dir, tip, head);
+      if (paths === null) {
+        return { waits: ['the files it changes cannot be read in full'], refused, judged };
+      }
+      judged = paths;
+      if (waitsForOwner(paths, o.policy)) {
+        waits.push('it changes a file under merge.owner_paths or merge.owner_areas');
+      }
+      for (const path of paths) {
+        if (!path.toLowerCase().startsWith(prefix)) continue;
+        const before = itemAt(dir, tip, path);
+        const after = itemAt(dir, head, path);
+        const b = before?.data ?? null;
+        const a = after?.data ?? null;
+        // A file the queue regenerates is its own, unless it is a decision on either side.
+        const decides = b?.kind === 'decision' || a?.kind === 'decision';
+        if (matchesAny(generated, path) && !decides) continue;
+        const id = (a ?? b)?.id !== undefined ? String((a ?? b)?.id) : null;
+        const name = id ?? path;
+        if (b && a && b.state === 'proposed' && PROMOTED.includes(String(a.state))) {
+          refused.push(
+            `${name} goes from proposed to ${a.state}: promoting an item is the owner's decision`,
+          );
+          continue;
+        }
+        if (b?.kind === 'decision' || a?.kind === 'decision') {
+          waits.push(`it ${!b ? 'adds' : !a ? 'removes' : 'changes'} decision ${name}`);
+          continue;
+        }
+        const owner = id === null ? undefined : owners.find((e) => e.item === id);
+        const own = id !== null && (owner !== undefined || closed.includes(id));
+        if (own && b?.kind === 'work' && a?.kind === 'work' && b.id === a.id && before && after) {
+          const beyond = claimedBeyond(
+            { data: b, body: before.body },
+            { data: a, body: after.body },
+            owner?.dispatch ?? null,
+          );
+          if (beyond.length)
+            waits.push(`${name} changes beyond its claim and close: ${beyond.join('; ')}`);
+          continue;
+        }
+        waits.push(
+          !b && !a
+            ? `it changes ${path}, a tracker file other than an item`
+            : !b
+              ? `it adds ${name}`
+              : !a
+                ? `it removes ${name}`
+                : `it changes ${name}, which is not its own item`,
+        );
+      }
+    } catch (e) {
+      waits.push(`its changes could not be checked: ${/** @type {Error} */ (e).message}`);
+    }
+    return { waits, refused, judged };
+  };
+}
+
 /**
  * The file names of the new-dependency trigger of design 6.6: a change to a file of one of these
  * names, in any folder, fires it. They are the manifests and lockfiles of every ecosystem profile,
@@ -410,7 +554,9 @@ export const batchQuestion = (n) =>
 
 /**
  * Steps 1 to 3: route the waiting branches, merge those outside the owner's paths through the
- * queue, and check the rest without moving main. Only the branches that pass are presented.
+ * queue, and check the rest without moving main. Only the branches that pass are presented. The
+ * queue judges each branch it would merge again as rebased (ownerCheck): one it holds is checked
+ * with the owner's branches and presented, with why.
  * @param {{ repoRoot: string, entries: Entry[], settings: Settings, policy: Policy,
  *   exec?: Exec, security?: SecurityGate, scanners?: string[],
  *   regenerateViews?: (dir: string) => void, events?: Record<string, any>[], now?: () => Date,
@@ -435,20 +581,30 @@ export async function presentToOwner(o) {
     security: o.security,
     regenerateViews: o.regenerateViews,
   };
-  const queued = toQueue.length ? await runMergeQueue({ ...common, entries: toQueue }) : null;
+  const check = ownerCheck({
+    policy: o.policy,
+    workDir: o.settings.workDir,
+    generated: o.settings.generated.flatMap((g) => g.globs),
+  });
+  const queued = toQueue.length
+    ? await runMergeQueue({ ...common, entries: toQueue, ownerCheck: check })
+    : null;
   if (queued?.incident) {
     return { queued, checked: null, presentation: null };
   }
-  const checked = toOwner.length
-    ? await runMergeQueue({ ...common, entries: toOwner, hold: true })
+  /** @type {Map<string, string[]>} */
+  const heldWhy = new Map((queued?.held ?? []).map((h) => [h.item, h.why]));
+  const forOwner = [...toOwner, ...toQueue.filter((e) => heldWhy.has(e.item))];
+  const checked = forOwner.length
+    ? await runMergeQueue({ ...common, entries: forOwner, hold: true })
     : null;
   const ready = checked && !checked.incident ? checked.ready : null;
   if (!ready) return { queued, checked, presentation: null };
   const byItem = new Map(o.entries.map((e) => [e.item, e]));
   const events = o.events ?? [];
   const tip = branchTips(o.repoRoot);
-  const branches = ready.branches.map((t) =>
-    evidenceFor({
+  const branches = ready.branches.map((t) => {
+    const evidence = evidenceFor({
       repoRoot: o.repoRoot,
       tested: t,
       branchSha: tip(t.branch) ?? '',
@@ -458,8 +614,10 @@ export async function presentToOwner(o) {
       settings: o.settings,
       scanners: o.scanners,
       policy: o.policy,
-    }),
-  );
+    });
+    const why = heldWhy.get(t.item);
+    return why ? { ...evidence, held: why } : evidence;
+  });
   return {
     queued,
     checked,
@@ -590,6 +748,7 @@ export async function approvePresented(o) {
             ...(b.closed?.length ? { closed: b.closed } : {}),
           })),
           rejected: [],
+          held: [],
           flakes: [],
           failures: [],
           excused: [],
