@@ -3,7 +3,7 @@
 
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { CodedError } from '../cli/errors.mjs';
 import { checkHolder, worktreeRoot } from './config.mjs';
@@ -422,31 +422,140 @@ async function renderTemplates(ctx, holder, lease) {
 }
 
 /**
+ * The git operations that leave a worktree half done, by what each leaves in the worktree's own
+ * git directory. A save in the middle of one commits a tree no one meant: GitHub issue 827 saved a
+ * worktree halfway through a reset and committed the deletion of nearly every file.
+ */
+const IN_PROGRESS = Object.freeze([
+  [
+    'index.lock',
+    'index.lock is held (a reset, checkout or other git command is running or was cut off)',
+  ],
+  ['MERGE_HEAD', 'a merge is in progress'],
+  ['rebase-merge', 'a rebase is in progress'],
+  ['rebase-apply', 'a rebase or am is in progress'],
+  ['CHERRY_PICK_HEAD', 'a cherry-pick is in progress'],
+  ['REVERT_HEAD', 'a revert is in progress'],
+  ['sequencer', 'a cherry-pick or revert sequence is in progress'],
+  ['BISECT_LOG', 'a bisect is in progress'],
+]);
+
+/**
+ * The largest share of the files tracked at HEAD that a save may delete. A save that would delete
+ * more refuses: that is a tree emptied by a cut-off command, not work (HITLD-1325).
+ */
+export const SAVE_MAX_DELETED_SHARE = 0.5;
+
+/**
+ * The git operations in progress in a worktree, in words; empty when there is none.
+ * @param {string} path the worktree
+ */
+async function operationsInProgress(path) {
+  const names = IN_PROGRESS.map(([name]) => name);
+  const out = await git(['rev-parse', ...names.flatMap((name) => ['--git-path', name])], path);
+  const paths = out.split('\n').slice(0, names.length);
+  return IN_PROGRESS.filter((_, i) => paths[i] && existsSync(resolve(path, paths[i]))).map(
+    ([, what]) => what,
+  );
+}
+
+/** The number of names in git's NUL-separated (-z) output. @param {string} out */
+const countNames = (out) => out.split('\0').filter(Boolean).length;
+
+/**
  * Commit uncommitted changes to the worktree's branch so removing it loses nothing.
+ *
+ * It refuses, saving and removing nothing and saying why, when a git operation is in progress
+ * (merge, rebase, cherry-pick, revert, bisect, or a held index.lock, as a reset leaves) or when
+ * the save would delete more than SAVE_MAX_DELETED_SHARE of the tracked files (HITLD-1325). The
+ * changes are staged into a copy of the index, so a refusal leaves the worktree's index as it
+ * was, and the commit runs the project's commit hooks: a hook that refuses refuses the removal.
  * @param {WorktreeLease} lease
  * @returns {Promise<{ saved: boolean, branch: string }>}
  */
 async function saveUncommitted(lease) {
+  /** @param {string} why */
+  const refuse = (why) =>
+    new Error(`not removing ${lease.path}: ${why}; nothing was saved or removed`);
+  const busy = await operationsInProgress(lease.path);
+  if (busy.length) throw refuse(`${busy.join(', ')}; finish or abort it first`);
   const status = await git(['status', '--porcelain'], lease.path);
   if (!status.trim()) return { saved: false, branch: lease.branch };
-  let branch = lease.branch;
-  if (branch === 'HEAD') {
-    branch = `hitld-saved/${lease.holder}`;
-    await git(['switch', '-c', branch], lease.path);
+  if (!(await gitOk(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], lease.path))) {
+    throw refuse('HEAD has no commit yet, so there is no branch tip to save onto');
   }
-  await git(['add', '-A'], lease.path);
-  await git(
-    [
-      '-c',
-      'commit.gpgsign=false',
-      'commit',
-      '--no-verify',
-      '-m',
-      `hitld: save uncommitted changes from ${lease.holder}'s worktree before removal`,
-    ],
-    lease.path,
-  );
+  const indexPath = (await git(['rev-parse', '--git-path', 'index'], lease.path)).trim();
+  const index = resolve(lease.path, indexPath);
+  const staging = `${index}.save`;
+  rmSync(staging, { force: true });
+  if (existsSync(index)) copyFileSync(index, staging);
+  const env = { GIT_INDEX_FILE: staging };
+  try {
+    await git(['add', '-A'], lease.path, env);
+    const tracked = countNames(
+      await git(['ls-tree', '-r', '-z', '--name-only', 'HEAD'], lease.path),
+    );
+    const deleted = countNames(
+      await git(
+        ['diff', '--cached', '-z', '--name-only', '--find-renames', '--diff-filter=D', 'HEAD'],
+        lease.path,
+        env,
+      ),
+    );
+    if (tracked > 0 && deleted / tracked > SAVE_MAX_DELETED_SHARE) {
+      throw refuse(
+        `saving it would delete ${deleted} of the ${tracked} tracked files, more than ${SAVE_MAX_DELETED_SHARE * 100}%, as a cut-off reset or checkout leaves; commit or restore them by hand`,
+      );
+    }
+    try {
+      await git(
+        [
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-q',
+          '-m',
+          `hitld: save uncommitted changes from ${lease.holder}'s worktree before removal`,
+        ],
+        lease.path,
+        env,
+      );
+    } catch (e) {
+      throw refuse(`the save commit failed: ${/** @type {Error} */ (e).message}`);
+    }
+    renameSync(staging, index);
+  } finally {
+    rmSync(staging, { force: true });
+  }
+  if (lease.branch !== 'HEAD') return { saved: true, branch: lease.branch };
+  // A detached worktree: a branch made after the commit, so a refused save leaves none behind,
+  // and made from the commit itself, so the commit is never left with nothing naming it.
+  const sha = (await git(['rev-parse', 'HEAD'], lease.path)).trim();
+  const branch = await saveBranch(lease, sha);
+  if (!branch) {
+    throw new Error(
+      `not removing ${lease.path}: its changes were saved as commit ${sha}, but no branch could be made for it; the worktree stays at that commit`,
+    );
+  }
+  await git(['switch', '-q', branch], lease.path);
   return { saved: true, branch };
+}
+
+/**
+ * Point a new branch at a detached worktree's save commit: `hitld-saved/<holder>`, or the first
+ * free `-2` to `-9` after it when that is taken. Each name is created only if it does not exist
+ * (update-ref with an empty old value), so an existing branch is never moved.
+ * @param {WorktreeLease} lease @param {string} sha
+ * @returns {Promise<string | null>} the branch, or null when none could be made
+ */
+async function saveBranch(lease, sha) {
+  const name = `hitld-saved/${lease.holder}`;
+  for (const candidate of [name, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `${name}-${n}`)]) {
+    if (await gitOk(['update-ref', `refs/heads/${candidate}`, sha, ''], lease.path)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 /** @param {string} p */
@@ -463,7 +572,8 @@ const realOr = (p) => {
  * @param {WorktreeLease} lease
  * @param {boolean} deleteIfMerged
  * A mount point at or under the worktree refuses the removal before anything is saved, so the
- * mounted files are never committed to the branch (HITLD-934).
+ * mounted files are never committed to the branch (HITLD-934). So does a git operation in
+ * progress in it, or a save that would delete most of its tracked files (HITLD-1325).
  * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string }} [seam]
  *   tests fake a mount point
  */
@@ -655,7 +765,8 @@ export async function discardFailedSetup(ctx, request, seam = {}) {
  * - merged: remove it and delete its branch (it is merged into the base).
  * - abandoned: remove it; the branch stays, since it holds unmerged work.
  * - failed: keep it for inspection, and remove the oldest failed ones beyond
- *   `failed_worktrees_kept`.
+ *   `failed_worktrees_kept`. One whose removal is refused keeps its lease and is listed under
+ *   `prune_refused` with the reason (empty when none was); the release goes on (HITLD-1325).
  * A worktree adopted from the harness is released but not removed, unless `removeAdopted` asks
  * for it once its branch has merged (teardown.mjs).
  * @param {WorktreeContext} ctx
@@ -669,9 +780,18 @@ export async function releaseWorktree(ctx, request) {
   return updateRegistry(ctx.store, async (registry) => {
     const lease = registry.worktrees[holder];
     if (!lease)
-      return { released: false, kept: false, removed: [], pruned: [], links_unlinked: [] };
+      return {
+        released: false,
+        kept: false,
+        removed: [],
+        pruned: [],
+        prune_refused: [],
+        links_unlinked: [],
+      };
     /** @type {string[]} */
     const pruned = [];
+    /** @type {{ holder: string, reason: string }[]} */
+    const pruneRefused = [];
     if (request.result === 'failed' && !lease.adopted) {
       lease.state = 'failed';
       lease.failed_at = new Date().toISOString();
@@ -682,14 +802,35 @@ export async function releaseWorktree(ctx, request) {
         0,
         Math.max(0, failed.length - ctx.settings.failedWorktreesKept),
       )) {
-        await removeFromDisk(old, false);
+        // One worktree that refuses its removal (a rebase in progress, a held index.lock, a
+        // mount point) keeps its lease and is reported; it does not stop this release.
+        try {
+          await removeFromDisk(old, false);
+        } catch (e) {
+          const reason = /** @type {Error} */ (e).message;
+          pruneRefused.push({ holder: old.holder, reason });
+          logEvent(ctx.store, 'worktree_prune_refused', {
+            holder: old.holder,
+            path: old.path,
+            reason,
+          });
+          continue;
+        }
         delete registry.worktrees[old.holder];
         pruned.push(old.holder);
         logEvent(ctx.store, 'worktree_pruned', { holder: old.holder, path: old.path });
       }
       const kept = !pruned.includes(holder);
       logEvent(ctx.store, 'worktree_released', { holder, result: 'failed', kept });
-      return { released: true, kept, path: lease.path, removed: [], pruned, links_unlinked: [] };
+      return {
+        released: true,
+        kept,
+        path: lease.path,
+        removed: [],
+        pruned,
+        prune_refused: pruneRefused,
+        links_unlinked: [],
+      };
     }
     /** @type {Awaited<ReturnType<typeof removeFromDisk>> | null} */
     let removed = null;
@@ -708,6 +849,7 @@ export async function releaseWorktree(ctx, request) {
       branch: removed?.branch ?? lease.branch,
       branch_deleted: removed?.branch_deleted ?? false,
       pruned,
+      prune_refused: pruneRefused,
     };
   });
 }
