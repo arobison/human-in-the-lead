@@ -2,10 +2,11 @@
 id: HITLD-1327
 title: A branch whose work reached main by squash or replay is recognized as merged by worktree removal, branch deletion and the claims check
 kind: work
-state: planned
+state: in-progress
 created: 2026-12-05
 project: HITLD-15
 constraint_of: [HITLD-67 c2]
+claimed_by: D-01M94N5SAAJDSEPG
 source_issue: 828
 ---
 
