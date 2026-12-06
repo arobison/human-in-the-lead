@@ -614,6 +614,8 @@ async function citedRuns(lease) {
       .split('\x1e')
       .slice(1)
       .map((m) => parseClosing(m));
+  // No commit yet: no report, and the save says why it refuses.
+  if (!(await gitOk(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], lease.path))) return [];
   let line = messages(
     await git(
       ['log', '--first-parent', `-n${REPORT_DEPTH}`, '--format=%x1e%B', 'HEAD'],
