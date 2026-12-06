@@ -35,3 +35,7 @@ Need:
 - Recommended: declared evidence paths copied or refused (the literal request) because it meets the need with the least that was asked
 
 Checked: ignored files, worktree removal, evidence path, cited run, run record, results folder, bench_runs; HITLD-609 designs the measurement tool but not removal.
+
+## Review round 1 (D-01M94JPNNF69Z6RB)
+
+An independent review of the first round found that removal listed every ignored file, so a large node_modules exceeded git's output buffer and refused removal even with no evidence paths declared. Fixed in commit 6178ecd: nothing is listed when no evidence path is declared and no run is cited, declared paths are listed by pathspec, and the cited-run check lists only files whose names could hold a cited ID. The schema refuses "." as an evidence path, and a bench_runs entry names a run only in the contract's "<run ID> (<what>)" form.
