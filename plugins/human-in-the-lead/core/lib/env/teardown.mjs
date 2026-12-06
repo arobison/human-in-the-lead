@@ -53,13 +53,15 @@ export function teardownPlan(r) {
       dispatched.set(e.dispatch, e);
     if (e.event === 'abandoned' && e.dispatch) abandoned.add(e.dispatch);
   }
+  // An event that records the tip it merged is judged by that tip (r.merged, HITLD-1327), which
+  // honors a later revert and work added since; only one written before it matches by name.
   /** @param {WorktreeLease} l */
   const mergedInLedger = (l) => {
     const d = dispatched.get(l.holder);
     return r.events.some(
       (e) =>
         e.event === 'merged' &&
-        ((e.branch && e.branch === l.branch) ||
+        ((e.branch && e.branch === l.branch && !e.tip) ||
           (e.dispatch && e.dispatch === l.holder) ||
           (d && e.item === d.item && String(e.at) >= String(d.at))),
     );
