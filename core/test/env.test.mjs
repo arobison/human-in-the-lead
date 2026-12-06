@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -694,6 +695,181 @@ test('releasing a worktree with a bind mount in it refuses before saving anythin
     assert.ok(existsSync(join(lease.path, 'cache', 'mounted.txt')));
   }
   await env.releaseHolder({ holder: 'D-8', result: 'abandoned' });
+});
+
+test('a half-reset worktree gets no commit: a held index.lock, or a save that would delete most tracked files, refuses the removal (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  for (let i = 0; i < 8; i++) writeFileSync(join(repoRoot, `f${i}.txt`), `${i}\n`);
+  git(['add', '.'], repoRoot);
+  git(['commit', '-q', '-m', 'files'], repoRoot);
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-9', itemId: 'W-9' });
+  const tip = git(['rev-parse', lease.branch], repoRoot).trim();
+  // A reset cut off halfway (GitHub issue 827): most of the tree gone, and its lock left behind.
+  for (let i = 0; i < 8; i++) rmSync(join(lease.path, `f${i}.txt`));
+  const lock = join(git(['rev-parse', '--absolute-git-dir'], lease.path).trim(), 'index.lock');
+  writeFileSync(lock, '');
+  const before = git(['status', '--porcelain'], lease.path);
+  const untouched = () => {
+    assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip, 'the branch is untouched');
+    assert.equal(git(['rev-parse', 'HEAD'], lease.path).trim(), tip, 'nothing was committed');
+    assert.equal(git(['status', '--porcelain'], lease.path), before, 'the index is as it was');
+    assert.ok(existsSync(lease.path), 'the worktree is still there');
+  };
+  await assert.rejects(
+    removeFromDisk(lease, false),
+    /index\.lock is held \(a reset, checkout .*\); finish or abort it first; nothing was saved or removed/,
+  );
+  untouched();
+
+  rmSync(lock);
+  await assert.rejects(
+    env.releaseWorktree({ holder: 'D-9', result: 'abandoned' }),
+    /saving it would delete 8 of the 10 tracked files, more than 50%.*; nothing was saved or removed/,
+  );
+  untouched();
+
+  // A deletion that is a share of the work, not most of the tree, is saved as before; the lease
+  // outlived the refusals.
+  git(['checkout', '--', '.'], lease.path);
+  rmSync(join(lease.path, 'f0.txt'));
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  const r = await env.releaseWorktree({ holder: 'D-9', result: 'abandoned' });
+  assert.equal(r.saved_uncommitted, true);
+  assert.ok(!existsSync(lease.path));
+  assert.equal(git(['show', `${lease.branch}:wip.txt`], repoRoot), 'unsaved\n');
+  assert.doesNotMatch(git(['ls-tree', '--name-only', lease.branch], repoRoot), /^f0\.txt$/m);
+  assert.match(git(['ls-tree', '--name-only', lease.branch], repoRoot), /^f1\.txt$/m);
+});
+
+test('a mid-rebase worktree gets no commit: its removal refuses until the rebase is finished or aborted (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-10', itemId: 'W-10' });
+  writeFileSync(join(lease.path, 'README.md'), 'from the branch\n');
+  git(['commit', '-q', '-am', 'branch change'], lease.path);
+  writeFileSync(join(repoRoot, 'README.md'), 'from main\n');
+  git(['commit', '-q', '-am', 'main change'], repoRoot);
+  const tip = git(['rev-parse', lease.branch], repoRoot).trim();
+  const mainTip = git(['rev-parse', 'main'], repoRoot).trim();
+  const rebase = spawnSync('git', ['rebase', 'main'], { cwd: lease.path, encoding: 'utf8' });
+  assert.notEqual(rebase.status, 0, 'the rebase stops on the conflict');
+  const before = git(['status', '--porcelain'], lease.path);
+  assert.match(before, /^UU README\.md$/m);
+
+  await assert.rejects(
+    env.releaseWorktree({ holder: 'D-10', result: 'abandoned' }),
+    /a rebase is in progress; finish or abort it first; nothing was saved or removed/,
+  );
+  assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip, 'the branch is untouched');
+  assert.equal(git(['rev-parse', 'HEAD'], lease.path).trim(), mainTip, 'nothing was committed');
+  assert.equal(git(['status', '--porcelain'], lease.path), before, 'the index is as it was');
+  assert.ok(existsSync(lease.path));
+
+  git(['rebase', '--abort'], lease.path);
+  const r = await env.releaseWorktree({ holder: 'D-10', result: 'abandoned' });
+  assert.equal(r.saved_uncommitted, false);
+  assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip);
+});
+
+test("the save before removal runs the project's commit hooks; one that refuses keeps the worktree and its index as they were (HITLD-1325)", async () => {
+  const repoRoot = makeRepo();
+  const hook = join(repoRoot, '.git', 'hooks', 'pre-commit');
+  mkdirSync(dirname(hook), { recursive: true });
+  overwrite(hook, '#!/bin/sh\necho "refused by the project hook" >&2\nexit 1\n');
+  chmodSync(hook, 0o755);
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-11', itemId: 'W-11' });
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  writeFileSync(join(lease.path, 'staged.txt'), 'staged\n');
+  git(['add', 'staged.txt'], lease.path);
+  const tip = git(['rev-parse', lease.branch], repoRoot).trim();
+  const before = git(['status', '--porcelain'], lease.path);
+  await assert.rejects(
+    env.releaseWorktree({ holder: 'D-11', result: 'abandoned' }),
+    /the save commit failed: .*refused by the project hook.*; nothing was saved or removed/s,
+  );
+  assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip, 'the branch is untouched');
+  assert.equal(git(['status', '--porcelain'], lease.path), before, 'the index is as it was');
+  assert.ok(existsSync(join(lease.path, 'wip.txt')));
+
+  const marker = join(dir('hook'), 'ran');
+  overwrite(hook, `#!/bin/sh\necho ran > '${shellPath(marker)}'\n`);
+  chmodSync(hook, 0o755);
+  const r = await env.releaseWorktree({ holder: 'D-11', result: 'abandoned' });
+  assert.equal(r.saved_uncommitted, true);
+  assert.ok(existsSync(marker), 'the pre-commit hook ran');
+  assert.equal(git(['show', `${lease.branch}:wip.txt`], repoRoot), 'unsaved\n');
+  assert.equal(git(['show', `${lease.branch}:staged.txt`], repoRoot), 'staged\n');
+});
+
+test("a detached worktree's save goes onto a fresh branch when its saved branch's name is taken, never a commit nothing names (HITLD-1325)", async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const created = await env.createWorktree({ holder: 'D-12', itemId: 'W-12' });
+  git(['switch', '-q', '--detach'], created.lease.path);
+  const lease = { ...created.lease, branch: 'HEAD' };
+  const taken = 'hitld-saved/D-12';
+  git(['branch', taken], repoRoot);
+  const takenTip = git(['rev-parse', taken], repoRoot).trim();
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  const r = await removeFromDisk(lease, false);
+  assert.equal(r.saved, true);
+  assert.equal(r.branch, `${taken}-2`);
+  assert.ok(!existsSync(lease.path));
+  assert.equal(git(['show', `${taken}-2:wip.txt`], repoRoot), 'unsaved\n');
+  assert.equal(
+    git(['rev-parse', taken], repoRoot).trim(),
+    takenTip,
+    'the taken branch is untouched',
+  );
+  await env.releaseHolder({ holder: 'D-12', result: 'abandoned' });
+});
+
+test('a worktree whose HEAD has no commit refuses its removal in the same words, not a raw git error (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot });
+  const { lease } = await env.createWorktree({ holder: 'D-13', itemId: 'W-13' });
+  git(['switch', '-q', '--orphan', 'empty'], lease.path);
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  await assert.rejects(
+    removeFromDisk(lease, false),
+    /HEAD has no commit yet, so there is no branch tip to save onto; nothing was saved or removed/,
+  );
+  assert.ok(existsSync(join(lease.path, 'wip.txt')));
+  rmSync(join(lease.path, 'wip.txt'));
+  git(['switch', '-q', lease.branch], lease.path);
+  await env.releaseHolder({ holder: 'D-13', result: 'abandoned' });
+});
+
+test('a failed worktree that refuses its pruning keeps its lease and does not stop releasing another holder as failed (HITLD-1325)', async () => {
+  const repoRoot = makeRepo();
+  const { env } = await makeEnv({ repoRoot, env: { failed_worktrees_kept: 1 } });
+  const old = await env.createWorktree({ holder: 'D-14', itemId: 'W-14' });
+  await env.releaseHolder({ holder: 'D-14', result: 'failed' });
+  const lock = join(git(['rev-parse', '--absolute-git-dir'], old.lease.path).trim(), 'index.lock');
+  writeFileSync(lock, '');
+  await sleep(5);
+  const next = await env.createWorktree({ holder: 'D-15', itemId: 'W-15' });
+  const r = await env.releaseHolder({ holder: 'D-15', result: 'failed' });
+  assert.equal(r.worktree.released, true);
+  assert.equal(r.worktree.kept, true);
+  assert.deepEqual(r.worktree.pruned, []);
+  assert.equal(r.worktree.prune_refused.length, 1);
+  assert.equal(r.worktree.prune_refused[0].holder, 'D-14');
+  assert.match(r.worktree.prune_refused[0].reason, /index\.lock is held/);
+  assert.ok(existsSync(old.lease.path), 'the refused worktree stays');
+  assert.ok(existsSync(next.lease.path));
+
+  // Both leases outlived the refusal, the second marked failed: once the lock is gone, the next
+  // failed release prunes them oldest first.
+  rmSync(lock);
+  await sleep(5);
+  await env.createWorktree({ holder: 'D-16', itemId: 'W-16' });
+  const later = await env.releaseHolder({ holder: 'D-16', result: 'failed' });
+  assert.deepEqual(later.worktree.pruned, ['D-14', 'D-15']);
+  assert.ok(!existsSync(old.lease.path));
+  await env.releaseHolder({ holder: 'D-16', result: 'abandoned' });
 });
 
 test("git's error for a branch that cannot be deleted is redacted before the lease, the event and the message carry it (HITLD-934)", async () => {
