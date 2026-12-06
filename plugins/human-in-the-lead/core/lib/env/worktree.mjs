@@ -576,9 +576,18 @@ const realOr = (p) => {
  * @property {string} [dir] where they are copied: the store's evidence/<holder>/
  */
 
-/** The ignored files in a worktree, relative to its root, with forward slashes. @param {string} path */
-async function ignoredFiles(path) {
-  const out = await git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], path);
+/**
+ * The ignored files in a worktree that the pathspecs match, relative to its root, with forward
+ * slashes. Never every ignored file: a worktree's node_modules or build output can hold more
+ * names than git's output buffer, so with no pathspec nothing is listed.
+ * @param {string} path @param {string[]} pathspecs @param {typeof git} [run] tests lower the buffer
+ */
+async function ignoredFiles(path, pathspecs, run = git) {
+  if (!pathspecs.length) return [];
+  const out = await run(
+    ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...pathspecs],
+    path,
+  );
   return out.split('\0').filter(Boolean);
 }
 
@@ -596,12 +605,37 @@ const underAny = (file, paths) =>
     return prefix === '' || prefix === '.' || file === prefix || file.startsWith(`${prefix}/`);
   });
 
+/** The declared evidence paths as literal pathspecs, so a name is never read as a pattern. @param {string[]} paths */
+const evidenceSpecs = (paths) =>
+  paths
+    .map(evidencePrefix)
+    .filter((p) => p !== '' && p !== '.')
+    .map((p) => `:(literal)${p}`);
+
+/**
+ * A bench_runs entry's run ID: its first word when the entry has the contract's form,
+ * "<run ID> (<what>)" or the ID alone, and the word looks like an ID (letters, digits, ".", "_",
+ * "-", at least four, one a digit). Free text such as "startup time: 412 ms" names no run.
+ */
+const RUN_ENTRY = /^([A-Za-z0-9][A-Za-z0-9._-]{3,})(?:\s+\(.*\))?\s*$/;
+/** @param {string} entry */
+const runIdOf = (entry) => {
+  const id = RUN_ENTRY.exec(entry)?.[1];
+  return id && /[0-9]/.test(id) ? id : null;
+};
+
+/**
+ * Pathspecs for the ignored files a run ID could name: a file or a folder whose name holds it.
+ * The ID's characters are none of glob's, so it stands for itself.
+ * @param {string[]} ids
+ */
+const runSpecs = (ids) => ids.flatMap((id) => [`:(glob)**/*${id}*`, `:(glob)**/*${id}*/**`]);
+
 /** The line a reconcile pass reads a report from: back to the claim commit, at most this far. */
 const REPORT_DEPTH = 50;
 
 /**
- * The run IDs that the reports on a worktree's branch cite under bench_runs: each entry's first
- * word, as the contract writes it ("<run ID> (<what>)"). The branch's own line is read from HEAD
+ * The run IDs that the reports on a worktree's branch cite under bench_runs (runIdOf). The branch's own line is read from HEAD
  * back to its claim commit; with no claim commit in reach (a worktree that never claimed), only
  * the commits not in the base, so a report already on the base is not read as this one's.
  * @param {WorktreeLease} lease
@@ -637,7 +671,7 @@ async function citedRuns(lease) {
   for (const c of line) {
     if (!c.report) continue;
     for (const run of parseReport(c.report).report?.bench_runs ?? []) {
-      const id = /^\S+/.exec(String(run))?.[0];
+      const id = runIdOf(String(run));
       if (id) ids.add(id);
     }
   }
@@ -654,12 +688,14 @@ const namesRun = (file, id) =>
  * Copy the ignored files under the declared evidence paths into the store (HITLD-1326), before
  * `git worktree remove --force` deletes them. A link is refused, so nothing outside the worktree
  * is copied through one; any failure refuses the removal.
- * @param {WorktreeLease} lease @param {string[]} ignored @param {EvidenceKeep} evidence
- * @returns {string[]} the files copied, relative to the worktree
+ * @param {WorktreeLease} lease @param {EvidenceKeep} evidence @param {typeof git} [run]
+ * @returns {Promise<string[]>} the files copied, relative to the worktree
  */
-function copyEvidence(lease, ignored, evidence) {
+async function copyEvidence(lease, evidence, run = git) {
   const paths = evidence.paths ?? [];
-  const files = paths.length ? ignored.filter((f) => underAny(f, paths)) : [];
+  const files = (await ignoredFiles(lease.path, evidenceSpecs(paths), run)).filter((f) =>
+    underAny(f, paths),
+  );
   if (!files.length) return [];
   if (!evidence.dir) throw new Error('no store directory was given for the evidence');
   for (const file of files) {
@@ -684,8 +720,9 @@ function copyEvidence(lease, ignored, evidence) {
  * files are not saved: those under the declared evidence paths are copied into the store first,
  * and a run ID a report on the branch cites that names any other ignored file refuses the removal
  * before anything is saved, since that record exists only there (HITLD-1326).
- * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string }} [seam]
- *   tests fake a mount point
+ * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string,
+ *   git?: typeof git }} [seam] tests fake a mount point, or git with a lowered output buffer for
+ *   listing ignored files
  * @param {EvidenceKeep} [evidence] the declared evidence paths and where they are copied
  */
 export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence = {}) {
@@ -712,10 +749,20 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence 
     }
     // Before the save too: a cited run's record only in an ignored file, outside the declared
     // evidence paths, would be deleted with the worktree (HITLD-1326).
+    // Only the ignored files a cited run ID could name are listed, never all of them.
     const cited = await citedRuns(lease);
     if (cited.length) {
       const paths = evidence.paths ?? [];
-      const lost = (await ignoredFiles(lease.path)).filter((f) => !underAny(f, paths));
+      let lost;
+      try {
+        lost = (await ignoredFiles(lease.path, runSpecs(cited), seam.git)).filter(
+          (f) => !underAny(f, paths),
+        );
+      } catch (e) {
+        throw new Error(
+          `not removing ${lease.path}: the ignored files that the runs its branch's report cites could name could not be listed: ${/** @type {Error} */ (e).message}; nothing was saved or removed`,
+        );
+      }
       for (const id of cited) {
         const record = lost.find((f) => namesRun(f, id));
         if (record) {
@@ -730,7 +777,7 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence 
     out.branch = saved.branch;
     // After the save, what is not on the branch is the ignored files: copy the declared evidence.
     try {
-      out.evidence_copied = copyEvidence(lease, await ignoredFiles(lease.path), evidence);
+      out.evidence_copied = await copyEvidence(lease, evidence, seam.git);
     } catch (e) {
       throw new Error(
         `not removing ${lease.path}: its evidence could not be copied into the store: ${/** @type {Error} */ (e).message}; ${out.saved ? `its uncommitted changes were saved to ${out.branch}, ` : ''}nothing was removed`,

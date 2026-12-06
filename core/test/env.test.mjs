@@ -3604,7 +3604,7 @@ test('policy: env.evidence_paths takes paths inside the worktree and refuses one
     });
   assert.deepEqual(policy(['bench/results', 'out/']).errors, []);
   assert.deepEqual(policy([]).policy?.env.evidence_paths, []);
-  for (const bad of ['/abs', '../up', 'a/../../b', 'C:\\x', '..\\up']) {
+  for (const bad of ['/abs', '../up', 'a/../../b', 'C:\\x', '..\\up', '.', './', '././']) {
     assert.ok(policy([bad]).errors.length > 0, `${bad} is refused`);
   }
 });
@@ -3620,8 +3620,9 @@ const reportCiting = (id, run) =>
  * A worktree whose branch holds a claim commit and a closing commit whose report cites `run`, with
  * the run's record written into an ignored results folder, as GitHub issue 826 found it.
  * @param {string} holder @param {string} run @param {Record<string, any>} [envPolicy]
+ * @param {string} [record] the record's file name, without .json: the run ID unless given
  */
-async function worktreeCitingRun(holder, run, envPolicy) {
+async function worktreeCitingRun(holder, run, envPolicy, record = run) {
   const repoRoot = makeRepo();
   const made = await makeEnv({ repoRoot, env: envPolicy });
   const { lease } = await made.env.createWorktree({ holder, itemId: `W-${holder}` });
@@ -3631,7 +3632,7 @@ async function worktreeCitingRun(holder, run, envPolicy) {
   writeFileSync(join(lease.path, '.gitignore'), 'setup.txt\nready.txt\nadopted.txt\nresults/\n');
   git(['commit', '-q', '-am', msg('close: W-1', reportCiting('W-1', run))], lease.path);
   mkdirSync(join(lease.path, 'results'), { recursive: true });
-  writeFileSync(join(lease.path, 'results', `${run}.json`), '{"ms": 412}\n');
+  writeFileSync(join(lease.path, 'results', `${record}.json`), '{"ms": 412}\n');
   return { ...made, repoRoot, lease };
 }
 
@@ -3697,3 +3698,73 @@ test(
     assert.ok(!existsSync(lease.path));
   },
 );
+
+/**
+ * Ignored files whose names, listed together, are more than git's 16 MiB output buffer for the
+ * manager, as a large node_modules is: long paths, so a few thousand files are enough.
+ * @param {string} root the worktree
+ */
+function bigIgnoredTree(root) {
+  const deep = join(
+    root,
+    'node_modules',
+    ...Array.from({ length: 14 }, (_, i) => `${i}${'d'.repeat(199)}`),
+  );
+  mkdirSync(deep, { recursive: true });
+  for (let i = 0; i < 5600; i++) writeFileSync(join(deep, `${'f'.repeat(240)}${i}`), '');
+}
+
+test(
+  'removing a worktree with more ignored files than git can list in one go still works on the default policy (HITLD-1326)',
+  { skip: WIN ? 'paths this long are refused on Windows' : false },
+  async () => {
+    const repoRoot = makeRepo();
+    const { env } = await makeEnv({ repoRoot });
+    const { lease } = await env.createWorktree({ holder: 'D-1326d', itemId: 'W-1326d' });
+    writeFileSync(
+      join(lease.path, '.gitignore'),
+      'setup.txt\nready.txt\nadopted.txt\nnode_modules/\n',
+    );
+    git(['commit', '-q', '-am', 'ignore node_modules'], lease.path);
+    git(['switch', '-q', 'main'], repoRoot);
+    git(['merge', '-q', '--ff-only', lease.branch], repoRoot);
+    bigIgnoredTree(lease.path);
+    const r = await env.releaseHolder({ holder: 'D-1326d', result: 'merged' });
+    assert.deepEqual(r.worktree.removed, [lease.path]);
+    assert.equal(r.worktree.branch_deleted, true, 'the merged branch is deleted, as before');
+    assert.deepEqual(r.worktree.evidence_copied, []);
+    assert.ok(!existsSync(lease.path));
+  },
+);
+
+test(
+  'with evidence paths declared and a cited run, only the declared and candidate files are listed, so a large ignored tree does not refuse the removal (HITLD-1326)',
+  { skip: WIN ? 'paths this long are refused on Windows' : false },
+  async () => {
+    const { env, lease, store } = await worktreeCitingRun('D-1326e', 'R-01JXKA', {
+      evidence_paths: ['results'],
+    });
+    writeFileSync(
+      join(lease.path, '.gitignore'),
+      'setup.txt\nready.txt\nadopted.txt\nresults/\nnode_modules/\n',
+    );
+    bigIgnoredTree(lease.path);
+    const r = await env.releaseHolder({ holder: 'D-1326e', result: 'merged' });
+    assert.deepEqual(r.worktree.evidence_copied, ['results/R-01JXKA.json']);
+    assert.ok(existsSync(join(store.root, 'evidence', 'D-1326e', 'results', 'R-01JXKA.json')));
+    assert.ok(!existsSync(lease.path));
+  },
+);
+
+test('a free-text bench_runs entry names no run, so a file that holds its first word does not refuse the removal (HITLD-1326)', async () => {
+  const { env, lease } = await worktreeCitingRun(
+    'D-1326f',
+    'startup time: 412 ms',
+    undefined,
+    'startup',
+  );
+  mkdirSync(join(lease.path, 'results', 'startup'), { recursive: true });
+  writeFileSync(join(lease.path, 'results', 'startup', 'index.js'), '');
+  const r = await env.releaseHolder({ holder: 'D-1326f', result: 'merged' });
+  assert.deepEqual(r.worktree.removed, [lease.path]);
+});
