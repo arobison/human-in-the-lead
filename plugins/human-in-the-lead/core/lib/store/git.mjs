@@ -30,7 +30,9 @@ const INCOMING = 'refs/hitld/incoming';
  * is what this machine has shown; the ledger writer names this machine's own ledger file, so a
  * store moved elsewhere writes a file of its own there (ledger/writer.mjs); the executor worktrees
  * (env/config.mjs puts them under the store unless the machine file names another root) are
- * checkouts on this machine, which git would commit as gitlinks another machine cannot import.
+ * checkouts on this machine, which git would commit as gitlinks another machine cannot import; the
+ * evidence copied out of a worktree before its removal (env.evidence_paths) is measurement output
+ * of this machine, possibly large and confidential, whose sync is not decided (HITLD-609).
  */
 export const MACHINE_LOCAL = Object.freeze([
   'index.sqlite*',
@@ -42,6 +44,7 @@ export const MACHINE_LOCAL = Object.freeze([
   'rights/digest.json',
   'ledger-writer.json',
   'worktrees/',
+  'evidence/',
 ]);
 
 const GITIGNORE = [

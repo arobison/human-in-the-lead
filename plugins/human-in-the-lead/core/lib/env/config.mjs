@@ -17,6 +17,8 @@ import { isAbsolute, join, resolve } from 'node:path';
  * @property {string | null} worktreeRoot
  * @property {{ min: number, max: number }} portRange
  * @property {number} failedWorktreesKept
+ * @property {string[]} evidencePaths worktree paths whose ignored files are copied into the
+ *   store before the worktree is removed (HITLD-1326)
  * @property {string[]} serialResources
  * @property {number} lockExpirySeconds
  * @property {'auto' | 'keychain' | 'env'} secretProvider
@@ -37,6 +39,7 @@ export function envSettings(policy) {
     worktreeRoot: e.worktree_root ?? null,
     portRange: e.port_range ?? { min: 4100, max: 4199 },
     failedWorktreesKept: e.failed_worktrees_kept ?? 3,
+    evidencePaths: e.evidence_paths ?? [],
     serialResources: e.serial_resources ?? ['gpu', 'benchmark', 'merge-queue'],
     lockExpirySeconds: e.lock_expiry_seconds ?? 300,
     secretProvider: e.secret_provider ?? 'auto',

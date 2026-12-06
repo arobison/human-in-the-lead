@@ -2,12 +2,14 @@
 id: HITLD-1326
 title: Removing a worktree does not delete evidence in its ignored files that a merged report cites
 kind: work
-state: planned
+state: done
 created: 2026-12-05
 project: HITLD-15
-constraint_of: [HITLD-67 c2]
 needs: [HITLD-1325]
+constraint_of: [HITLD-67 c2]
+claimed_by: D-01M94GYC4FY5YKX9
 source_issue: 826
+release_note: "Policy can declare `env.evidence_paths`, worktree folders (a measurement tool's results folder) whose ignored files removing a worktree copies into the private store under `evidence/<holder>/`, kept on the machine, before it deletes them; a failed copy refuses the removal. Removal also refuses while a run ID a report on the branch cites under `bench_runs` names another ignored file, which would exist nowhere else."
 ---
 
 ## Done when
@@ -33,3 +35,7 @@ Need:
 - Recommended: declared evidence paths copied or refused (the literal request) because it meets the need with the least that was asked
 
 Checked: ignored files, worktree removal, evidence path, cited run, run record, results folder, bench_runs; HITLD-609 designs the measurement tool but not removal.
+
+## Review round 1 (D-01M94JPNNF69Z6RB)
+
+An independent review of the first round found that removal listed every ignored file, so a large node_modules exceeded git's output buffer and refused removal even with no evidence paths declared. Fixed in commit 6178ecd: nothing is listed when no evidence path is declared and no run is cited, declared paths are listed by pathspec, and the cited-run check lists only files whose names could hold a cited ID. The schema refuses "." as an evidence path, and a bench_runs entry names a run only in the contract's "<run ID> (<what>)" form.
