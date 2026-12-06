@@ -18,4 +18,5 @@ The second release candidate is the first one HITLd builds while running itself.
 - Milestone HITLD-67 is done, and `hitld release propose --pre rc` (which finds this item by its `release` key) reports no gates and no missing release notes.
 - The committed offline eval baseline is from a clean run of the final main.
 - The release is made through the release pull request, as for rc.1, from the self-hosting environment: `hitld release make --pre rc --branch release/v0.1.0-rc.2` in the owner's turn, merged with the owner's sign-off, the `release` environment approved, the draft published.
+- The release pull request moves the README's v0.1.0-rc.1 pins (the tag, the tarball URL and `--ref` in the install block) to v0.1.0-rc.2, and adds the rc.2 section to CHANGES.md (HITLD-1344, HITLD-1345).
 - Self-hosting moves its pin from v0.1.0-rc.1 to v0.1.0-rc.2 by a pull request the owner merges, following `hitld upgrade plan`.
