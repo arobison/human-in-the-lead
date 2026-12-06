@@ -2,7 +2,7 @@
 id: HITLD-1326
 title: Removing a worktree does not delete evidence in its ignored files that a merged report cites
 kind: work
-state: in-progress
+state: done
 created: 2026-12-05
 project: HITLD-15
 needs: [HITLD-1325]
