@@ -2,11 +2,11 @@
 id: HITLD-165
 title: A quota probe records the real rate-limit reading the claude command prints, locally and in the cloud
 kind: work
-state: proposed
 created: 2026-11-16
 project: HITLD-15
 needs: [HITLD-149]
-constraint_of: [HITLD-189 c2]
+state: planned
+constraint_of: [HITLD-67 c1]
 ---
 
 ## Why
@@ -47,3 +47,7 @@ The owner decided (HITLD-549, 550) that the pace controller reads the account's 
 ## Evidence on 2026-11-20
 
 The manual technique works from a cloud container today: `claude -p "reply with the single word ok" --model <smallest model> --output-format stream-json --verbose` prints a `rate_limit_event` whose `utilization` (0.90 at the reading) and `resetsAt` give the weekly figure with a resolution of 0.01, and `surpassedThreshold` names the last crossed threshold. It needed no owner input. The reset task now takes its reading this way.
+
+## Placed in rc.2 on 2026-12-06 (HITLD-1343)
+
+The owner asked in the chief of staff session for this to be built with the rc.2 must-fix items, before the manual steps: the quota gate ages a declared figure by the burn and holds non-critical work when it is stale, and the status line that was meant to supply readings does not exist in the desktop app (the status line docs describe a terminal status bar; the desktop page does not mention it). Planned under Consumer live clause c1 (the dispatch loop runs without a figure carried by hand). Needs HITLD-149 is done.
