@@ -24,3 +24,7 @@ The HITLD-1142 executor (dispatch D-01M922ZBWBW8GG37) closed with its branch onl
 Owner-held: contract text if it changes the template under skills or the contract; the generator's text is code. Related: HITLD-1079 (a brief names its start point by sha from the remote), HITLD-1137 (dropped; HITLD-203 stands).
 
 Checked: searched work/items for brief, push and Agent-Effort; HITLD-1079 covers the start point, HITLD-203 and 228 the trailers, none the push line or an effort value.
+
+## Seen on 2026-12-06
+
+The auto-mode permission check refused an executor's send_message to the orchestrator (HITLD-1326), and the orchestrator's own `quota declare`, `rights log` and `dispatch start` until the owner typed in its session. The repository's allow rules reach only a session with one repository, and the orchestrator has two (HITLD-1348 covers finding a finished executor from its branch).

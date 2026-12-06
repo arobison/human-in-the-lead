@@ -41,3 +41,7 @@ Observed: committed `permissions.allow` and `permissions.deny` rules are read in
 
 Observed: in orchestrator session orch-22 (two repositories attached), `hitld store pull` and `hitld merge` for pull requests 759 and 760 were denied although `Bash(hitld merge)` and `Bash(hitld store pull)` are in the committed `.claude/settings.json` (HITLD-1115). The go came from the chief of staff as a peer message, not as the owner's own typed message. The owner's approvals were already stored. Not separated yet: whether the rules do not reach a two-repository session, or the classifier denies a peer-sent go. HITLD-1203 holds the probe that separates them; this build waits on it.
 
+
+## Seen on 2026-12-06
+
+The auto-mode permission check refused an executor's send_message to the orchestrator (HITLD-1326), and the orchestrator's own `quota declare`, `rights log` and `dispatch start` until the owner typed in its session. The repository's allow rules reach only a session with one repository, and the orchestrator has two (HITLD-1348 covers finding a finished executor from its branch).
