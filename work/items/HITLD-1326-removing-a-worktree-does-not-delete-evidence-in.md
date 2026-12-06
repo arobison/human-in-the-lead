@@ -9,6 +9,7 @@ needs: [HITLD-1325]
 constraint_of: [HITLD-67 c2]
 claimed_by: D-01M94GYC4FY5YKX9
 source_issue: 826
+release_note: "Policy can declare `env.evidence_paths`, worktree folders (a measurement tool's results folder) whose ignored files removing a worktree copies into the private store under `evidence/<holder>/`, kept on the machine, before it deletes them; a failed copy refuses the removal. Removal also refuses while a run ID a report on the branch cites under `bench_runs` names another ignored file, which would exist nowhere else."
 ---
 
 ## Done when

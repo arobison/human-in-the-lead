@@ -3594,3 +3594,106 @@ test('hitld env setup renders a template and hitld env check reports one that do
     0,
   );
 });
+
+test('policy: env.evidence_paths takes paths inside the worktree and refuses one that leaves it (HITLD-1326)', () => {
+  const policy = (/** @type {string[]} */ paths) =>
+    resolvePolicy({
+      schema_version: 1,
+      project: { id: 'p', key: 'W' },
+      env: { evidence_paths: paths },
+    });
+  assert.deepEqual(policy(['bench/results', 'out/']).errors, []);
+  assert.deepEqual(policy([]).policy?.env.evidence_paths, []);
+  for (const bad of ['/abs', '../up', 'a/../../b', 'C:\\x', '..\\up']) {
+    assert.ok(policy([bad]).errors.length > 0, `${bad} is refused`);
+  }
+});
+
+/**
+ * A report as an executor's closing commit carries it, citing one run.
+ * @param {string} id the item @param {string} run the cited run ID
+ */
+const reportCiting = (id, run) =>
+  `item: ${id}\nresult: done\ncommit: abc1234 (branch hitld/${id})\nevidence:\n  - npm test: passed\nbench_runs:\n  - ${run} (startup time)\ndeviations: none\ncalls: none\nquestions: none\n`;
+
+/**
+ * A worktree whose branch holds a claim commit and a closing commit whose report cites `run`, with
+ * the run's record written into an ignored results folder, as GitHub issue 826 found it.
+ * @param {string} holder @param {string} run @param {Record<string, any>} [envPolicy]
+ */
+async function worktreeCitingRun(holder, run, envPolicy) {
+  const repoRoot = makeRepo();
+  const made = await makeEnv({ repoRoot, env: envPolicy });
+  const { lease } = await made.env.createWorktree({ holder, itemId: `W-${holder}` });
+  const msg = (/** @type {string} */ subject, /** @type {string} */ body) =>
+    `${subject}\n\n${body}${body ? '\n\n' : ''}Work-Item: W-1\nDispatch: ${holder}\nAgent-Role: executor`;
+  git(['commit', '-q', '--allow-empty', '-m', msg('claim: W-1', '')], lease.path);
+  writeFileSync(join(lease.path, '.gitignore'), 'setup.txt\nready.txt\nadopted.txt\nresults/\n');
+  git(['commit', '-q', '-am', msg('close: W-1', reportCiting('W-1', run))], lease.path);
+  mkdirSync(join(lease.path, 'results'), { recursive: true });
+  writeFileSync(join(lease.path, 'results', `${run}.json`), '{"ms": 412}\n');
+  return { ...made, repoRoot, lease };
+}
+
+test("removing a worktree refuses while a run its branch's report cites has its record only in an ignored file, and saves nothing (HITLD-1326)", async () => {
+  const { env, lease, repoRoot } = await worktreeCitingRun('D-1326a', 'R-01JXK7');
+  writeFileSync(join(lease.path, 'wip.txt'), 'unsaved\n');
+  const tip = git(['rev-parse', lease.branch], repoRoot).trim();
+  await assert.rejects(
+    env.releaseHolder({ holder: 'D-1326a', result: 'merged' }),
+    /cites run R-01JXK7, whose record results\/R-01JXK7\.json is an ignored file, so it exists only in this worktree; declare its folder under env\.evidence_paths .*nothing was saved or removed/,
+  );
+  assert.ok(existsSync(join(lease.path, 'results', 'R-01JXK7.json')), 'the record is still there');
+  assert.equal(git(['rev-parse', lease.branch], repoRoot).trim(), tip, 'nothing was saved');
+  // A run ID that is only part of a file's name is not that file's run.
+  rmSync(join(lease.path, 'results', 'R-01JXK7.json'));
+  writeFileSync(join(lease.path, 'results', 'R-01JXK78.json'), '{}\n');
+  const r = await env.releaseHolder({ holder: 'D-1326a', result: 'abandoned' });
+  assert.deepEqual(r.worktree.removed, [lease.path]);
+});
+
+test('removing a worktree copies the ignored files under env.evidence_paths into the store first, so the cited record survives (HITLD-1326)', async () => {
+  const { env, lease, store } = await worktreeCitingRun('D-1326b', 'R-01JXK8', {
+    evidence_paths: ['results/'],
+  });
+  mkdirSync(join(lease.path, 'results', 'traces'), { recursive: true });
+  writeFileSync(join(lease.path, 'results', 'traces', 'frame.bin'), Buffer.from([0, 1, 2, 255]));
+  writeFileSync(join(lease.path, 'setup.txt'), 'not evidence\n');
+  const r = await env.releaseHolder({ holder: 'D-1326b', result: 'merged' });
+  assert.deepEqual(r.worktree.removed, [lease.path]);
+  assert.ok(!existsSync(lease.path));
+  assert.deepEqual([...(r.worktree.evidence_copied ?? [])].sort(), [
+    'results/R-01JXK8.json',
+    'results/traces/frame.bin',
+  ]);
+  const kept = join(store.root, 'evidence', 'D-1326b');
+  assert.equal(readFileSync(join(kept, 'results', 'R-01JXK8.json'), 'utf8'), '{"ms": 412}\n');
+  assert.deepEqual(
+    [...readFileSync(join(kept, 'results', 'traces', 'frame.bin'))],
+    [0, 1, 2, 255],
+    'a binary record is copied byte for byte',
+  );
+  assert.ok(!existsSync(join(kept, 'setup.txt')), 'only the declared paths are copied');
+});
+
+test(
+  'a declared evidence path that holds a link refuses the removal instead of copying through it (HITLD-1326)',
+  { skip: NO_FILE_LINKS },
+  async () => {
+    const { env, lease, store } = await worktreeCitingRun('D-1326c', 'R-01JXK9', {
+      evidence_paths: ['results'],
+    });
+    const outside = join(dir('outside'), 'secret.txt');
+    writeFileSync(outside, 'not evidence\n');
+    symlinkSync(outside, join(lease.path, 'results', 'link.txt'));
+    await assert.rejects(
+      env.releaseHolder({ holder: 'D-1326c', result: 'merged' }),
+      /its evidence could not be copied into the store: results\/link\.txt is a link, and evidence is not copied through one; nothing was removed/,
+    );
+    assert.ok(existsSync(join(lease.path, 'results', 'R-01JXK9.json')));
+    assert.ok(!existsSync(join(store.root, 'evidence', 'D-1326c', 'results', 'link.txt')));
+    rmSync(join(lease.path, 'results', 'link.txt'));
+    await env.releaseHolder({ holder: 'D-1326c', result: 'merged' });
+    assert.ok(!existsSync(lease.path));
+  },
+);

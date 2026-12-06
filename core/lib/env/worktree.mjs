@@ -3,9 +3,11 @@
 
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { CodedError } from '../cli/errors.mjs';
+import { parseReport } from '../contract/report.mjs';
+import { parseClosing } from '../dispatch/reconcile.mjs';
 import { checkHolder, worktreeRoot } from './config.mjs';
 import { git, gitOk } from './git.mjs';
 import {
@@ -568,23 +570,136 @@ const realOr = (p) => {
 };
 
 /**
+ * What a worktree's removal keeps of its ignored files (HITLD-1326).
+ * @typedef {object} EvidenceKeep
+ * @property {string[]} [paths] env.evidence_paths: worktree paths whose ignored files are copied
+ * @property {string} [dir] where they are copied: the store's evidence/<holder>/
+ */
+
+/** The ignored files in a worktree, relative to its root, with forward slashes. @param {string} path */
+async function ignoredFiles(path) {
+  const out = await git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], path);
+  return out.split('\0').filter(Boolean);
+}
+
+/** A declared evidence path as a prefix to compare with git's paths. @param {string} p */
+const evidencePrefix = (p) =>
+  p
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/\/+$/, '');
+
+/** Whether a worktree-relative file is under a declared path. @param {string} file @param {string[]} paths */
+const underAny = (file, paths) =>
+  paths.some((p) => {
+    const prefix = evidencePrefix(p);
+    return prefix === '' || prefix === '.' || file === prefix || file.startsWith(`${prefix}/`);
+  });
+
+/** The line a reconcile pass reads a report from: back to the claim commit, at most this far. */
+const REPORT_DEPTH = 50;
+
+/**
+ * The run IDs that the reports on a worktree's branch cite under bench_runs: each entry's first
+ * word, as the contract writes it ("<run ID> (<what>)"). The branch's own line is read from HEAD
+ * back to its claim commit; with no claim commit in reach (a worktree that never claimed), only
+ * the commits not in the base, so a report already on the base is not read as this one's.
+ * @param {WorktreeLease} lease
+ * @returns {Promise<string[]>}
+ */
+async function citedRuns(lease) {
+  /** @param {string} out */
+  const messages = (out) =>
+    out
+      .split('\x1e')
+      .slice(1)
+      .map((m) => parseClosing(m));
+  let line = messages(
+    await git(
+      ['log', '--first-parent', `-n${REPORT_DEPTH}`, '--format=%x1e%B', 'HEAD'],
+      lease.path,
+    ),
+  );
+  const claim = line.findIndex((c) => /^claim: \S+\s*$/.test(c.subject));
+  if (claim >= 0) line = line.slice(0, claim + 1);
+  else if (await gitOk(['rev-parse', '--verify', '-q', `${lease.base}^{commit}`], lease.path)) {
+    line = messages(
+      await git(
+        ['log', '--first-parent', `-n${REPORT_DEPTH}`, '--format=%x1e%B', `${lease.base}..HEAD`],
+        lease.path,
+      ),
+    );
+  } else line = [];
+  /** @type {Set<string>} */
+  const ids = new Set();
+  for (const c of line) {
+    if (!c.report) continue;
+    for (const run of parseReport(c.report).report?.bench_runs ?? []) {
+      const id = /^\S+/.exec(String(run))?.[0];
+      if (id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+/** Whether a path names a run ID as a whole word. @param {string} file @param {string} id */
+const namesRun = (file, id) =>
+  new RegExp(
+    `(?:^|[^A-Za-z0-9])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9]|$)`,
+  ).test(file);
+
+/**
+ * Copy the ignored files under the declared evidence paths into the store (HITLD-1326), before
+ * `git worktree remove --force` deletes them. A link is refused, so nothing outside the worktree
+ * is copied through one; any failure refuses the removal.
+ * @param {WorktreeLease} lease @param {string[]} ignored @param {EvidenceKeep} evidence
+ * @returns {string[]} the files copied, relative to the worktree
+ */
+function copyEvidence(lease, ignored, evidence) {
+  const paths = evidence.paths ?? [];
+  const files = paths.length ? ignored.filter((f) => underAny(f, paths)) : [];
+  if (!files.length) return [];
+  if (!evidence.dir) throw new Error('no store directory was given for the evidence');
+  for (const file of files) {
+    const from = join(lease.path, file);
+    if (lstatSync(from).isSymbolicLink()) {
+      throw new Error(`${file} is a link, and evidence is not copied through one`);
+    }
+    const to = join(evidence.dir, file);
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+  return files;
+}
+
+/**
  * Remove a worktree from disk, saving uncommitted work to its branch first. Returns what happened.
  * @param {WorktreeLease} lease
  * @param {boolean} deleteIfMerged
  * A mount point at or under the worktree refuses the removal before anything is saved, so the
  * mounted files are never committed to the branch (HITLD-934). So does a git operation in
- * progress in it, or a save that would delete most of its tracked files (HITLD-1325).
+ * progress in it, or a save that would delete most of its tracked files (HITLD-1325). Ignored
+ * files are not saved: those under the declared evidence paths are copied into the store first,
+ * and a run ID a report on the branch cites that names any other ignored file refuses the removal
+ * before anything is saved, since that record exists only there (HITLD-1326).
  * @param {{ lstat?: (path: string) => import('node:fs').Stats, mountinfo?: () => string }} [seam]
  *   tests fake a mount point
+ * @param {EvidenceKeep} [evidence] the declared evidence paths and where they are copied
  */
-export async function removeFromDisk(lease, deleteIfMerged, seam = {}) {
+export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence = {}) {
   // Never the primary checkout, whatever a lease says.
   if (realOr(lease.path) === realOr(lease.repo_root)) {
     throw new Error(`not removing ${lease.path}: it is the primary checkout`);
   }
   const gone = !existsSync(lease.path);
-  /** @type {{ saved: boolean, branch_deleted: boolean, branch: string, links_unlinked: string[] }} */
-  const out = { saved: false, branch_deleted: false, branch: lease.branch, links_unlinked: [] };
+  /** @type {{ saved: boolean, branch_deleted: boolean, branch: string, links_unlinked: string[], evidence_copied: string[] }} */
+  const out = {
+    saved: false,
+    branch_deleted: false,
+    branch: lease.branch,
+    links_unlinked: [],
+    evidence_copied: [],
+  };
   if (!gone) {
     // Before the save: `git add -A` would commit what is mounted there into the branch.
     const mounts = scanWorktree(lease.path, seam).mounts;
@@ -593,9 +708,32 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}) {
         `not removing ${lease.path}: ${mounts.join(', ')} is a mount point; nothing was saved or removed`,
       );
     }
+    // Before the save too: a cited run's record only in an ignored file, outside the declared
+    // evidence paths, would be deleted with the worktree (HITLD-1326).
+    const cited = await citedRuns(lease);
+    if (cited.length) {
+      const paths = evidence.paths ?? [];
+      const lost = (await ignoredFiles(lease.path)).filter((f) => !underAny(f, paths));
+      for (const id of cited) {
+        const record = lost.find((f) => namesRun(f, id));
+        if (record) {
+          throw new Error(
+            `not removing ${lease.path}: a report on its branch cites run ${id}, whose record ${record} is an ignored file, so it exists only in this worktree; declare its folder under env.evidence_paths so removal copies it into the store, or move it out; nothing was saved or removed`,
+          );
+        }
+      }
+    }
     const saved = await saveUncommitted(lease);
     out.saved = saved.saved;
     out.branch = saved.branch;
+    // After the save, what is not on the branch is the ignored files: copy the declared evidence.
+    try {
+      out.evidence_copied = copyEvidence(lease, await ignoredFiles(lease.path), evidence);
+    } catch (e) {
+      throw new Error(
+        `not removing ${lease.path}: its evidence could not be copied into the store: ${/** @type {Error} */ (e).message}; ${out.saved ? `its uncommitted changes were saved to ${out.branch}, ` : ''}nothing was removed`,
+      );
+    }
     // Unlink every link that points outside the worktree first, so nothing below can reach a
     // target (design 13.2). Uncommitted work is already saved, so --force only lets git remove
     // what the unlinking changed (a tracked link) and the ignored files in the tree.
@@ -761,6 +899,16 @@ export async function discardFailedSetup(ctx, request, seam = {}) {
 }
 
 /**
+ * The declared evidence paths and where a lease's evidence goes: the store's evidence/<holder>/.
+ * @param {WorktreeContext} ctx @param {WorktreeLease} lease
+ * @returns {EvidenceKeep}
+ */
+const keepEvidence = (ctx, lease) => ({
+  paths: ctx.settings.evidencePaths ?? [],
+  dir: join(ctx.store.root, 'evidence', checkHolder(lease.holder)),
+});
+
+/**
  * Release a holder's worktree.
  * - merged: remove it and delete its branch (it is merged into the base).
  * - abandoned: remove it; the branch stays, since it holds unmerged work.
@@ -805,7 +953,7 @@ export async function releaseWorktree(ctx, request) {
         // One worktree that refuses its removal (a rebase in progress, a held index.lock, a
         // mount point) keeps its lease and is reported; it does not stop this release.
         try {
-          await removeFromDisk(old, false);
+          await removeFromDisk(old, false, {}, keepEvidence(ctx, old));
         } catch (e) {
           const reason = /** @type {Error} */ (e).message;
           pruneRefused.push({ holder: old.holder, reason });
@@ -836,7 +984,14 @@ export async function releaseWorktree(ctx, request) {
     let removed = null;
     const removing =
       !lease.adopted || (request.removeAdopted === true && request.result === 'merged');
-    if (removing) removed = await removeFromDisk(lease, request.result === 'merged');
+    if (removing) {
+      removed = await removeFromDisk(
+        lease,
+        request.result === 'merged',
+        {},
+        keepEvidence(ctx, lease),
+      );
+    }
     delete registry.worktrees[holder];
     logEvent(ctx.store, 'worktree_released', { holder, result: request.result, ...removed });
     return {
@@ -845,6 +1000,7 @@ export async function releaseWorktree(ctx, request) {
       path: lease.path,
       removed: removed ? [lease.path] : [],
       saved_uncommitted: removed?.saved ?? false,
+      evidence_copied: removed?.evidence_copied ?? [],
       links_unlinked: removed?.links_unlinked ?? [],
       branch: removed?.branch ?? lease.branch,
       branch_deleted: removed?.branch_deleted ?? false,
