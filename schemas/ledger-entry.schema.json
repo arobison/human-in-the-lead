@@ -210,6 +210,10 @@
     "commit": {
       "$ref": "common#/$defs/commit"
     },
+    "tip": {
+      "description": "On merged (HITLD-1327): the branch head the merge took in, which the squash or the replay put on main as commit. A branch whose head is this tip, or an ancestor of it on the same branch, is merged though git does not see it in main. Absent on a line written before it.",
+      "$ref": "common#/$defs/commit"
+    },
     "corrects": {
       "description": "The ID of an earlier event this one corrects.",
       "$ref": "common#/$defs/text"

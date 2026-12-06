@@ -12,7 +12,9 @@
 
 import { realpathSync } from 'node:fs';
 import { applyInflight } from '../ledger/inflight.mjs';
-import { git, gitOk } from './git.mjs';
+import { git } from './git.mjs';
+import { branchMerged } from './worktree.mjs';
+import { mergedTips } from '../ledger/merged-tips.mjs';
 
 /**
  * @typedef {import('./registry.mjs').WorktreeLease} WorktreeLease
@@ -34,8 +36,8 @@ const real = (p) => {
  * Which leased worktrees go, and why each that stays stays. Pure.
  * @param {{ leases: WorktreeLease[], events: LedgerEntry[], merged: (lease: WorktreeLease) => boolean,
  *   primary: string }} r
- *   merged: whether git says the lease's branch is in the main branch; the ledger's merged events
- *   are read here
+ *   merged: whether the lease's branch is in the main branch, as git says or by a tip the merge
+ *   recorded (worktree.mjs branchMerged); the ledger's merged events are read here too
  * @returns {{ remove: Removal[], keep: Kept[] }}
  */
 export function teardownPlan(r) {
@@ -51,13 +53,15 @@ export function teardownPlan(r) {
       dispatched.set(e.dispatch, e);
     if (e.event === 'abandoned' && e.dispatch) abandoned.add(e.dispatch);
   }
+  // An event that records the tip it merged is judged by that tip (r.merged, HITLD-1327), which
+  // honors a later revert and work added since; only one written before it matches by name.
   /** @param {WorktreeLease} l */
   const mergedInLedger = (l) => {
     const d = dispatched.get(l.holder);
     return r.events.some(
       (e) =>
         e.event === 'merged' &&
-        ((e.branch && e.branch === l.branch) ||
+        ((e.branch && e.branch === l.branch && !e.tip) ||
           (e.dispatch && e.dispatch === l.holder) ||
           (d && e.item === d.item && String(e.at) >= String(d.at))),
     );
@@ -113,14 +117,13 @@ export function teardownPlan(r) {
 export async function tearDown(env, r) {
   const main = env.settings.mainBranch;
   const leases = Object.values(env.registry().worktrees);
+  // Merged as git sees it, or by a squash or a replay the merge recorded (HITLD-1327).
+  const tips = mergedTips(r.events);
   /** @type {Map<string, boolean>} */
   const ancestry = new Map();
   for (const l of leases) {
     if (l.branch === 'HEAD') continue;
-    ancestry.set(
-      l.holder,
-      await gitOk(['merge-base', '--is-ancestor', `refs/heads/${l.branch}`, main], l.repo_root),
-    );
+    ancestry.set(l.holder, await branchMerged(l.repo_root, l.branch, main, tips));
   }
   const planned = teardownPlan({
     leases,

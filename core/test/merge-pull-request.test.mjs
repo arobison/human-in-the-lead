@@ -171,12 +171,15 @@ test('green: the pull request is opened from the item and the report, and squash
   const t = setup();
   try {
     const e = t.branch('W-1', { 'a.txt': 'a\n' });
+    const head = git(t.root, 'rev-parse', e.branch).trim();
     const r = await t.pass([e]);
     assert.equal(r.incident, null);
     assert.deepEqual(r.rejected, []);
     assert.equal(r.merged.length, 1);
     assert.equal(r.merged[0].item, 'W-1');
     assert.equal(r.merged[0].signed_off, false);
+    // The head the squash took in, for the ledger's merged event (HITLD-1327).
+    assert.equal(r.merged[0].tip, head);
     const pr = t.github.pulls[0];
     assert.equal(pr.title, 'Item W-1 (W-1)');
     assert.match(pr.body, /## Done when\n\n- W-1 works\./);

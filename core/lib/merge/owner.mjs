@@ -50,7 +50,10 @@ import { advanceTo, runMergeQueue } from './queue.mjs';
  * @typedef {object} Evidence what the owner is shown for one green branch
  * @property {string} item
  * @property {string} branch
- * @property {string} branch_sha the branch tip that was checked
+ * @property {string} branch_sha the branch's head when the batch was presented, read after the
+ *   held run: a commit that landed during the run is in it, though not in `commit`
+ * @property {string} [tip] the branch's own head the queue replayed and tested (HITLD-1327): what
+ *   approving merges, and what the merged event records; absent on a presentation stored before
  * @property {string} commit the branch rebased, as tested
  * @property {string} parent what it was rebased onto
  * @property {string[]} areas the areas of the files it changes
@@ -384,6 +387,7 @@ export function evidenceFor(o) {
     item: t.item,
     branch: t.branch,
     branch_sha: o.branchSha,
+    ...(t.tip ? { tip: t.tip } : {}),
     commit: t.commit,
     parent: t.parent,
     areas,
@@ -586,6 +590,9 @@ export async function approvePresented(o) {
             item: b.item,
             branch: b.branch,
             commit: b.commit,
+            // The branch head the queue replayed and tested, which advancing puts on main
+            // (HITLD-1327); never branch_sha, which a commit landing during the run moved on.
+            ...(b.tip ? { tip: b.tip } : {}),
             ...(b.dispatch ? { dispatch: b.dispatch } : {}),
             ...(b.closed?.length ? { closed: b.closed } : {}),
           })),

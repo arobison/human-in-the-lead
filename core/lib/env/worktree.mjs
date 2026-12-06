@@ -10,6 +10,8 @@ import { parseReport } from '../contract/report.mjs';
 import { parseClosing } from '../dispatch/reconcile.mjs';
 import { checkHolder, worktreeRoot } from './config.mjs';
 import { git, gitOk } from './git.mjs';
+import { readLedger } from '../ledger/ledger.mjs';
+import { mergedTips, tipsFor } from '../ledger/merged-tips.mjs';
 import {
   INCLUDE_FILE,
   copyIncluded,
@@ -28,6 +30,7 @@ import { shellSpec, spawnOptions } from './shell.mjs';
  * @typedef {import('./registry.mjs').WorktreeLease} WorktreeLease
  * @typedef {import('./registry.mjs').SetupResult} SetupResult
  * @typedef {import('./config.mjs').EnvSettings} EnvSettings
+ * @typedef {import('../ledger/merged-tips.mjs').MergedTip} MergedTip
  * @typedef {object} WorktreeContext
  * @property {import('../store/store.mjs').PrivateStore} store
  * @property {string} repoRoot any directory inside the repository (or one of its worktrees)
@@ -724,8 +727,10 @@ async function copyEvidence(lease, evidence, run = git) {
  *   git?: typeof git }} [seam] tests fake a mount point, or git with a lowered output buffer for
  *   listing ignored files
  * @param {EvidenceKeep} [evidence] the declared evidence paths and where they are copied
+ * @param {MergedTip[]} [tips] the tips the merge recorded (ledger/merged-tips.mjs): with
+ *   deleteIfMerged, a branch that reached the base by a squash or a replay is deleted too
  */
-export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence = {}) {
+export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence = {}, tips = []) {
   // Never the primary checkout, whatever a lease says.
   if (realOr(lease.path) === realOr(lease.repo_root)) {
     throw new Error(`not removing ${lease.path}: it is the primary checkout`);
@@ -801,10 +806,9 @@ export async function removeFromDisk(lease, deleteIfMerged, seam = {}, evidence 
     await git(['worktree', 'prune'], lease.repo_root);
   }
   if (deleteIfMerged && out.branch !== 'HEAD') {
-    const merged = await gitOk(
-      ['merge-base', '--is-ancestor', out.branch, lease.base],
-      lease.repo_root,
-    );
+    // Merged as git sees it, or by a squash or a replay the merge recorded (HITLD-1327). A save of
+    // uncommitted work above moved the head past any recorded tip, so that branch stays.
+    const merged = await branchMerged(lease.repo_root, out.branch, lease.base, tips);
     if (merged) {
       await git(['branch', '-D', out.branch], lease.repo_root);
       out.branch_deleted = true;
@@ -948,6 +952,53 @@ export async function discardFailedSetup(ctx, request, seam = {}) {
 }
 
 /**
+ * Whether a branch's work is in `base` (HITLD-1327): git says its head is an ancestor of the base,
+ * or the merge recorded its head as a tip (ledger/merged-tips.mjs), or recorded a later head of
+ * the same branch that its head is an ancestor of, under a main commit that is in the base.
+ * Anything git cannot answer counts as not merged: the branch, or the worktree, stays.
+ * @param {string} repoRoot @param {string} branch its short name @param {string} base
+ * @param {MergedTip[]} [tips]
+ * @returns {Promise<boolean>}
+ */
+export async function branchMerged(repoRoot, branch, base, tips = []) {
+  const ref = `refs/heads/${branch}`;
+  if (await gitOk(['merge-base', '--is-ancestor', ref, base], repoRoot)) return true;
+  if (!tips.length) return false;
+  let sha;
+  try {
+    sha = (await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repoRoot)).trim();
+  } catch {
+    return false;
+  }
+  /** @param {MergedTip} t */
+  const carried = async (t) =>
+    t.commit !== null && (await gitOk(['merge-base', '--is-ancestor', t.commit, base], repoRoot));
+  const { exact, same } = tipsFor(tips, { branch, sha });
+  if (exact) return carried(exact);
+  for (const t of same) {
+    if (
+      (await gitOk(['merge-base', '--is-ancestor', sha, t.tip], repoRoot)) &&
+      (await carried(t))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The tips the merge recorded, from the store's ledger; none when it cannot be read.
+ * @param {WorktreeContext} ctx @returns {MergedTip[]}
+ */
+function recordedTips(ctx) {
+  try {
+    return mergedTips(readLedger(ctx.store).events);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * The declared evidence paths and where a lease's evidence goes: the store's evidence/<holder>/.
  * @param {WorktreeContext} ctx @param {WorktreeLease} lease
  * @returns {EvidenceKeep}
@@ -1039,6 +1090,7 @@ export async function releaseWorktree(ctx, request) {
         request.result === 'merged',
         {},
         keepEvidence(ctx, lease),
+        request.result === 'merged' ? recordedTips(ctx) : [],
       );
     }
     delete registry.worktrees[holder];

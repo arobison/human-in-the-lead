@@ -296,6 +296,9 @@ const today = () => new Date().toLocaleDateString('sv');
  * @param {false | ((o: { root: string, layout: Layout }) => import('./shared-ids.mjs').SharedIds)} [options.sharedIds]
  *   what a create checks beyond this clone (shared-ids.mjs); default: origin, the store counter
  *   when the private store has a remote, and the store's decisions. false checks this clone only.
+ * @param {() => import('../../ledger/merged-tips.mjs').MergedTip[]} [options.mergedTips] the
+ *   tips the merge recorded (ledger/merged-tips.mjs), read once when claims are first read: a
+ *   claim on a ref the merge recorded as merged does not count (HITLD-1327); default none
  */
 export function openTracker({
   repoRoot,
@@ -304,6 +307,7 @@ export function openTracker({
   env = process.env,
   block,
   sharedIds: shared,
+  mergedTips,
 }) {
   const root = repoRootOf(repoRoot);
   const loaded = loadTrackerConfig({ repoRoot: root, configDir });
@@ -502,12 +506,18 @@ export function openTracker({
     return it;
   }
 
+  /** The recorded merged tips (HITLD-1327), read on the first claims read.
+   * @type {import('../../ledger/merged-tips.mjs').MergedTip[] | null} */
+  let tips = null;
   /**
    * Claim state from branches, optionally limited to an item.
+   * @param {Map<string, import('./tree.mjs').Entry[]>} [cache] refs this command already read
    * @returns {import('./claims.mjs').ClaimedItem[]}
    */
-  /** @param {Map<string, import('./tree.mjs').Entry[]>} [cache] refs this command already read */
-  const claims = (cache) => findClaims(root, layout, { cache });
+  const claims = (cache) => {
+    tips ??= mergedTips?.() ?? [];
+    return findClaims(root, layout, { cache, merged: tips });
+  };
 
   /** @type {FilesTracker} */
   const tracker = {
