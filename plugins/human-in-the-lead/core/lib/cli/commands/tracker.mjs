@@ -24,6 +24,7 @@ import { MIGRATIONS } from '../../tracker/files/migrations/index.mjs';
 import { itemRefs } from '../../tracker/files/refs.mjs';
 import { SWEEP_KINDS, sweepTracker } from '../../tracker/files/sweep.mjs';
 import { readLedger } from '../../ledger/ledger.mjs';
+import { mergedTips } from '../../ledger/merged-tips.mjs';
 import { budgetOf } from '../../dispatch/budget.mjs';
 import { openStore, privateStorePath } from '../../store/store.mjs';
 import { CodedError } from '../errors.mjs';
@@ -82,7 +83,25 @@ export function open(input, ctx, { readOnly = false } = {}) {
     configDir,
     env: ctx.env,
     block: typeof input.block === 'string' ? input.block : undefined,
+    mergedTips: () => recordedTips(repo, policy, ctx),
   });
+}
+
+/**
+ * The tips the merge recorded in the store's ledger (HITLD-1327), for the claims; none when there
+ * is no store or it cannot be read, and the claims are then read from git alone.
+ * @param {string} repo @param {Record<string, any>} policy @param {CommandContext} ctx
+ * @returns {import('../../ledger/merged-tips.mjs').MergedTip[]}
+ */
+function recordedTips(repo, policy, ctx) {
+  try {
+    if (!policy?.project?.id) return [];
+    const dir = privateStorePath(policy.project.id, { env: ctx.env, repoRoot: repo });
+    if (!existsSync(dir)) return [];
+    return mergedTips(readLedger(openStore(dir)).events);
+  } catch {
+    return [];
+  }
 }
 
 /**

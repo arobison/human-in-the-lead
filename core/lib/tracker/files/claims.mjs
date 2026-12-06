@@ -26,6 +26,7 @@ import { git, idNumber, loadPlaces, refPlaces } from './tree.mjs';
 import { CodedError } from '../../cli/errors.mjs';
 import { DISPATCH_ID } from '../../ledger/ids.mjs';
 import { checkCommits, readBranchCommits } from '../../dco/check.mjs';
+import { tipsFor } from '../../ledger/merged-tips.mjs';
 
 /**
  * @typedef {import('./config.mjs').Layout} Layout
@@ -130,13 +131,16 @@ function claimCommits(root, main, wanted) {
 /**
  * Claims read from branches: every item that is in-progress on a ref other than the main branch
  * where the main branch's copy differs (it shows it planned). Claims an unclaim commit has retired
- * do not count.
+ * do not count, and neither do those on a ref the merge recorded as merged (`merged`, HITLD-1327):
+ * its head is a recorded tip, or an ancestor of one of the same branch, under a main commit that
+ * is in the main branch; a squash or a replay leaves the ref's own commits out of main.
  * @param {string} root @param {Layout} layout
- * @param {{ cache?: Map<string, import('./tree.mjs').Entry[]> }} [options] cache: refs already
- *   read by the same command (see loadPlaces)
+ * @param {{ cache?: Map<string, import('./tree.mjs').Entry[]>,
+ *   merged?: import('../../ledger/merged-tips.mjs').MergedTip[] }} [options] cache: refs already
+ *   read by the same command (see loadPlaces); merged: the tips the merge recorded (ledger)
  * @returns {ClaimedItem[]}
  */
-export function findClaims(root, layout, { cache } = {}) {
+export function findClaims(root, layout, { cache, merged = [] } = {}) {
   const main = mainRef(root, layout);
   const refs = refPlaces(root, layout).filter(
     (p) => p.ref !== main && !(p.ref ?? '').endsWith(`/${layout.mainBranch}`),
@@ -165,6 +169,9 @@ export function findClaims(root, layout, { cache } = {}) {
       })
       .map((it) => ({ ref: String(ref), it })),
   );
+  const done = main
+    ? mergedRefs(root, layout, main, [...new Set(candidates.map((c) => c.ref))], merged)
+    : new Set();
   const commits = claimCommits(
     root,
     main,
@@ -173,6 +180,7 @@ export function findClaims(root, layout, { cache } = {}) {
   /** @type {Map<string, ClaimedItem>} */
   const claimed = new Map();
   for (const { ref, it } of candidates) {
+    if (done.has(ref)) continue;
     const d = /** @type {NonNullable<typeof it.data>} */ (it.data);
     const id = String(d.id);
     const found = commits.get(`${ref}\0${id}`);
@@ -201,6 +209,61 @@ export function findClaims(root, layout, { cache } = {}) {
   const out = [...claimed.values()].sort((a, b) => idNumber(a.id) - idNumber(b.id));
   for (const c of out) c.double = c.claims.length > 1;
   return out;
+}
+
+/**
+ * The refs among `refs` that the merge recorded as merged (findClaims). Nothing when no tip is
+ * recorded; otherwise one `git rev-parse` for the refs, and a `merge-base` per recorded tip that
+ * could carry one.
+ * @param {string} root @param {Layout} layout @param {string} main the main branch's ref
+ * @param {string[]} refs @param {import('../../ledger/merged-tips.mjs').MergedTip[]} tips
+ * @returns {Set<string>}
+ */
+function mergedRefs(root, layout, main, refs, tips) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  if (!tips.length || !refs.length) return out;
+  const shas = git(root, ['rev-parse', ...refs.map((r) => `${r}^{commit}`)], { allowFail: true })
+    .split('\n')
+    .map((l) => l.trim());
+  if (shas.length < refs.length) return out;
+  /** @param {string} a @param {string} b */
+  const ancestor = (a, b) => {
+    try {
+      git(root, ['merge-base', '--is-ancestor', a, b]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** @type {Map<string, boolean>} */
+  const inMain = new Map();
+  /** @param {import('../../ledger/merged-tips.mjs').MergedTip} t */
+  const carried = (t) => {
+    if (!t.commit) return false;
+    if (!inMain.has(t.commit)) inMain.set(t.commit, ancestor(t.commit, main));
+    return inMain.get(t.commit) === true;
+  };
+  refs.forEach((ref, i) => {
+    const sha = shas[i];
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) return;
+    const { exact, same } = tipsFor(tips, { branch: branchName(layout, ref), sha });
+    if (exact ? carried(exact) : same.some((t) => ancestor(sha, t.tip) && carried(t))) {
+      out.add(ref);
+    }
+  });
+  return out;
+}
+
+/**
+ * A ref's branch name as the merge records it: without `refs/heads/`, a remote's name or a bundle
+ * prefix. @param {Layout} layout @param {string} ref
+ */
+function branchName(layout, ref) {
+  const bundle = layout.bundleRefs.find((p) => ref.startsWith(p));
+  if (bundle) return ref.slice(bundle.length);
+  if (ref.startsWith('refs/remotes/')) return ref.replace(/^refs\/remotes\/[^/]+\//, '');
+  return ref.replace(/^refs\/heads\//, '');
 }
 
 /**

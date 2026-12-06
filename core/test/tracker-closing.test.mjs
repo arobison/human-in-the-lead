@@ -1,11 +1,14 @@
 // Closing by trailer at merge, and the consistency check on main (design part 3.4, HITLD-49).
 
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { main } from '../lib/cli/main.mjs';
 import { runMergeQueue } from '../lib/merge/queue.mjs';
+import { branchMerged } from '../lib/env/worktree.mjs';
+import { mergedTips } from '../lib/ledger/merged-tips.mjs';
 import { approvePresented, presentToOwner } from '../lib/merge/owner.mjs';
 import { resolvePolicy } from '../lib/policy/policy.mjs';
 import { closeByTrailer, setStateLine, subjectIds } from '../lib/tracker/files/closing.mjs';
@@ -155,7 +158,43 @@ test('in owner mode the close is in the held batch the owner sees, and lands whe
     approved.result?.merged.map((m) => m.closed),
     [['W-4']],
   );
+  // The head the owner approved is recorded as the branch's tip (HITLD-1327).
+  assert.deepEqual(
+    approved.result?.merged.map((m) => m.tip),
+    [git(root, 'rev-parse', 'fix/owner').trim()],
+  );
   assert.equal(stateAt(root, 'main', W4), 'done');
+});
+
+test('the queue records the head of a branch it replays as its tip, and that tip reads as merged though git does not see the branch in main (HITLD-1327)', async () => {
+  const root = makeRepo();
+  handBranch(root, 'fix/replayed', 'Closes: W-4');
+  const head = git(root, 'rev-parse', 'fix/replayed').trim();
+  // Main moves on after the branch was cut, so the queue's rebase writes new commits.
+  put(root, { 'src/elsewhere.txt': 'another change\n' });
+  commitAll(root, 'another change on main');
+  const result = await runMergeQueue({
+    repoRoot: root,
+    entries: [{ item: 'W-4', branch: 'fix/replayed' }],
+    settings: settingsFor(root),
+  });
+  assert.deepEqual(result.rejected, []);
+  assert.deepEqual(
+    result.merged.map((m) => [m.branch, m.tip]),
+    [['fix/replayed', head]],
+  );
+  assert.equal(git(root, 'rev-parse', 'fix/replayed').trim(), head, 'the branch is untouched');
+  assert.equal(
+    spawnSync('git', ['merge-base', '--is-ancestor', head, 'main'], { cwd: root }).status,
+    1,
+    'the replay left the branch out of main as git sees it',
+  );
+  const commit = git(root, 'rev-parse', 'main').trim();
+  const tips = mergedTips([
+    { event: 'merged', item: 'W-4', branch: 'fix/replayed', tip: head, commit },
+  ]);
+  assert.equal(await branchMerged(root, 'fix/replayed', 'main', []), false);
+  assert.equal(await branchMerged(root, 'fix/replayed', 'main', tips), true);
 });
 
 test('a Closes: trailer that cannot be honored sends the branch back and closes nothing; one in another key is not ours', async () => {

@@ -586,6 +586,8 @@ export async function approvePresented(o) {
             item: b.item,
             branch: b.branch,
             commit: b.commit,
+            // The branch head the owner approved, which advancing puts on main (HITLD-1327).
+            ...(b.branch_sha ? { tip: b.branch_sha } : {}),
             ...(b.dispatch ? { dispatch: b.dispatch } : {}),
             ...(b.closed?.length ? { closed: b.closed } : {}),
           })),

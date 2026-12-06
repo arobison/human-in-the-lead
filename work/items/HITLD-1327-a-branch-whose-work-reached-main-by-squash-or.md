@@ -8,6 +8,7 @@ project: HITLD-15
 constraint_of: [HITLD-67 c2]
 claimed_by: D-01M94N5SAAJDSEPG
 source_issue: 828
+release_note: "A ledger `merged` event now records `tip`, the branch head the merge took in (and the local queue's now names its `branch`). Worktree removal, branch deletion and `hitld work claims` count a branch as merged when its head is that tip, or behind it, under a main commit main holds, so a squashed or replayed branch is removed and deleted without a hand check."
 ---
 
 ## Done when

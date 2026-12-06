@@ -1409,6 +1409,7 @@ function trackerOnlyMerge(p, ctx, input, notes) {
     branch: m.branch,
     number: m.number,
     commit: m.commit,
+    tip: m.head,
     signed_off: Boolean(m.signed_off_by),
     changed: m.changed,
     approval: used ? { at: used.at, presented_at: null, as_presented: true } : null,
@@ -1490,6 +1491,8 @@ function recordPullMerges(p, record, merged) {
       item: m.item,
       commit: m.commit,
       branch: m.branch,
+      // The head the squash took in: a branch at it, or behind it, is merged (HITLD-1327).
+      ...(m.tip ? { tip: m.tip } : {}),
       notes: m.delegated_by
         ? `squash-merged as pull request #${m.number} without asking, under ${m.delegated_by}, with the owner's delegated sign-off`
         : m.approval?.delegated_by
@@ -3625,6 +3628,9 @@ const table = [
               event: 'merged',
               item: m.item,
               commit: result.main.after,
+              // The branch head the replay put on main: the branch at it is merged (HITLD-1327).
+              branch: m.branch,
+              ...(m.tip ? { tip: m.tip } : {}),
               ...(m.dispatch ? { dispatch: m.dispatch } : {}),
             });
             // The worktrees hitld env made for this branch (tier 3) go; adopted ones are the harness's.

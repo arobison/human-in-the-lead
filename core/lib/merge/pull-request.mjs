@@ -140,9 +140,10 @@ import { dependencyOrder, kbMessage, shellExec, stageAll } from './queue.mjs';
  *   symbolic links it adds, changes or removes, which make it wait; answer_unverified: the decision
  *   answers it changes that no recorded answer matches, which make it wait; outside_claim: the
  *   tracker files it changes beyond its own item and recorded answers (HITLD-871), which make it wait
- * @typedef {{ item: string, branch: string, number: number, url: string, commit: string, signed_off: boolean,
- *   changed: string[], approval: ({ at: string, presented_at: string | null, as_presented: boolean }
- *   & DelegatedApproval) | null, delegated_by: string | null, dispatch?: string }} PullMerged
+ * @typedef {{ item: string, branch: string, number: number, url: string, commit: string, tip?: string,
+ *   signed_off: boolean, changed: string[], approval: ({ at: string, presented_at: string | null,
+ *   as_presented: boolean } & DelegatedApproval) | null, delegated_by: string | null,
+ *   dispatch?: string }} PullMerged tip: the head the squash took in (HITLD-1327)
  *   approval: the owner's, when they approved it, or the chief of staff's under their delegation
  *   (approval.delegated_by); delegated_by: the decision it was merged under without asking, with
  *   the owner's sign-off
@@ -1321,6 +1322,7 @@ export async function runPullRequestQueue(r) {
       result.merged.push({
         ...info,
         commit: done.sha,
+        tip: head,
         signed_off: Boolean(signedOffBy),
         changed,
         approval: a

@@ -118,9 +118,10 @@ import {
  * @typedef {Failure} Flake a failure whose rerun passed (outcome is not real)
  * @typedef {{ commit: string, tests: string[] }} Excused failures of quarantined tests that did not fail the suite
  * @typedef {{ item: string, runs: number, ok: boolean }} BurnIn
- * @typedef {{ item: string, branch: string, commit: string, parent: string, changed: string[],
- *   dispatch?: string, closed?: string[] }} Tested a branch that passed every check, rebased onto
- *   `parent`; closed: the items its `Closes:` trailers closed in it
+ * @typedef {{ item: string, branch: string, commit: string, tip?: string, parent: string,
+ *   changed: string[], dispatch?: string, closed?: string[] }} Tested a branch that passed every
+ *   check, rebased onto `parent`; tip: the branch's own head before the rebase; closed: the items
+ *   its `Closes:` trailers closed in it
  */
 
 /**
@@ -284,7 +285,8 @@ export async function runMergeQueue(r) {
   const s = r.settings;
   const result = {
     /** closed: the items the branch's `Closes:` trailers closed in the same merge.
-     * @type {{ item: string, branch: string, commit: string, dispatch?: string, closed?: string[] }[]} */
+     * tip: the branch's own head, which the replay put on main as `commit` (HITLD-1327).
+     * @type {{ item: string, branch: string, commit: string, tip?: string, dispatch?: string, closed?: string[] }[]} */
     merged: [],
     /** @type {Rejected[]} */
     rejected: [],
@@ -473,10 +475,12 @@ export async function runMergeQueue(r) {
      * Rebase a branch onto the tip; resolve conflicts confined to generated files by taking the
      * tip's version.
      * @param {Entry} e @param {string} tip
-     * @returns {{ ok: true, sha: string } | { ok: false, files: string[] }}
+     * @returns {{ ok: true, sha: string, from: string } | { ok: false, files: string[] }}
+     *   from: the branch's own head, which the merge records as its tip (HITLD-1327)
      */
     const rebase = (e, tip) => {
-      checkout(gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]));
+      const from = gitOk(r.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]);
+      checkout(from);
       let step = git(dir, ['rebase', '--quiet', tip]);
       for (let guard = 0; !step.ok && guard < 200; guard++) {
         const files = git(dir, ['diff', '--name-only', '--diff-filter=U'])
@@ -500,14 +504,14 @@ export async function runMergeQueue(r) {
         git(dir, ['rebase', '--abort']);
         return { ok: false, files: [] };
       }
-      return { ok: true, sha: gitOk(dir, ['rev-parse', 'HEAD']) };
+      return { ok: true, sha: gitOk(dir, ['rev-parse', 'HEAD']), from };
     };
 
     let pending = dependencyOrder(r.entries);
     let base = result.main.before;
     while (pending.length) {
       // Build a batch on the current base.
-      /** @type {(Entry & { commit: string, parent: string, changed: string[], closed: string[] })[]} */
+      /** @type {(Entry & { commit: string, tip: string, parent: string, changed: string[], closed: string[] })[]} */
       const batch = [];
       const rejectedNow = new Set(result.rejected.map((x) => x.item));
       let tip = base;
@@ -743,6 +747,7 @@ export async function runMergeQueue(r) {
         batch.push({
           ...e,
           commit: head,
+          tip: rb.from,
           parent: tip,
           changed: changedFiles,
           closed: closing.closed.map((c) => c.id),
@@ -903,6 +908,7 @@ export async function runMergeQueue(r) {
               item: b.item,
               branch: b.branch,
               commit: b.commit,
+              tip: b.tip,
               parent: b.parent,
               changed: b.changed,
               ...(b.dispatch ? { dispatch: b.dispatch } : {}),
@@ -929,6 +935,7 @@ export async function runMergeQueue(r) {
           item: b.item,
           branch: b.branch,
           commit: b.commit,
+          tip: b.tip,
           ...(b.dispatch ? { dispatch: b.dispatch } : {}),
           ...(b.closed.length ? { closed: b.closed } : {}),
         });
