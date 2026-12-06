@@ -32,3 +32,5 @@ Moved on 2026-11-30 from HITLD-67 to HITLD-404 c3 by the owner's decision HITLD-
 ## Seen again in the HITLD-1325 read (2026-12-05)
 
 A detached worktree that holds commits but no uncommitted changes loses those commits when it is removed: the save step finds nothing to save and `git worktree remove --force` deletes the worktree, leaving the commits reachable only through the reflog. Old behaviour, not changed by HITLD-1325. The archive-before-delete line should cover the detached HEAD's commits as well as branch tips.
+
+A sub-case seen in the HITLD-1325 round-2 read: when every saved-branch name (hitld-saved/<holder> and its -2 to -9 variants) is taken, the save throws and says the worktree stays at the saved commit, but the next removal sees a clean detached tree, drops it and leaves a dangling commit. Very unlikely (holder IDs are unique), and the same fix as the detached commits above: archive the detached HEAD's commits before removal.
