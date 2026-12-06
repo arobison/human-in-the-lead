@@ -2,7 +2,7 @@
 id: HITLD-1351
 title: A revert of a tracker-only merge cancels the merged-tip record the merge wrote
 kind: work
-state: proposed
+state: dropped
 created: 2026-12-06
 project: HITLD-15
 needs: [HITLD-1327]
@@ -21,3 +21,7 @@ The independent review of pull request 842 (HITLD-1327) found that the merged-ti
 ## Notes
 
 Checked: HITLD-1327, 283, 980, 1160; none covers revert of a tracker-only merge. Touches the merge path and the ledger: owner-held before merge. Needs HITLD-1327 merged first.
+
+## Dropped on 2026-12-06
+
+The second independent review of pull request 842 and the executor both found the nit was wrong: a tracker-only merge that closes no item writes no merged event, so it records no tip and there is nothing to cancel; a tracker-only merge that closes items carries each item, so a `reverted` event cancels its tip. No work is needed.
