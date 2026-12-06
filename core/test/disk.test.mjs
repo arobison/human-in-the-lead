@@ -238,6 +238,69 @@ test('teardown keeps the primary checkout and live worktrees, and removes finish
   assert.match(why['D-4'], /not merged/, 'a reported branch waits for its merge');
 });
 
+test('teardown judges a merged event that records its tip by the tip, not by the branch name: a reverted merge and a dispatch again on the same branch keep the worktree (HITLD-1327)', () => {
+  /** @param {string} holder @param {string} branch */
+  const lease = (holder, branch) => ({
+    holder,
+    path: `/wt/${holder}`,
+    branch,
+    repo_root: '/repo',
+    base: 'main',
+    adopted: false,
+    state: /** @type {const} */ ('ready'),
+    created_at: '2026-11-16T00:00:00Z',
+  });
+  const t1 = '1'.repeat(40);
+  const main = '2'.repeat(40);
+  const events = [
+    {
+      event: 'dispatched',
+      dispatch: 'D-1',
+      item: 'W-1',
+      branch: 'exec/W-1',
+      at: '2026-11-16T01:00:00Z',
+    },
+    { event: 'reported', dispatch: 'D-1', item: 'W-1', at: '2026-11-16T02:00:00Z' },
+    // The local queue's merge, which names the branch and its tip, then a revert of it.
+    {
+      event: 'merged',
+      item: 'W-1',
+      branch: 'exec/W-1',
+      tip: t1,
+      commit: main,
+      at: '2026-11-16T03:00:00Z',
+    },
+    { event: 'reverted', item: 'W-1', at: '2026-11-16T04:00:00Z' },
+    // Dispatched again on the same branch name; it reported and waits for its merge.
+    {
+      event: 'dispatched',
+      dispatch: 'D-2',
+      item: 'W-1',
+      branch: 'exec/W-1',
+      at: '2026-11-16T05:00:00Z',
+    },
+    { event: 'reported', dispatch: 'D-2', item: 'W-1', at: '2026-11-16T06:00:00Z' },
+    // A merge written before tips were recorded still matches by name.
+    { event: 'merged', item: 'W-3', branch: 'exec/W-3', at: '2026-11-16T03:00:00Z' },
+  ];
+  const r = teardownPlan({
+    leases: [lease('D-2', 'exec/W-1'), lease('D-3', 'exec/W-3')],
+    events: /** @type {any} */ (events),
+    // The tip rule (worktree.mjs branchMerged) finds neither merged: W-1's merge was reverted.
+    merged: () => false,
+    primary: '/repo',
+  });
+  assert.deepEqual(
+    r.remove.map((x) => [x.holder, x.result]),
+    [['D-3', 'merged']],
+  );
+  assert.match(
+    Object.fromEntries(r.keep.map((x) => [x.holder, x.why]))['D-2'],
+    /not merged/,
+    "the earlier merge of the same branch name does not remove the new dispatch's worktree",
+  );
+});
+
 test('the watchdog removes a merged worktree through the manager, keeping primary and live ones', async () => {
   const c = makeConsumer({
     files: {

@@ -166,6 +166,64 @@ test('in owner mode the close is in the held batch the owner sees, and lands whe
   assert.equal(stateAt(root, 'main', W4), 'done');
 });
 
+test('in owner mode a commit that lands on the branch while the held suite runs is not recorded as merged: the tip is the head the queue tested (HITLD-1327)', async () => {
+  const root = makeRepo();
+  handBranch(root, 'fix/raced', 'Closes: W-4');
+  const tested = git(root, 'rev-parse', 'fix/raced').trim();
+  const { policy } = resolvePolicy({
+    schema_version: 1,
+    project: { id: 'fixture', key: 'W' },
+    merge: { mode: 'owner' },
+  });
+  if (!policy) throw new Error('the policy is invalid');
+  const entries = [{ item: 'W-4', branch: 'fix/raced' }];
+  const s = { ...settingsFor(root), fullSuite: ['the suite'] };
+  let landed = '';
+  /** @type {import('../lib/merge/queue.mjs').Exec} */
+  const exec = (command) => {
+    if (command === 'the suite' && !landed) {
+      // The executor commits on the branch while the queue tests the head it replayed.
+      git(root, 'checkout', '-q', 'fix/raced');
+      put(root, { 'src/later.txt': 'later work\n' });
+      landed = commitAll(root, 'later work, not tested');
+      git(root, 'checkout', '-q', 'main');
+    }
+    return { ok: true, output: '' };
+  };
+  const shown = await presentToOwner({ repoRoot: root, entries, settings: s, policy, exec });
+  const p = /** @type {NonNullable<typeof shown.presentation>} */ (shown.presentation);
+  assert.ok(landed, 'the commit landed during the run');
+  assert.equal(p.branches[0].branch_sha, landed, 'the presentation read the head after the run');
+  assert.equal(p.branches[0].tip, tested, 'the head the queue tested');
+  const approved = await approvePresented({
+    repoRoot: root,
+    presentation: p,
+    all: true,
+    names: [],
+    entries,
+    settings: s,
+  });
+  assert.equal(approved.rechecked, false);
+  assert.deepEqual(
+    approved.result?.merged.map((m) => m.tip),
+    [tested],
+  );
+  const tips = mergedTips([
+    {
+      event: 'merged',
+      item: 'W-4',
+      branch: 'fix/raced',
+      tip: approved.result?.merged[0].tip,
+      commit: git(root, 'rev-parse', 'main').trim(),
+    },
+  ]);
+  assert.equal(
+    await branchMerged(root, 'fix/raced', 'main', tips),
+    false,
+    'the untested commit on the branch keeps it unmerged, so it is not deleted',
+  );
+});
+
 test('the queue records the head of a branch it replays as its tip, and that tip reads as merged though git does not see the branch in main (HITLD-1327)', async () => {
   const root = makeRepo();
   handBranch(root, 'fix/replayed', 'Closes: W-4');
