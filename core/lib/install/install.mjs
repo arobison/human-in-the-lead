@@ -5,7 +5,8 @@
 //   CLAUDE.md                       an `@AGENTS.md` import, if the file exists without one
 //   .claude/settings.json           the marketplace and the enabled plugin: a local directory
 //                                   marketplace pinned to a checkout path (development, before
-//                                   tags), or the GitHub marketplace pinned to a ref
+//                                   tags), or the GitHub marketplace pinned to a ref; without
+//                                   --ref or --marketplace an existing source is kept (HITLD-263)
 //   .claude/settings.local.json     the status-line usage capture, so the quota gate has readings
 //   (the plugin's hooks)            enabling the plugin turns on its SessionStart hook, which pulls
 //                                   the private store from its remote, and its SessionEnd hook,
@@ -371,6 +372,30 @@ export function credentialReport(policy, env) {
 }
 
 /**
+ * A marketplace source in a few words, for the install result: where it points and what pins it.
+ * @param {Record<string, unknown>} s
+ */
+function describeSource(s) {
+  if (s.source === 'github')
+    return `github ${String(s.repo)} at ${s.ref ? String(s.ref) : 'its default branch'}`;
+  if (s.source === 'directory') return `directory ${String(s.path)}`;
+  return `${String(s.source)} source`;
+}
+
+/**
+ * Whether a directory source's path is a marketplace checkout here. A relative path is read from
+ * the project's root.
+ * @param {string} root @param {unknown} path
+ */
+function isMarketplace(root, path) {
+  return (
+    typeof path === 'string' &&
+    path !== '' &&
+    existsSync(join(resolve(root, path), '.claude-plugin', 'marketplace.json'))
+  );
+}
+
+/**
  * @param {Record<string, unknown>} input
  * @param {{ cwd: string, env: NodeJS.ProcessEnv }} ctx
  * @returns {{ ok: boolean } & Record<string, unknown>}
@@ -484,7 +509,29 @@ export function install(input, ctx) {
     done.claude_md = 'absent';
   }
 
-  // The marketplace and the plugin, in committed project settings.
+  // The marketplace and the plugin, in committed project settings. An install without --ref
+  // keeps a source the file already has (HITLD-263): re-running it on a project pinned to a tag
+  // must not move the pin to a path on this machine. --ref or --marketplace replaces it on purpose.
+  const settingsPath = join(root, '.claude', 'settings.json');
+  const settings = readJson(settingsPath);
+  const entry = settings.extraKnownMarketplaces?.[MARKETPLACE];
+  // A usable source is an object that names its kind. Anything else under the entry (a string, an
+  // array, {} or an object with no kind) is malformed: it is replaced, and a warning names it.
+  const existing =
+    entry &&
+    typeof entry.source === 'object' &&
+    entry.source !== null &&
+    !Array.isArray(entry.source) &&
+    typeof entry.source.source === 'string' &&
+    entry.source.source !== ''
+      ? /** @type {Record<string, unknown>} */ (entry.source)
+      : null;
+  if (entry !== undefined && !existing) {
+    const was = JSON.stringify(entry) ?? String(entry);
+    warnings.push(
+      `.claude/settings.json had a malformed ${MARKETPLACE} marketplace entry, ${was.length > 200 ? `${was.slice(0, 200)}...` : was}; it was replaced, and fields it held are gone`,
+    );
+  }
   /** @type {Record<string, unknown>} */
   let source;
   if (typeof input.ref === 'string') {
@@ -492,6 +539,15 @@ export function install(input, ctx) {
       return { ok: false, error: 'usage', message: '--ref needs --repo owner/name', done };
     }
     source = { source: 'github', repo: input.repo, ref: input.ref };
+    done.marketplace = `github ${input.repo} at ${input.ref}`;
+  } else if (existing && typeof input.marketplace !== 'string') {
+    source = existing;
+    done.marketplace = `kept (${describeSource(existing)}): an install without --ref or --marketplace does not change it`;
+    if (existing.source === 'directory' && !isMarketplace(root, existing.path)) {
+      warnings.push(
+        `the kept marketplace source names ${String(existing.path)}, which is not a marketplace checkout on this machine (it has no .claude-plugin/marketplace.json): give --ref <tag> --repo <owner/name>, or --marketplace <path>`,
+      );
+    }
   } else {
     const given = typeof input.marketplace === 'string' ? input.marketplace : ownCheckout();
     if (!given)
@@ -511,18 +567,20 @@ export function install(input, ctx) {
       };
     }
     source = { source: 'directory', path };
+    done.marketplace = `directory ${path}`;
     warnings.push(
       `.claude/settings.json now names ${path}, a path on this machine: fine for development before tags exist; switch to --ref <tag> --repo <owner/name> before others clone the project`,
     );
   }
-  const settingsPath = join(root, '.claude', 'settings.json');
-  const settings = readJson(settingsPath);
   // autoUpdate false: the plugin moves only when the pin does, by a commit the owner merges
   // (design part 16.5, Upgrades). It is also Claude Code's default for a marketplace of this kind.
-  settings.extraKnownMarketplaces = {
-    ...(settings.extraKnownMarketplaces ?? {}),
-    [MARKETPLACE]: { source, autoUpdate: false },
-  };
+  // A kept source keeps its whole entry, as written.
+  if (source !== existing) {
+    settings.extraKnownMarketplaces = {
+      ...(settings.extraKnownMarketplaces ?? {}),
+      [MARKETPLACE]: { source, autoUpdate: false },
+    };
+  }
   settings.enabledPlugins = {
     ...(settings.enabledPlugins ?? {}),
     [`${PLUGIN}@${MARKETPLACE}`]: true,
@@ -594,7 +652,7 @@ export function install(input, ctx) {
   if (credential?.warning) warnings.push(credential.warning);
 
   const add =
-    source.source === 'directory'
+    source.source === 'directory' && isMarketplace(root, source.path)
       ? `claude plugin marketplace add ${shq(String(source.path))}`
       : null;
   return {

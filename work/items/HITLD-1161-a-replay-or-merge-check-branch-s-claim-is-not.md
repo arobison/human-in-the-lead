@@ -28,3 +28,7 @@ Owner-held: rights (a one-way action taken without approval) and the guard. The 
 Checked: searched work/items for replay, orphan, unclaim, delete branch and archive ref; HITLD-980, 248 and 252 cover claims and published refs, and HITLD-1146 and 791 the guard. None archives a branch before deletion or asks approval for deleting an unmerged one.
 
 Moved on 2026-11-30 from HITLD-67 to HITLD-404 c3 by the owner's decision HITLD-1164 (the rc.2 freeze, HITLD-874: new friction goes to the next release).
+
+## Seen again in the HITLD-1325 read (2026-12-05)
+
+A detached worktree that holds commits but no uncommitted changes loses those commits when it is removed: the save step finds nothing to save and `git worktree remove --force` deletes the worktree, leaving the commits reachable only through the reflog. Old behaviour, not changed by HITLD-1325. The archive-before-delete line should cover the detached HEAD's commits as well as branch tips.
